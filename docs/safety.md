@@ -234,7 +234,8 @@ stowed, stationary and inside the measured rest family, it plans and executes
 only the return to `travel_stow`, with MoveIt's own plan and execution and the
 same gate. It leaves every other pose alone, and after three failed attempts it
 leaves the arm for an operator. It has been exercised against stand-in MoveIt
-services; the first robot settle trials are still pending. The supported
+services; `scripts/test-settle-recovery.py` runs the attended torque-off settle
+trials that qualify it and records each trial under `docs/evidence/`. The supported
 reference records the stable posture the assembled arm settled into, with the
 operator reporting physical support; capture and CAD measurements are in [the
 evidence record](evidence/supported-rest-20261116.json).
