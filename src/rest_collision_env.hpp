@@ -15,12 +15,19 @@ namespace lekiwi_rmf
 {
 
 // One accepted relative placement per pair of a support, with the bounds that
-// placement was qualified under.
+// placement was qualified under. A reference with a zero axis uses the
+// symmetric trans_tol_m bound; a reference with an axis is a corridor: travel
+// away from the support is allowed up to along_max_m, travel into it up to
+// along_min_m, and lateral offset up to perp_tol_m.
 struct SupportReference
 {
   std::vector<Eigen::Isometry3d> expected;
   std::vector<double> trans_tol_m;
   std::vector<double> rot_tol_rad;
+  std::vector<Eigen::Vector3d> axis{};
+  double along_min_m{0.0};
+  double along_max_m{0.0};
+  double perp_tol_m{0.0};
 };
 
 // The pairs that rest on one physical support. The support is exempt only while
@@ -74,15 +81,60 @@ public:
         return r;
       };
 
-      // Support A: forearm on the shoulder servo corner. Referenced at both SRDF
-      // poses and at every measured fold. The folds keep a 1 mm translation
-      // bound, and only a lift or elbow change moves the forearm relative to the
-      // servo, so that bound leaves about 8 mrad of lift and stops the forearm
-      // sliding along the corner. The rotation bound is 0.06 rad because the
-      // elbow unpivot clears every modeled support 0.057 rad below the fold: the
-      // 0.006 rad reproduction bound ended the exemption long before the proxies
-      // separated, which trapped every fold. Pivoting the other way moves the
-      // main forearm body -- never exempt -- into the servo.
+      // A folded reference is a corridor along the direction the forearm moves
+      // when the shoulder lift raises it off the support. Across the measured rest
+      // family the travel into the support stays under 0.4 mm while the forearm
+      // slides up to 7 mm along the corner, so a corridor admits the family a
+      // symmetric translation box rejects without unbounded travel or lateral
+      // slide. The axis is measured at the reference, not fitted to the family.
+      auto make_corridor_ref = [&](std::function<void(moveit::core::RobotState&)> set_pose,
+                                   const std::vector<int>& pair_indices,
+                                   double along_min_m, double along_max_m,
+                                   double perp_tol_m, double rot_tol) -> SupportReference
+      {
+        moveit::core::RobotState ref_state(state.getRobotModel());
+        set_pose(ref_state);
+        ref_state.update();
+        SupportReference r;
+        r.along_min_m = along_min_m;
+        r.along_max_m = along_max_m;
+        r.perp_tol_m = perp_tol_m;
+        r.expected.reserve(pair_indices.size());
+        for (int idx : pair_indices)
+        {
+          const auto& p = rest_pairs[idx];
+          r.expected.push_back(ref_state.getGlobalLinkTransform(p.first).inverse() *
+                               ref_state.getGlobalLinkTransform(p.second));
+          moveit::core::RobotState raised(ref_state);
+          raised.setVariablePosition(
+              "arm_shoulder_lift", raised.getVariablePosition("arm_shoulder_lift") + 0.004);
+          raised.update();
+          Eigen::Vector3d tangent = (raised.getGlobalLinkTransform(p.first).inverse() *
+                                     raised.getGlobalLinkTransform(p.second)).translation() -
+                                    r.expected.back().translation();
+          r.axis.push_back(tangent.normalized());
+          r.trans_tol_m.push_back(0.0);
+          r.rot_tol_rad.push_back(rot_tol);
+        }
+        return r;
+      };
+
+      constexpr double release_rot_rad = 0.06;
+      constexpr double into_support_m = -0.004;
+      constexpr double away_from_support_m = 0.015;
+      constexpr double lateral_m = 0.002;
+
+      // Support A: forearm on the shoulder servo corner. travel_stow and
+      // supported_rest are free poses with the symmetric bound. Each measured
+      // fold is a corridor along the direction the forearm travels when the lift
+      // raises it off the support. Across the measured rest family the forearm
+      // slides up to 7 mm along the corner while the normal component stays under
+      // 0.4 mm, so a symmetric 1 mm box rejected the arm's own settling and left
+      // it trapped. The corridor admits a settle of a few millimetres either way
+      // and the whole release along the measured direction, while still bounding
+      // lateral slide and the elbow placement. Pressing further into the support
+      // is bounded by the never-exempt main forearm body, which meets the servo at
+      // elbow +0.01 rad.
       Support servo_corner;
       servo_corner.pair_indices = {0, 1};
       servo_corner.refs = {
@@ -93,7 +145,7 @@ public:
         make_ref([&](moveit::core::RobotState& s) { s.setToDefaultValues(arm, "supported_rest"); },
           {0, 1}, {0.025, 0.025}, {0.10, 0.10}),
         // shoulder_corner_fold, docs/evidence/shoulder-servo-support-20261127.json
-        make_ref([&](moveit::core::RobotState& s) {
+        make_corridor_ref([&](moveit::core::RobotState& s) {
             s.setToDefaultValues(arm, "travel_stow");
             s.setVariablePosition("arm_shoulder_pan", 0.8975979010256552);
             s.setVariablePosition("arm_shoulder_lift", -1.0172776211624093);
@@ -102,9 +154,9 @@ public:
             s.setVariablePosition("arm_wrist_roll", -0.016877909250054834);
             s.setVariablePosition("arm_gripper", 0.1805224646533974);
           },
-          {0, 1}, {0.001, 0.001}, {0.06, 0.06}),
+          {0, 1}, into_support_m, away_from_support_m, lateral_m, release_rot_rad),
         // supported_fold, docs/evidence/supported-fold-20261128.json
-        make_ref([&](moveit::core::RobotState& s) {
+        make_corridor_ref([&](moveit::core::RobotState& s) {
             s.setToDefaultValues(arm, "travel_stow");
             s.setVariablePosition("arm_shoulder_pan", 0.8991322564120239);
             s.setVariablePosition("arm_shoulder_lift", -0.9789187365031932);
@@ -113,12 +165,12 @@ public:
             s.setVariablePosition("arm_wrist_roll", -0.015343553863686354);
             s.setVariablePosition("arm_gripper", 0.1805224646533974);
           },
-          {0, 1}, {0.001, 0.001}, {0.06, 0.06}),
+          {0, 1}, into_support_m, away_from_support_m, lateral_m, release_rot_rad),
         // Operator-repositioned fold from the same record. Only the forearm
         // holder stays in modeled contact here, and it is the pose the arm
         // actually rests in after a hand repositioning, so the start state must
         // be accepted for any plan to be requested at all.
-        make_ref([&](moveit::core::RobotState& s) {
+        make_corridor_ref([&](moveit::core::RobotState& s) {
             s.setToDefaultValues(arm, "travel_stow");
             s.setVariablePosition("arm_shoulder_pan", 0.8975979010256552);
             s.setVariablePosition("arm_shoulder_lift", -0.9651095380258754);
@@ -127,7 +179,7 @@ public:
             s.setVariablePosition("arm_wrist_roll", -0.016877909250054834);
             s.setVariablePosition("arm_gripper", 0.17788710020590257);
           },
-          {0, 1}, {0.001, 0.001}, {0.06, 0.06}),
+          {0, 1}, into_support_m, away_from_support_m, lateral_m, release_rot_rad),
       };
       supports_.push_back(std::move(servo_corner));
 
@@ -145,7 +197,14 @@ public:
 
       // Support C: gripper-support guide on the shoulder. The operator confirmed
       // contact at the supported fold and a visible gap at the corner fold, so the
-      // model's overlap at the corner fold is a proxy error and both are references.
+      // model's overlap at the corner fold (24.9 mm) is a proxy error and both are
+      // references. Because the model cannot separate those placements, the folded
+      // references use the same settle bound as the free poses instead of a
+      // reproduction box: a 1 mm box rejected the same calming settlement the
+      // forearm support now admits. The never-exempt body pairs still bound real
+      // interference; the guide is not load bearing.
+      // DEBT: replace the proxy with measured guide clearance when the CAD matches
+      // the printed guide.
       Support shoulder_collision;
       shoulder_collision.pair_indices = {3};
       shoulder_collision.refs = {
@@ -162,7 +221,7 @@ public:
             s.setVariablePosition("arm_wrist_roll", -0.016877909250054834);
             s.setVariablePosition("arm_gripper", 0.1805224646533974);
           },
-          {3}, {0.001}, {0.006}),
+          {3}, {0.020}, {0.10}),
         make_ref([&](moveit::core::RobotState& s) {
             s.setToDefaultValues(arm, "travel_stow");
             s.setVariablePosition("arm_shoulder_pan", 0.8991322564120239);
@@ -172,7 +231,7 @@ public:
             s.setVariablePosition("arm_wrist_roll", -0.015343553863686354);
             s.setVariablePosition("arm_gripper", 0.1805224646533974);
           },
-          {3}, {0.001}, {0.006}),
+          {3}, {0.020}, {0.10}),
       };
       supports_.push_back(std::move(shoulder_collision));
     });
@@ -196,10 +255,27 @@ public:
         for (size_t k = 0; k < support.pair_indices.size(); ++k)
         {
           const Eigen::Isometry3d& current = actual[support.pair_indices[k]];
-          const double dist = (current.translation() - ref.expected[k].translation()).norm();
+          const Eigen::Vector3d offset = current.translation() - ref.expected[k].translation();
           const double ang = Eigen::AngleAxisd(ref.expected[k].linear().transpose() *
                                                 current.linear()).angle();
-          if (dist > ref.trans_tol_m[k] || ang > ref.rot_tol_rad[k])
+          if (ang > ref.rot_tol_rad[k])
+          {
+            match = false;
+            break;
+          }
+          if (ref.axis.empty())
+          {
+            if (offset.norm() > ref.trans_tol_m[k])
+            {
+              match = false;
+              break;
+            }
+            continue;
+          }
+          const double along = offset.dot(ref.axis[k]);
+          const double lateral = (offset - along * ref.axis[k]).norm();
+          if (along < ref.along_min_m || along > ref.along_max_m ||
+              lateral > ref.perp_tol_m)
           {
             match = false;
             break;

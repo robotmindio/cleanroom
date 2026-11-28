@@ -196,36 +196,36 @@ The 10 Hz rate and minimum valid-point requirement are unchanged.
 ## Motor-host motion limits
 
 MoveIt's `LeKiwiRestFCL` recognizes the measured rest placements of the four
-SRDF `MechanicalRest` pairs. The `travel_stow` and `supported_rest` gates keep
-their 25 mm and 0.10 rad bounds; a gate admitted by either still needs its pair
-to lie within that bound of the reference.
+SRDF `MechanicalRest` pairs. `travel_stow` and `supported_rest` are free poses
+with a 25 mm and 0.10 rad symmetric bound.
 The forearm-on-servo support is referenced at both SRDF poses and at the three
 measured folds: the [servo corner
 support](evidence/shoulder-servo-support-20261127.json), the [three-contact
 fold](evidence/supported-fold-20261128.json), and the operator-repositioned fold
-recorded in that same record. The folded references keep a 1 mm translation
-bound and a 0.06 rad rotation bound. Only a shoulder lift or elbow change moves
-the forearm relative to the servo (pan is shared and the wrist is distal), and a
-lift moves it 0.46 mm per 4 mrad, so the 1 mm bound leaves about 8 mrad of lift
-and stops the forearm sliding along the corner. The rotation bound covers the
-elbow unpivot the same record measures: the elbow clears every modeled support
-0.057 rad below the fold, while the 0.006 rad reproduction bound ended the
-exemption after 6 to 8 mrad with the proxies still overlapping, which trapped
-every fold. The wider bound only admits that release: modeled overlap stays at
-the measured rest depth through it, the forearm cannot translate into the servo,
-and the never-exempt main forearm body meets the servo within 0.05 rad of each
-fold in the pivot-in direction.
-The wrist-holder pair is referenced at `travel_stow`,
-`supported_rest` and both folds: the operator confirmed contact at the supported
-fold and a visible gap at the corner fold, so the model's small proxy overlap at
-the corner fold is accepted as a proxy error. A support whose pairs do not match
-a reference keeps its ordinary check, so a wrist roll of 0.02 rad revokes the
-wrist-holder support while the unrelated forearm support stays open. The main
-forearm body against the shoulder servo is not exempt anywhere.
-A fold that rests the wrist guide on the shoulder is still unqualified for
-recovery: its forearm pairs show a 24.9 mm modeled overlap there, and the
-release direction of the cable guide the operator identified has not been
-measured, so only a fold where the forearm alone rests can be planned out.
+recorded in that same record. Each folded reference is a corridor along the
+direction the shoulder lift moves the forearm off the support: 15 mm away from
+the support, 4 mm into it, 2 mm lateral and 0.06 rad about the elbow. The
+corridor replaced a 1 mm box that left about 8 mrad of lift and rejected the
+arm's own settling: across the measured family the forearm slides up to 7 mm
+along the corner while its travel into the servo stays under 0.4 mm. Pan and the
+wrist do not move the forearm pair, so they stay free. Pressing into the support
+is bounded by the never-exempt main forearm body, which meets the servo within
+0.01 rad of elbow pivot-in on the folds; a pose whose forearm body intersects the
+servo is rejected.
+The wrist-guide pair (gripper-support guide on the shoulder) is referenced at
+`travel_stow`, `supported_rest` and both folds. The operator confirmed contact at
+the supported fold and a visible gap at the corner fold, where the model still
+reports 24.9 mm of overlap, so the model cannot separate those placements. The
+folded references therefore accept the same 20 mm and 0.10 rad settle as the
+free poses, and the forearm body still bounds real interference.
+<!-- DEBT: replace the wrist-guide proxys with measured clearance when the CAD matches the printed guide. -->
+A support whose pairs do not match a reference keeps its ordinary check, so a
+wrist roll of 0.15 rad revokes the wrist-guide support while the unrelated
+forearm support stays open. The main forearm body against the shoulder servo is
+not exempt anywhere.
+A fold that rests the wrist guide on the shoulder is inside the gate and can be
+planned out of the exemption, but no such fold has been executed out on the
+robot yet.
 One such fold, repositioned by the operator, was planned and executed out to a
 confirmed `travel_stow` on 2026-11-28; the trial, its limits and its scope are
 in that fold's [recovery record](evidence/supported-fold-20261128.json).
