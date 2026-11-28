@@ -23,6 +23,11 @@
   ],
   "relative_translation_limit_m": 0.001,
   "relative_rotation_limit_rad": 0.006,
+  "applied_gate": {
+    "forearm_pairs_translation_limit_m": 0.001,
+    "forearm_pairs_rotation_limit_rad": 0.06,
+    "reason": "The elbow clears every modeled support 0.057 rad below the fold, but the 0.006 rad reproduction limit ended the exemption after 6 to 8 mrad with the proxies still overlapping (from the repositioned fold, clear at -0.014 rad), so a fold could not be planned out of. The 1 mm translation limit keeps the wider rotation bound on the elbow axis."
+  },
   "isolated_moveit": {
     "candidate_start_valid": true,
     "planning_target": "travel_stow",
@@ -93,7 +98,15 @@
     "hypothetical_elbow_sample_step_rad": 0.001,
     "hypothetical_plan_from_elbow_delta_rad": -0.025,
     "deployed_moveit_plan_from_hypothetical_pose": "The start was valid. Final validation rejected the proposed path to travel_stow because the forearm holder contacted the shoulder servo again.",
-    "operator_motion_trajectory_observed": false
+    "operator_motion_trajectory_observed": false,
+    "accepted_rest_reference": {
+      "gate": "forearm pairs, 1 mm translation, 0.06 rad rotation",
+      "modeled_contact_depth_mm": {
+        "shoulder_motor_collision_proxy|forearm_holder_collision_proxy": 5.33
+      },
+      "modeled_supports_clear_elbow_delta_rad": -0.014,
+      "elbow_pivot_into_support_new_contact_delta_rad": 0.052
+    }
   },
   "physical_trajectory_qualified": false
 }

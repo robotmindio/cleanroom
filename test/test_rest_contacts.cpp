@@ -200,6 +200,68 @@ int main(int argc, char** argv)
         type != collision_detection::AllowedCollision::NEVER)
       throw std::runtime_error("shoulder corner support accepted a pose outside the measured placement");
 
+  // The operator-repositioned fold from the same record is the pose the arm
+  // actually rested in after a hand correction. Only the forearm holder stays
+  // in modeled contact, so that pair is the support and nothing else is exempt.
+  const std::array<double, 6> repositioned{0.8975979010256552, -0.9651095380258754, 1.5727142710278574,
+                                           0.4955967897970711, -0.016877909250054834, 0.17788710020590257};
+  auto set_repositioned = [&](moveit::core::RobotState& s) {
+    s.setToDefaultValues(model->getJointModelGroup("arm"), "travel_stow");
+    s.setVariablePosition("arm_shoulder_pan", repositioned[0]);
+    s.setVariablePosition("arm_shoulder_lift", repositioned[1]);
+    s.setVariablePosition("arm_elbow_flex", repositioned[2]);
+    s.setVariablePosition("arm_wrist_flex", repositioned[3]);
+    s.setVariablePosition("arm_wrist_roll", repositioned[4]);
+    s.setVariablePosition("arm_gripper", repositioned[5]);
+    s.update();
+  };
+  set_repositioned(state);
+  result.clear();
+  detector.checkSelfCollision(contact_request, result, state, collision_detection::AllowedCollisionMatrix(*srdf));
+  if (result.collision)
+    throw std::runtime_error("the measured repositioned fold was rejected");
+  guarded = detector.guardedMatrix(state, forbidden);
+  for (const auto* part : {"forearm_link_collision_proxy", "forearm_holder_collision_proxy"})
+    if (!guarded.getEntry("shoulder_motor_collision_proxy", part, type) ||
+        type != collision_detection::AllowedCollision::ALWAYS)
+      throw std::runtime_error("the measured repositioned support was rejected");
+  if (!guarded.getEntry("shoulder_collision_proxy", "roll_holder_collision_proxy", type) ||
+      type != collision_detection::AllowedCollision::NEVER)
+    throw std::runtime_error("the repositioned fold exempted a pair that is not in contact");
+
+  // A fold must also be able to leave its support. The elbow unpivot clears
+  // every modeled support 0.020 rad below this placement, so the forearm pairs
+  // stay exempt across the whole release instead of expiring while the proxies
+  // still overlap, which is what trapped the fold.
+  for (int step = 0; step <= 30; ++step)
+  {
+    set_repositioned(state);
+    state.setVariablePosition("arm_elbow_flex", repositioned[2] - step * 0.001);
+    state.update();
+    result.clear();
+    detector.checkSelfCollision(contact_request, result, state,
+        collision_detection::AllowedCollisionMatrix(*srdf));
+    if (result.collision)
+      throw std::runtime_error("the measured elbow release from the repositioned fold was blocked");
+  }
+  // The exemption is still bounded: past the measured release the forearm pair
+  // returns to its ordinary check, and a shoulder lift of 2.3 mm revokes it.
+  set_repositioned(state);
+  state.setVariablePosition("arm_elbow_flex", repositioned[2] + 0.07);
+  state.update();
+  guarded = detector.guardedMatrix(state, forbidden);
+  if (!guarded.getEntry("shoulder_motor_collision_proxy", "forearm_holder_collision_proxy", type) ||
+      type != collision_detection::AllowedCollision::NEVER)
+    throw std::runtime_error("the repositioned support exempted an unbounded elbow pivot");
+  set_repositioned(state);
+  state.setVariablePosition("arm_shoulder_lift", repositioned[1] + 0.02);
+  state.update();
+  guarded = detector.guardedMatrix(state, forbidden);
+  for (const auto* part : {"forearm_link_collision_proxy", "forearm_holder_collision_proxy"})
+    if (!guarded.getEntry("shoulder_motor_collision_proxy", part, type) ||
+        type != collision_detection::AllowedCollision::NEVER)
+      throw std::runtime_error("the repositioned support admitted a shoulder lift slide");
+
   // The second measurement has visual confirmation for all three contacts.
   state.setVariablePosition("arm_shoulder_pan", 0.8991322564120239);
   state.setVariablePosition("arm_shoulder_lift", -0.9789187365031932);

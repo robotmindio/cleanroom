@@ -75,7 +75,14 @@ public:
       };
 
       // Support A: forearm on the shoulder servo corner. Referenced at both SRDF
-      // poses and at both operator-accepted folds.
+      // poses and at every measured fold. The folds keep a 1 mm translation
+      // bound, and only a lift or elbow change moves the forearm relative to the
+      // servo, so that bound leaves about 8 mrad of lift and stops the forearm
+      // sliding along the corner. The rotation bound is 0.06 rad because the
+      // elbow unpivot clears every modeled support 0.057 rad below the fold: the
+      // 0.006 rad reproduction bound ended the exemption long before the proxies
+      // separated, which trapped every fold. Pivoting the other way moves the
+      // main forearm body -- never exempt -- into the servo.
       Support servo_corner;
       servo_corner.pair_indices = {0, 1};
       servo_corner.refs = {
@@ -95,7 +102,7 @@ public:
             s.setVariablePosition("arm_wrist_roll", -0.016877909250054834);
             s.setVariablePosition("arm_gripper", 0.1805224646533974);
           },
-          {0, 1}, {0.001, 0.001}, {0.006, 0.006}),
+          {0, 1}, {0.001, 0.001}, {0.06, 0.06}),
         // supported_fold, docs/evidence/supported-fold-20261128.json
         make_ref([&](moveit::core::RobotState& s) {
             s.setToDefaultValues(arm, "travel_stow");
@@ -106,7 +113,21 @@ public:
             s.setVariablePosition("arm_wrist_roll", -0.015343553863686354);
             s.setVariablePosition("arm_gripper", 0.1805224646533974);
           },
-          {0, 1}, {0.001, 0.001}, {0.006, 0.006}),
+          {0, 1}, {0.001, 0.001}, {0.06, 0.06}),
+        // Operator-repositioned fold from the same record. Only the forearm
+        // holder stays in modeled contact here, and it is the pose the arm
+        // actually rests in after a hand repositioning, so the start state must
+        // be accepted for any plan to be requested at all.
+        make_ref([&](moveit::core::RobotState& s) {
+            s.setToDefaultValues(arm, "travel_stow");
+            s.setVariablePosition("arm_shoulder_pan", 0.8975979010256552);
+            s.setVariablePosition("arm_shoulder_lift", -0.9651095380258754);
+            s.setVariablePosition("arm_elbow_flex", 1.5727142710278574);
+            s.setVariablePosition("arm_wrist_flex", 0.4955967897970711);
+            s.setVariablePosition("arm_wrist_roll", -0.016877909250054834);
+            s.setVariablePosition("arm_gripper", 0.17788710020590257);
+          },
+          {0, 1}, {0.001, 0.001}, {0.06, 0.06}),
       };
       supports_.push_back(std::move(servo_corner));
 
