@@ -79,6 +79,10 @@ ARGUMENT_NAMES = (
     "curve_server_public_key_file",
     "safety_policy",
     "start_rmf",
+    "start_telemetry",
+    "telemetry_mqtt_host",
+    "telemetry_mqtt_port",
+    "telemetry_topic_prefix",
     "start_moveit",
     "start_foxglove",
     "foxglove_address",
@@ -222,6 +226,14 @@ def validate_launch_arguments(
             raise ValueError(f"{name} must be one of {', '.join(choices)}, got {arguments[name]!r}")
 
     start_rmf = _bool(arguments["start_rmf"], "start_rmf")
+    start_telemetry = _bool(arguments["start_telemetry"], "start_telemetry")
+    telemetry_host = str(arguments["telemetry_mqtt_host"]).strip()
+    telemetry_prefix = str(arguments["telemetry_topic_prefix"]).strip()
+    _port(arguments["telemetry_mqtt_port"], "telemetry_mqtt_port")
+    if start_telemetry and not telemetry_host:
+        raise ValueError("start_telemetry:=true requires telemetry_mqtt_host")
+    if start_telemetry and not telemetry_prefix:
+        raise ValueError("start_telemetry:=true requires telemetry_topic_prefix")
     _bool(arguments["start_moveit"], "start_moveit")
     start_foxglove = _bool(arguments["start_foxglove"], "start_foxglove")
     foxglove_address = str(arguments["foxglove_address"]).strip()

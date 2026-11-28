@@ -215,9 +215,28 @@
   "choices": null,
   "default": "false"
  },
+ "start_telemetry": {
+  "choices": [
+   "true",
+   "false"
+  ],
+  "default": "false"
+ },
  "static_map": {
   "choices": null,
   "default": "false"
+ },
+ "telemetry_mqtt_host": {
+  "choices": null,
+  "default": "127.0.0.1"
+ },
+ "telemetry_mqtt_port": {
+  "choices": null,
+  "default": "1883"
+ },
+ "telemetry_topic_prefix": {
+  "choices": null,
+  "default": ""
  },
  "use_sim_time": {
   "choices": null,

@@ -1188,7 +1188,7 @@
      "battery_timeout": 2.0,
      "bounded_base_test": true,
      "depth_timeout": 0.5,
-     "maximum_depth_range": 10.0,
+     "maximum_depth_range": 8.0,
      "minimum_battery_percentage": 0.15,
      "minimum_battery_voltage": 10.5,
      "minimum_depth_range": 0.05,
@@ -1895,12 +1895,14 @@
   "node": "lekiwi_rmf/robot_tasks",
   "output": "screen",
   "parameters": {
+   "allow_capture": true,
    "allow_exploration": true,
    "allow_gripper": false,
    "allow_navigation": true,
    "allow_reach": false,
    "allow_skills": false,
    "arm_calibration_file": "$(env HOME)/.ros/lekiwi_arm_calibration.json",
+   "base_authority": "gateway",
    "map_bundle": "",
    "navigation_params_file": {
     "generated_yaml": {

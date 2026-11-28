@@ -271,6 +271,10 @@ def valid_arguments(**overrides):
         "curve_server_public_key_file": "/tmp/server.key",
         "safety_policy": "hold",
         "start_rmf": "false",
+        "start_telemetry": "false",
+        "telemetry_mqtt_host": "127.0.0.1",
+        "telemetry_mqtt_port": "1883",
+        "telemetry_topic_prefix": "",
         "start_moveit": "false",
         "start_foxglove": "true",
         "foxglove_address": "127.0.0.1",
@@ -451,3 +455,26 @@ def test_perception_is_explicit_and_reuses_camera_topics():
     assert detector['parameters']['model_name'] == 'grounding_dino_tiny_gpu'
     assert detector['parameters']['fallback_model_name'] == 'rtdetr_v2_r18'
     assert collector['parameters']['model_name'] == detector['parameters']['model_name']
+
+
+@pytest.mark.parametrize("overrides,message", [
+    ({"start_telemetry": "true"}, "telemetry_topic_prefix"),
+    ({"start_telemetry": "true", "telemetry_topic_prefix": "  "}, "telemetry_topic_prefix"),
+    ({"start_telemetry": "true", "telemetry_topic_prefix": "umh/v1/x", "telemetry_mqtt_host": ""},
+     "telemetry_mqtt_host"),
+])
+def test_telemetry_requires_a_broker_and_prefix_only_when_enabled(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        validate_launch_arguments(valid_arguments(**overrides))
+
+
+def test_telemetry_bridge_is_off_by_default_and_opt_in():
+    assert find_nodes(resolve_bringup(profile='wired'), name='telemetry_bridge') == []
+
+    bridge = find_node(resolve_bringup(profile='wired', start_telemetry='true',
+                                      telemetry_topic_prefix='umh/v1/openfactory/site1/graphene/robot'),
+                       name='telemetry_bridge')
+    assert bridge['parameters']['mqtt_host'] == '127.0.0.1'
+    assert bridge['parameters']['mqtt_port'] == 1883
+    assert bridge['parameters']['topic_prefix'] == 'umh/v1/openfactory/site1/graphene/robot'
+    assert bridge['parameters']['source'] == 'real'

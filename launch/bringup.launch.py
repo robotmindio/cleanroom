@@ -142,6 +142,7 @@ def _stack(context):
     nav2_launch = lambda name: PathJoinSubstitution([FindPackageShare("nav2_bringup"), "launch", name])  # noqa: E731
     flag = lambda name: LaunchConfiguration(name).perform(context) == "true"  # noqa: E731
     bounded_base_test = flag("bounded_base_test")
+    start_telemetry = flag("start_telemetry")
     test_stage = LaunchConfiguration('base_test_stage').perform(context)
     if test_stage and not bounded_base_test:
         raise ValueError('base_test_stage requires bounded_base_test:=true')
@@ -357,6 +358,17 @@ def _stack(context):
                           "allow_exploration": topology.visual_slam and not (topology.static_map or topology.start_rmf)}],
             output="screen", respawn=True, respawn_delay=2.0,
         ),
+        # The egress bridge is opt-in: it is the only path from OpenFactory to
+        # the robot's TaskApi, and it needs a broker host and topic prefix.
+        *([Node(
+            package="lekiwi_rmf", executable="telemetry_bridge", name="telemetry_bridge",
+            parameters=[{"use_sim_time": sim,
+                         "mqtt_host": LaunchConfiguration("telemetry_mqtt_host").perform(context),
+                         "mqtt_port": int(LaunchConfiguration("telemetry_mqtt_port").perform(context)),
+                         "topic_prefix": LaunchConfiguration("telemetry_topic_prefix").perform(context),
+                         "source": "sim" if sim else "real"}],
+            output="screen", respawn=True, respawn_delay=5.0,
+        )] if start_telemetry else []),
         # Beside the arm trajectory action and the camera topics. Experimental skills run
         # only when the acquisition protocol starts the stack with skill_acquisition:=true.
         Node(
@@ -477,6 +489,12 @@ def generate_launch_description():
             # Fleet bridging makes the ROS graph discoverable off-host. Keep it
             # opt-in; a local robot can navigate without an external route.
             DeclareLaunchArgument("start_rmf", default_value="false"),
+            # Egress telemetry and the TaskApi request/reply channel need a broker
+            # and a per-robot topic prefix; both are site configuration.
+            DeclareLaunchArgument("start_telemetry", default_value="false", choices=["true", "false"]),
+            DeclareLaunchArgument("telemetry_mqtt_host", default_value="127.0.0.1"),
+            DeclareLaunchArgument("telemetry_mqtt_port", default_value="1883"),
+            DeclareLaunchArgument("telemetry_topic_prefix", default_value=""),
             # Rosbridge is opt-in and loopback-bound by default. It has no built-in
             # authentication; do not expose it beyond a protected proxy/firewall.
             DeclareLaunchArgument("start_rosbridge", default_value="false"),
