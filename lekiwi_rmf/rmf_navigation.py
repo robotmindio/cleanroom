@@ -8,15 +8,15 @@ traffic management.
 
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 import time
 from typing import Any
 
-import structlog
 import yaml
 
-logger = structlog.get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 EXACT_M = 1e-6
 DEFAULT_SUBMIT = '/submit_task'
