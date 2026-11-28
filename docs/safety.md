@@ -226,6 +226,9 @@ A fold that rests the wrist guide on the shoulder is still unqualified for
 recovery: its forearm pairs show a 24.9 mm modeled overlap there, and the
 release direction of the cable guide the operator identified has not been
 measured, so only a fold where the forearm alone rests can be planned out.
+One such fold, repositioned by the operator, was planned and executed out to a
+confirmed `travel_stow` on 2026-11-28; the trial, its limits and its scope are
+in that fold's [recovery record](evidence/supported-fold-20261128.json).
 An automatic power-up recovery must still verify that the arm can separate from
 its supports and reach `travel_stow`. The supported reference records the stable
 posture the assembled arm settled into, with the operator reporting physical

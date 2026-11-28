@@ -111,10 +111,13 @@ intrusion stop are in the acceptance record. Tracked in
   into an expected support pose. With the approved payload and healthy safety
   inputs, the arm must separate from the support and reach `travel_stow` without
   manual repositioning. The guard admits the measured elbow unpivot for a fold
-  where the forearm alone rests; planning and executing that release on the
-  hardware, and the [three-contact fold](docs/evidence/supported-fold-20261128.json)
-  whose wrist guide overlap is 24.9 mm with an unmeasured release direction, are
-  still open. Include measured variation around the expected support poses. Keep
+  where the forearm alone rests, and one operator-repositioned fold was planned
+  and executed out to a confirmed `travel_stow` on 2026-11-28 from a rearmed,
+  stationary pose; the settle sequence and variation around support poses remain
+  open. The
+  [three-contact fold](docs/evidence/supported-fold-20261128.json) whose wrist
+  guide overlap is 24.9 mm, with an unmeasured release direction, also remains
+  open. Include measured variation around the expected support poses. Keep
   the base stopped through recovery. Test that unexpected contacts, loss of fresh
   feedback, and a motion that pushes into a support still stop the arm.
 - Recheck the newly launched RViz MotionPlanning panel as well as `move_group`
