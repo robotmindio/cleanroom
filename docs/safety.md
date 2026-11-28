@@ -229,11 +229,15 @@ robot yet.
 One such fold, repositioned by the operator, was planned and executed out to a
 confirmed `travel_stow` on 2026-11-28; the trial, its limits and its scope are
 in that fold's [recovery record](evidence/supported-fold-20261128.json).
-An automatic power-up recovery must still verify that the arm can separate from
-its supports and reach `travel_stow`. The supported reference records the stable
-posture the assembled arm settled into, with the operator reporting physical
-support; capture and CAD measurements are in [the evidence
-record](evidence/supported-rest-20261116.json).
+`arm_rest_recovery` closes the loop: when the arm is armed and permitted, not
+stowed, stationary and inside the measured rest family, it plans and executes
+only the return to `travel_stow`, with MoveIt's own plan and execution and the
+same gate. It leaves every other pose alone, and after three failed attempts it
+leaves the arm for an operator. It has been exercised against stand-in MoveIt
+services; the first robot settle trials are still pending. The supported
+reference records the stable posture the assembled arm settled into, with the
+operator reporting physical support; capture and CAD measurements are in [the
+evidence record](evidence/supported-rest-20261116.json).
 Base motion and
 torque-off still require the accepted `travel_stow` posture within the production `stow_tolerance` (0.08 rad);
 this record grants no new transport or physical trajectory acceptance.

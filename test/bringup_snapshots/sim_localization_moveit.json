@@ -536,6 +536,25 @@
    "GZ_SIM_RESOURCE_PATH": ":$(share lekiwi_rmf)/..",
    "GZ_SIM_SYSTEM_PLUGIN_PATH": ":$(prefix lekiwi_rmf)/lib/lekiwi_rmf"
   },
+  "name": "arm_rest_recovery",
+  "namespace": "",
+  "node": "lekiwi_rmf/arm_rest_recovery",
+  "output": "screen",
+  "parameters": {
+   "enabled": false,
+   "use_sim_time": true
+  },
+  "remappings": [],
+  "respawn": true,
+  "respawn_delay": 2.0,
+  "ros_arguments": []
+ },
+ {
+  "arguments": [],
+  "env": {
+   "GZ_SIM_RESOURCE_PATH": ":$(share lekiwi_rmf)/..",
+   "GZ_SIM_SYSTEM_PLUGIN_PATH": ":$(prefix lekiwi_rmf)/lib/lekiwi_rmf"
+  },
   "name": "arm_workspace_monitor",
   "namespace": "",
   "node": "lekiwi_rmf/arm_workspace_monitor",

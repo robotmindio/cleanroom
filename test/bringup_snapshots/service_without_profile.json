@@ -426,6 +426,22 @@
  {
   "arguments": [],
   "env": {},
+  "name": "arm_rest_recovery",
+  "namespace": "",
+  "node": "lekiwi_rmf/arm_rest_recovery",
+  "output": "screen",
+  "parameters": {
+   "enabled": true,
+   "use_sim_time": false
+  },
+  "remappings": [],
+  "respawn": true,
+  "respawn_delay": 2.0,
+  "ros_arguments": []
+ },
+ {
+  "arguments": [],
+  "env": {},
   "name": "arm_workspace_monitor",
   "namespace": "",
   "node": "lekiwi_rmf/arm_workspace_monitor",
