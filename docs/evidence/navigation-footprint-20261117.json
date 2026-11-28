@@ -247,7 +247,7 @@
     "astra_camera_link": 0.0
   },
   "source_sha256": {
-    "config/safety_production.yaml": "31a88ff9d3a6e1caf6edc0456198c29771c26b164dc60dd93b4b810066ff0895",
+    "config/safety_production.yaml": "6695196ba5db405b1efbecacce382689103bb966bd6ae1010e3ef70b8de4f009",
     "urdf/lekiwi.urdf.xacro": "53d40381d335e2382287b9e0aa4daa2f63708d280e4914fe737fb206625ce76d",
     "urdf/lekiwi_cad.urdf": "a984a36f86d57478dd0b92e6ae966ffed0fdf8e3db277d6e5b22cb4e1773dede",
     "urdf/meshes/4-Omni-Directional-Wheel_Single_Body-v1-1.stl": "42b0ddb6c1cb8f5c33dfd80a7ff0457ed929e64284b8959a3fa16fb24e737ec6",
