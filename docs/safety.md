@@ -55,6 +55,11 @@ electrical or mechanical failure. Arming and recovery behaviour is described in
 
 ## Physical acceptance
 
+Published vendor values for the parts are collected in
+[hardware-reference.md](hardware-reference.md). They are reference data for
+sanity-checking tracked limits and cannot grant acceptance: only measurements on
+the assembled robot can.
+
 `config/safety_acceptance.yaml` is a schema-version-4 record with
 `validated: true`, validated on 2026-10-09. Its scope is **attended autonomous
 base** operation:
@@ -190,14 +195,43 @@ The 10 Hz rate and minimum valid-point requirement are unchanged.
 
 ## Motor-host motion limits
 
-MoveIt's `LeKiwiRestFCL` recognizes the measured `travel_stow` and
-`supported_rest` references for the four SRDF `MechanicalRest` pairs. Each pair
-must remain within 25 mm and 0.10 rad of its relative placement at either
-reference; other self-collisions and obstacles keep their ordinary checks.
-The supported reference records the stable posture the assembled arm settled
-into, with the operator reporting physical support; capture and CAD measurements
-are in [the evidence record](evidence/supported-rest-20261116.json).
-It permits that resting contact to be considered by the planner. Base motion and
+MoveIt's `LeKiwiRestFCL` recognizes the measured rest placements of the four
+SRDF `MechanicalRest` pairs. The `travel_stow` and `supported_rest` gates keep
+their 25 mm and 0.10 rad bounds; a gate admitted by either still needs its pair
+to lie within that bound of the reference.
+The forearm-on-servo support is referenced at both SRDF poses and at the three
+measured folds: the [servo corner
+support](evidence/shoulder-servo-support-20261127.json), the [three-contact
+fold](evidence/supported-fold-20261128.json), and the operator-repositioned fold
+recorded in that same record. The folded references keep a 1 mm translation
+bound and a 0.06 rad rotation bound. Only a shoulder lift or elbow change moves
+the forearm relative to the servo (pan is shared and the wrist is distal), and a
+lift moves it 0.46 mm per 4 mrad, so the 1 mm bound leaves about 8 mrad of lift
+and stops the forearm sliding along the corner. The rotation bound covers the
+elbow unpivot the same record measures: the elbow clears every modeled support
+0.057 rad below the fold, while the 0.006 rad reproduction bound ended the
+exemption after 6 to 8 mrad with the proxies still overlapping, which trapped
+every fold. The wider bound only admits that release: modeled overlap stays at
+the measured rest depth through it, the forearm cannot translate into the servo,
+and the never-exempt main forearm body meets the servo within 0.05 rad of each
+fold in the pivot-in direction.
+The wrist-holder pair is referenced at `travel_stow`,
+`supported_rest` and both folds: the operator confirmed contact at the supported
+fold and a visible gap at the corner fold, so the model's small proxy overlap at
+the corner fold is accepted as a proxy error. A support whose pairs do not match
+a reference keeps its ordinary check, so a wrist roll of 0.02 rad revokes the
+wrist-holder support while the unrelated forearm support stays open. The main
+forearm body against the shoulder servo is not exempt anywhere.
+A fold that rests the wrist guide on the shoulder is still unqualified for
+recovery: its forearm pairs show a 24.9 mm modeled overlap there, and the
+release direction of the cable guide the operator identified has not been
+measured, so only a fold where the forearm alone rests can be planned out.
+An automatic power-up recovery must still verify that the arm can separate from
+its supports and reach `travel_stow`. The supported reference records the stable
+posture the assembled arm settled into, with the operator reporting physical
+support; capture and CAD measurements are in [the evidence
+record](evidence/supported-rest-20261116.json).
+Base motion and
 torque-off still require the accepted `travel_stow` posture within the production `stow_tolerance` (0.08 rad);
 this record grants no new transport or physical trajectory acceptance.
 
