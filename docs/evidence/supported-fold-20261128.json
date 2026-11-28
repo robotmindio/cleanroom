@@ -172,5 +172,41 @@
       "Motion started from a rearmed, stationary pose; the power-up settle and unassisted recovery sequence are untested.",
       "The base stayed stopped throughout."
     ]
+  },
+  "settle_band_20261128": {
+    "date": "2026-11-28",
+    "applied_by": "77c8643",
+    "method": "offline probe over the vendored CAD with the RestCollisionEnv gate for the forearm-on-servo pair, every other pair allowed",
+    "release_motion": {
+      "joint": "arm_shoulder_lift",
+      "pair": ["shoulder_motor_collision_proxy", "forearm_holder_collision_proxy"],
+      "translation_mm_per_4_mrad": 0.464,
+      "separating_axis_in_reference_frame": [-0.74308, 0.0000027, -0.669203]
+    },
+    "measured_family_motion": {
+      "slide_along_corner_mm": 7.0,
+      "travel_into_support_mm": 0.4,
+      "lateral_offset_mm": 1.9,
+      "rotation_rad": 0.06
+    },
+    "applied_corridor": {
+      "away_from_support_m": 0.015,
+      "into_support_m": 0.004,
+      "lateral_m": 0.002,
+      "rotation_rad": 0.06
+    },
+    "body_backstop": {
+      "pair": ["forearm_collision_proxy", "shoulder_motor_collision_proxy"],
+      "first_modeled_contact_elbow_rad_from_fold": 0.01,
+      "note": "the body pair is never exempt; it bounds pressing into the support and the pivot-in direction"
+    },
+    "wrist_guide_gate": {
+      "pair": ["shoulder_collision_proxy", "roll_holder_collision_proxy"],
+      "modeled_overlap_at_fold_mm": 24.9,
+      "operator_observed": "visible gap at the shoulder corner fold",
+      "applied_settle_bound_m": 0.020,
+      "applied_rotation_bound_rad": 0.10
+    },
+    "note": "The 1 mm folded reference left about 8 mrad of shoulder lift, so any settle a few millimetres from the recorded pose was reported as a collision with no non-support contact and the arm could not be planned out. The corridor admits the arm's own settling and the measured elbow release; the never-exempt forearm body still rejects pressing into the servo."
   }
 }
