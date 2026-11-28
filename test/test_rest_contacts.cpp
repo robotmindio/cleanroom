@@ -1,8 +1,76 @@
 #include "../src/rest_collision_env.hpp"
 #include <urdf_parser/urdf_parser.h>
+#include <array>
 #include <fstream>
 #include <iostream>
-#include <array>
+#include <set>
+#include <utility>
+
+namespace
+{
+// This checks an offline recovery candidate. The default motion permission
+// must still reject it while its physical departure from the supports is unqualified.
+void check_elbow_release(const lekiwi_rmf::RestCollisionEnv& detector,
+                         moveit::core::RobotState state,
+                         const collision_detection::AllowedCollisionMatrix& normal)
+{
+  using Pair = std::pair<std::string, std::string>;
+  const std::set<Pair> supports{
+    {"forearm_holder_collision_proxy", "shoulder_motor_collision_proxy"},
+    {"forearm_link_collision_proxy", "shoulder_motor_collision_proxy"},
+    {"roll_holder_collision_proxy", "shoulder_collision_proxy"},
+  };
+  auto checked = normal;
+  for (const auto& pair : state.getRobotModel()->getSRDF()->getDisabledCollisionPairs())
+    if (pair.reason_ == "MechanicalRest")
+      checked.setEntry(pair.link1_, pair.link2_, false);
+
+  collision_detection::CollisionRequest request;
+  request.contacts = true;
+  request.max_contacts = 100;
+  request.max_contacts_per_pair = 1;
+  collision_detection::CollisionResult result;
+  const double start = state.getVariablePosition("arm_elbow_flex");
+  std::set<Pair> previous = supports;
+  int first_clear = 0;
+  int first_rejected = 0;
+  constexpr int steps = 80;
+  constexpr double step_rad = 0.001;
+  for (int step = 0; step <= steps; ++step)
+  {
+    state.setVariablePosition("arm_elbow_flex", start - step * step_rad);
+    state.update();
+    if (!state.satisfiesBounds())
+      throw std::runtime_error("elbow release exceeded the model's joint limits");
+
+    result.clear();
+    detector.CollisionEnvFCL::checkSelfCollision(request, result, state, checked);
+    std::set<Pair> contacts;
+    for (const auto& entry : result.contacts)
+    {
+      if (!previous.count(entry.first))
+        throw std::runtime_error("elbow release made or re-entered a modeled contact");
+      contacts.insert(entry.first);
+    }
+    if (step == 0 && contacts != supports)
+      throw std::runtime_error("elbow release fixture has different modeled supports");
+    if (!result.collision && first_clear == 0)
+      first_clear = step;
+    previous = std::move(contacts);
+
+    result.clear();
+    detector.checkSelfCollision(request, result, state, normal);
+    if (result.collision && first_rejected == 0)
+      first_rejected = step;
+    if (result.collision && (step == 0 || step == steps))
+      throw std::runtime_error("elbow release start or end was rejected by the default checks");
+  }
+  if (first_clear == 0 || first_rejected == 0 || first_rejected >= first_clear)
+    throw std::runtime_error("expected guarded elbow release to be blocked before modeled clearance");
+  std::cout << "elbow release first rejected at " << first_rejected * step_rad
+            << " rad, modeled supports clear at " << first_clear * step_rad << " rad\n";
+}
+}  // namespace
 
 int main(int argc, char** argv)
 {
@@ -96,6 +164,64 @@ int main(int argc, char** argv)
   if (!guarded.getEntry("shoulder_motor_collision_proxy", "forearm_link_collision_proxy", type) ||
       type != collision_detection::AllowedCollision::NEVER)
     throw std::runtime_error("separate support references admitted an unmeasured intermediate contact");
+
+  // The operator verified the shoulder-servo support in this measured pose and
+  // reported a visible gap at the wrist holder, so the proxy overlap there is
+  // accepted too.
+  state.setToDefaultValues(model->getJointModelGroup("arm"), "travel_stow");
+  state.setVariablePosition("arm_shoulder_pan", 0.8975979010256552);
+  state.setVariablePosition("arm_shoulder_lift", -1.0172776211624093);
+  state.setVariablePosition("arm_elbow_flex", 1.6141418664598108);
+  state.setVariablePosition("arm_wrist_flex", 0.808605288616274);
+  state.setVariablePosition("arm_wrist_roll", -0.016877909250054834);
+  state.setVariablePosition("arm_gripper", 0.1805224646533974);
+  state.update();
+  guarded = detector.guardedMatrix(state, forbidden);
+  for (const auto* part : {"forearm_link_collision_proxy", "forearm_holder_collision_proxy"})
+    if (!guarded.getEntry("shoulder_motor_collision_proxy", part, type) ||
+        type != collision_detection::AllowedCollision::ALWAYS)
+      throw std::runtime_error("measured shoulder corner support was rejected");
+  if (!guarded.getEntry("shoulder_collision_proxy", "roll_holder_collision_proxy", type) ||
+      type != collision_detection::AllowedCollision::ALWAYS)
+    throw std::runtime_error("the operator-confirmed wrist gap was not accepted");
+  collision_detection::CollisionRequest contact_request;
+  contact_request.contacts = true;
+  contact_request.max_contacts = 100;
+  contact_request.max_contacts_per_pair = 1;
+  result.clear();
+  detector.checkSelfCollision(contact_request, result, state, collision_detection::AllowedCollisionMatrix(*srdf));
+  if (result.collision)
+    throw std::runtime_error("measured shoulder corner support failed the complete collision check");
+  state.setVariablePosition("arm_shoulder_lift", state.getVariablePosition("arm_shoulder_lift") + 0.02);
+  state.update();
+  guarded = detector.guardedMatrix(state, forbidden);
+  for (const auto* part : {"forearm_link_collision_proxy", "forearm_holder_collision_proxy"})
+    if (!guarded.getEntry("shoulder_motor_collision_proxy", part, type) ||
+        type != collision_detection::AllowedCollision::NEVER)
+      throw std::runtime_error("shoulder corner support accepted a pose outside the measured placement");
+
+  // The second measurement has visual confirmation for all three contacts.
+  state.setVariablePosition("arm_shoulder_pan", 0.8991322564120239);
+  state.setVariablePosition("arm_shoulder_lift", -0.9789187365031932);
+  state.setVariablePosition("arm_elbow_flex", 1.6126075110734421);
+  state.setVariablePosition("arm_wrist_flex", 0.7825212470480071);
+  state.setVariablePosition("arm_wrist_roll", -0.015343553863686354);
+  state.update();
+  result.clear();
+  detector.checkSelfCollision(contact_request, result, state, collision_detection::AllowedCollisionMatrix(*srdf));
+  if (result.collision)
+    throw std::runtime_error("the second measured folded support failed the complete collision check");
+  check_elbow_release(detector, state, collision_detection::AllowedCollisionMatrix(*srdf));
+  state.setVariablePosition("arm_wrist_roll", state.getVariablePosition("arm_wrist_roll") + 0.02);
+  state.update();
+  guarded = detector.guardedMatrix(state, forbidden);
+  if (!guarded.getEntry("shoulder_collision_proxy", "roll_holder_collision_proxy", type) ||
+      type != collision_detection::AllowedCollision::NEVER)
+    throw std::runtime_error("the wrist-holder support accepted a pose outside its measured placement");
+  if (!guarded.getEntry("shoulder_motor_collision_proxy", "forearm_link_collision_proxy", type) ||
+      type != collision_detection::AllowedCollision::ALWAYS)
+    throw std::runtime_error("an unrelated wrist roll revoked shoulder servo support");
+
   state.setToDefaultValues(model->getJointModelGroup("arm"), "travel_stow");
   const double lift = state.getVariablePosition("arm_shoulder_lift");
   const double elbow = state.getVariablePosition("arm_elbow_flex");

@@ -107,6 +107,13 @@ intrusion stop are in the acceptance record. Tracked in
   telemetry loss and restart. Finish in `travel_stow` confirmed from fresh
   joint states. The normal runtime policy stays armed; any explicit torque cut
   requires that stow confirmation first.
+- Qualify automatic recovery on power-up after the arm settles under gravity
+  into an expected support pose. With the approved payload and healthy safety
+  inputs, the arm must separate from the support and reach `travel_stow` without
+  manual repositioning. Include the [observed three-contact fold](docs/evidence/supported-fold-20261128.json)
+  and measured variation around the expected support poses. Keep the base
+  stopped through recovery. Test that unexpected contacts, loss of fresh
+  feedback, and a motion that pushes into a support still stop the arm.
 - Recheck the newly launched RViz MotionPlanning panel as well as `move_group`
   after any RViz, MoveIt, desktop image or configuration revision.
 - Qualify arm payload beyond the tested case. The installed reported 200 g

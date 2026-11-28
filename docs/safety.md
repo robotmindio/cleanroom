@@ -195,14 +195,29 @@ The 10 Hz rate and minimum valid-point requirement are unchanged.
 
 ## Motor-host motion limits
 
-MoveIt's `LeKiwiRestFCL` recognizes the measured `travel_stow` and
-`supported_rest` references for the four SRDF `MechanicalRest` pairs. Each pair
-must remain within 25 mm and 0.10 rad of its relative placement at either
-reference; other self-collisions and obstacles keep their ordinary checks.
-The supported reference records the stable posture the assembled arm settled
-into, with the operator reporting physical support; capture and CAD measurements
-are in [the evidence record](evidence/supported-rest-20261116.json).
-It permits that resting contact to be considered by the planner. Base motion and
+MoveIt's `LeKiwiRestFCL` recognizes the measured rest placements of the four
+SRDF `MechanicalRest` pairs. The `travel_stow` and `supported_rest` gates keep
+their 25 mm and 0.10 rad bounds; a gate admitted by either still needs its pair
+to lie within that bound of the reference.
+The two operator-accepted folds use 1 mm and 0.006 rad instead, matching the
+limits recorded with their evidence: the [servo corner
+support](evidence/shoulder-servo-support-20261127.json) and the [three-contact
+fold](evidence/supported-fold-20261128.json). The second record bounds modeled
+overlap for the forearm-holder pair to 1.8 mm anywhere inside its gate.
+The two forearm pairs against the shoulder servo are referenced at all four
+placements. The wrist-holder pair is referenced at `travel_stow`,
+`supported_rest` and both folds: the operator confirmed contact at the supported
+fold and a visible gap at the corner fold, so the model's small proxy overlap at
+the corner fold is accepted as a proxy error. A support whose pairs do not match
+a reference keeps its ordinary check, so a wrist roll of 0.02 rad revokes the
+wrist-holder support while the unrelated forearm support stays open. The main
+forearm body against the shoulder servo is not exempt anywhere.
+An automatic power-up recovery must still verify that the arm can separate from
+its supports and reach `travel_stow`; accepting the stationary pose alone leaves
+a fold trapped. The supported reference records the stable posture the assembled
+arm settled into, with the operator reporting physical support; capture and CAD
+measurements are in [the evidence record](evidence/supported-rest-20261116.json).
+Base motion and
 torque-off still require the accepted `travel_stow` posture within the production `stow_tolerance` (0.08 rad);
 this record grants no new transport or physical trajectory acceptance.
 
