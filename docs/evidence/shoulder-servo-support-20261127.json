@@ -1,0 +1,27 @@
+{
+  "scope": "Shoulder servo corner support for the two forearm collision pairs",
+  "deployed_revision": "09b51a299a28e9e6eaa5a4d225c3e7394c0e7bd7",
+  "joint_state_stamp_ns": 1795784747862619234,
+  "camera_image_sha256": "9519d52c56cb4d3ea03182642a663269473d184a9d9ad8056970caa38e0f00f0",
+  "driver_state": "DISARMED",
+  "operator_observation": "The upper white part rests on the corner of the shoulder servo. The two white bars are separated.",
+  "joint_samples": 80,
+  "maximum_joint_spread_rad": 0.0,
+  "joint_positions_rad": {
+    "arm_shoulder_pan": 0.8975979010256552,
+    "arm_shoulder_lift": -1.0172776211624093,
+    "arm_elbow_flex": 1.6141418664598108,
+    "arm_wrist_flex": 0.808605288616274,
+    "arm_wrist_roll": -0.016877909250054834,
+    "arm_gripper": 0.1805224646533974
+  },
+  "supported_pairs": [
+    ["shoulder_motor_collision_proxy", "forearm_holder_collision_proxy"],
+    ["shoulder_motor_collision_proxy", "forearm_link_collision_proxy"]
+  ],
+  "relative_translation_limit_m": 0.001,
+  "relative_rotation_limit_rad": 0.006,
+  "other_reported_contact": ["roll_holder_collision_proxy", "shoulder_collision_proxy"],
+  "other_contact_operator_observation": "A visible gap remains between the white wrist holder and shoulder support while the upper forearm rests on the shoulder servo corner.",
+  "physical_trajectory_qualified": false
+}

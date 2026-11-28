@@ -1,0 +1,99 @@
+{
+  "scope": "Operator-confirmed contacts in a stable folded arm pose",
+  "deployed_revision": "09b51a299a28e9e6eaa5a4d225c3e7394c0e7bd7",
+  "joint_state_stamp_ns": 1795828832430765336,
+  "close_up_sha256": "86bd956e9091af1e744d936938ad2f2ea72cdbfb01ad6e2194633e6b751e4eb1",
+  "operator_observation": "The close-up confirms contact between the wrist holder and the shoulder support. The forearm also rests on the shoulder servo corner.",
+  "operator_contact_clarification": "The protruding guide on the white gripper-support piece routes the gripper motor cable. The guide is the part that touches the shoulder support in the close-up.",
+  "driver_state": "DISARMED",
+  "joint_samples": 75,
+  "maximum_joint_spread_rad": 0.0,
+  "joint_positions_rad": {
+    "arm_shoulder_pan": 0.8991322564120239,
+    "arm_shoulder_lift": -0.9789187365031932,
+    "arm_elbow_flex": 1.6126075110734421,
+    "arm_wrist_flex": 0.7825212470480071,
+    "arm_wrist_roll": -0.015343553863686354,
+    "arm_gripper": 0.1805224646533974
+  },
+  "supported_pairs": [
+    ["shoulder_motor_collision_proxy", "forearm_holder_collision_proxy"],
+    ["shoulder_motor_collision_proxy", "forearm_link_collision_proxy"],
+    ["shoulder_collision_proxy", "roll_holder_collision_proxy"]
+  ],
+  "relative_translation_limit_m": 0.001,
+  "relative_rotation_limit_rad": 0.006,
+  "isolated_moveit": {
+    "candidate_start_valid": true,
+    "planning_target": "travel_stow",
+    "planning_attempts": 3,
+    "planning_time_per_attempt_sec": 8,
+    "planning_outcome": "timed_out",
+    "release_directions_sampled": 80,
+    "release_collision_checks": 389,
+    "largest_uninterrupted_sampled_release_rad": 0.008
+  },
+  "isolated_connected_search": {
+    "axes": ["arm_shoulder_lift", "arm_elbow_flex", "arm_wrist_flex", "arm_wrist_roll"],
+    "joint_grid_spacing_rad": 0.0015,
+    "search_extent_each_axis_rad": 0.036,
+    "interior_samples_per_edge": 3,
+    "reachable_states": 3455,
+    "guarded_collision_checks": 23915,
+    "reached_search_boundary": false,
+    "queue_exhausted": true,
+    "found_pose_clear_of_all_rest_contacts": false,
+    "scope": "Discrete self-collision search in the patched model with shoulder pan and gripper fixed at the measured values"
+  },
+  "candidate_model_overlap_bound": {
+    "pair": ["shoulder_motor_collision_proxy", "forearm_holder_collision_proxy"],
+    "method": "Verified convexity of the tracked closed collision meshes against their facet planes. Solved for a common inscribed ball at the measured fold, then bounded forearm holder vertex displacement by the translation limit plus twice its maximum radius from the proxy origin times sin(half the rotation limit). The other allowed rest gates for this pair do not intersect this one.",
+    "common_ball_center_in_shoulder_motor_proxy_frame_m": [-0.0388757814, 0.0142833047, -0.0618144211],
+    "common_ball_radius_at_measured_fold_m": 0.00288555,
+    "maximum_forearm_holder_radius_m": 0.127665,
+    "maximum_vertex_displacement_in_gate_m": 0.00176599,
+    "conservative_common_ball_radius_throughout_gate_m": 0.0011195,
+    "scope": "Continuous bound on modeled overlap, not a measurement of physical penetration"
+  },
+  "isolated_elbow_release": {
+    "axis": "arm_elbow_flex",
+    "delta_rad": -0.08,
+    "sample_step_rad": 0.001,
+    "other_joints_fixed_at_measured_positions": true,
+    "first_rejected_delta_rad": -0.006,
+    "all_modeled_supports_clear_delta_rad": -0.057,
+    "new_or_reentered_modeled_contact": false,
+    "exact_vendored_cad_cross_check": {
+      "all_modeled_supports_clear_delta_rad": -0.056,
+      "other_modeled_contact_before_clearance": false
+    },
+    "isolated_plan_from_release_endpoint": {
+      "target": "travel_stow",
+      "waypoints": 66,
+      "interpolated_states_validated": 545,
+      "maximum_interpolation_step_rad": 0.002
+    },
+    "physical_limitation": "The operator identified the cable guide as the physical wrist-side contact feature. The contact normal at that guide remains unmeasured. Against the original CAD, some wrist-holder points move deeper into the shoulder geometry as the deepest sampled overlap decreases. Overall overlap reduction alone cannot verify physical separation."
+  },
+  "after_operator_repositioning": {
+    "joint_state_stamp_ns": 1795840242961850070,
+    "stable_joint_samples": 46,
+    "joint_positions_rad": {
+      "arm_shoulder_pan": 0.8975979010256552,
+      "arm_shoulder_lift": -0.9651095380258754,
+      "arm_elbow_flex": 1.5727142710278574,
+      "arm_wrist_flex": 0.4955967897970711,
+      "arm_wrist_roll": -0.016877909250054834,
+      "arm_gripper": 0.17788710020590257
+    },
+    "deployed_moveit_start_valid": false,
+    "deployed_moveit_remaining_contact": ["forearm_holder_collision_proxy", "shoulder_motor_collision_proxy"],
+    "model_only_wrist_check": "Changing only wrist flex to the new value in the earlier snapshot clears the wrist-holder pair and retains both forearm and shoulder-servo pairs.",
+    "hypothetical_first_valid_elbow_delta_rad": -0.014,
+    "hypothetical_elbow_sample_step_rad": 0.001,
+    "hypothetical_plan_from_elbow_delta_rad": -0.025,
+    "deployed_moveit_plan_from_hypothetical_pose": "The start was valid. Final validation rejected the proposed path to travel_stow because the forearm holder contacted the shoulder servo again.",
+    "operator_motion_trajectory_observed": false
+  },
+  "physical_trajectory_qualified": false
+}
