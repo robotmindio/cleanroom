@@ -348,6 +348,8 @@ def _stack(context):
             package="lekiwi_rmf", executable="robot_tasks", name="robot_tasks",
             parameters=[config("robot_tasks.yaml"),
                         {"use_sim_time": sim, "allow_navigation": not topology.start_rmf,
+                         # RMF owns base motion when it runs; TaskApi delegates navigate to it.
+                         "base_authority": "rmf" if topology.start_rmf else "gateway",
                          # The footprint Nav2 runs and the claw calibration MoveIt applies (none in simulation).
                          "navigation_params_file": params_file,
                          "arm_calibration_file": "" if sim else arm_calibration_file,

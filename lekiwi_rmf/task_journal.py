@@ -24,7 +24,7 @@ RESOURCES = ('base', 'arm', 'perception_query')
 # what perception reports, so it reserves the active open-vocabulary query.
 CAPABILITY_RESOURCES = {'navigate': ('base',), 'explore': ('base',),
                         'search': ('base', 'perception_query'), 'skill': ('arm', 'base'), 'reach': ('arm', 'base'),
-                        'gripper': ('arm', 'base')}
+                        'gripper': ('arm', 'base'), 'capture': ('base', 'perception_query')}
 EVENT_RETENTION = 10000
 # Per refusal code: whether the unchanged request can succeed later, and what must hold first.
 # A refusal may state a more specific pair; a client decides its recovery from these, never from text.

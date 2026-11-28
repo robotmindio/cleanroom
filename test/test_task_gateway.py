@@ -4,10 +4,12 @@ import json
 import sqlite3
 import threading
 import time
+from pathlib import Path
 
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.msg import CollisionMonitorState
+from sensor_msgs.msg import Image
 from std_msgs.msg import Bool
 from std_srvs.srv import Trigger
 import pytest
@@ -71,6 +73,7 @@ class Peers(Node):
         self.permission_pub = self.create_publisher(Bool, '/safety/base_motion_permitted',
                                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.collision_pub = self.create_publisher(CollisionMonitorState, '/collision_monitor_state', 10)
+        self.camera_pub = self.create_publisher(Image, '/camera/front/image_raw', 1)
         self.create_timer(0.05, self.safety)
         group = ReentrantCallbackGroup()
         self.navigation = ActionServer(self, NavigateToPose, '/navigate_to_pose', self.navigate,
@@ -1041,3 +1044,73 @@ def test_invalid_search_defaults_are_not_advertised(system, text):
     peers, _, _, _, _ = system
     peers.gateway._search_defaults_message(String(data=text))
     assert peers.gateway._search_defaults is None
+
+
+def test_capture_saves_a_fresh_frame_without_moving(system, tmp_path):
+    peers, start, status, stop, _ = system
+    peers.gateway._capture_directory = tmp_path / 'captures'
+    image = Image()
+    image.header.stamp = peers.get_clock().now().to_msg()
+    image.header.frame_id = 'camera'
+    image.height, image.width, image.encoding, image.step = 2, 2, 'rgb8', 6
+    image.data = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+    wait(lambda: peers.camera_pub.get_subscription_count() > 0)
+    for _ in range(10):
+        peers.camera_pub.publish(image)
+        time.sleep(0.05)
+    wait(lambda: peers.gateway._frames.get('front') is not None)
+
+    assert start(capability='capture', parameters='{}').accepted
+    wait(lambda: status().state in ('succeeded', 'failed'))
+
+    assert status().state == 'succeeded'
+    artifact = json.loads(status().result_json)
+    assert Path(artifact['path']).is_file()
+    assert len(artifact['sha256']) == 64
+    assert artifact['camera'] == 'front'
+    assert not peers.received, 'capture must not send a navigation goal'
+
+
+def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
+    peers, start, status, stop, _ = system
+
+    class FakeRmf:
+        def __init__(self):
+            self.submits = []
+            self.states = {}
+
+        def available(self):
+            return True
+
+        def submit(self, waypoint, requester):
+            self.submits.append((waypoint, requester))
+            task = f'rmf-{len(self.submits)}'
+            self.states[task] = 'running'
+            return True, task, ''
+
+        def cancel(self, task, requester):
+            self.states[task] = 'canceled'
+            return True
+
+        def state(self, task):
+            return self.states.get(task)
+
+        def drop(self, task):
+            self.states.pop(task, None)
+
+    rmf = FakeRmf()
+    peers.gateway._rmf = rmf
+    peers.gateway._enabled['navigate'] = True
+
+    # RMF owns the route, so a budget this gateway cannot measure is refused.
+    bounded = start(capability='navigate', parameters='{"x":0.0,"y":0.0,"max_travel_m":5}')
+    assert not bounded.accepted and 'cannot be enforced' in bounded.detail
+
+    assert start(capability='navigate', parameters='{"x":0.0,"y":0.0}').accepted
+    wait(lambda: status().state == 'running')
+    time.sleep(0.6)
+    assert rmf.submits == [('bench', 'task_api')]
+
+    rmf.states['rmf-1'] = 'succeeded'
+    wait(lambda: status().state == 'succeeded')
+    assert not rmf.states.get('rmf-1')

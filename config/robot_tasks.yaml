@@ -3,6 +3,12 @@
 # operator decision made here, never a parameter set after startup.
 robot_tasks:
   ros__parameters:
+    # Who owns base motion. `rmf` delegates navigate to the RMF dispatcher over
+    # the nav graph; `gateway` runs navigate through Nav2 here. The launch sets
+    # it from start_rmf.
+    base_authority: gateway
+    # `capture`: one fresh frame from a mounted camera, no motion.
+    allow_capture: true
     # `skill`: qualified entries of config/robot_skills.yaml, run by the skill runner.
     allow_skills: false
     # `reach`: a joint target planned and executed by MoveIt's MoveGroup (needs start_moveit).

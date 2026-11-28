@@ -564,6 +564,7 @@ def test_reserved_perception_query_refuses_direct_changes():
 # Requests that state every parameter of every capability; the manifest decides what happens at each bound.
 EXAMPLES = {
     'navigate': [{'x': 1.0, 'y': 2.0, 'yaw': 0.5, 'deadline_unix_sec': 60, 'max_travel_m': 5},
+                 {'waypoint': 'bench'},
                  {'target': {'pose': {'x': 1, 'y': 2, 'yaw': 0.1}}},
                  {'target': {'anchored': {'map_pose': {'x': 1, 'y': 2, 'yaw': 0.1}, 'site_ref': 'home',
                                           'map_ref': 'map-1', 'revision': 'revision-1'}}},
@@ -577,6 +578,7 @@ EXAMPLES = {
     'reach': [{'joints': {'arm_shoulder_pan': 0.2, 'arm_shoulder_lift': 0.5, 'arm_elbow_flex': -0.4,
                           'arm_wrist_flex': 0.3, 'arm_wrist_roll': 0.0}}, {'named': 'home'}],
     'gripper': [{'state': 'open'}, {'position_rad': 0.5}],
+    'capture': [{'camera': 'front', 'label': 'evidence', 'max_age_sec': 1.0}],
 }
 ABSENT = object()
 
@@ -646,10 +648,14 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
     gateway._search_defaults = {'max_duration_sec': 60.0, 'max_travel_m': 20.0, 'target_coverage': 0.9}
 
     def refusal(capability, values):
-        # Nothing can run here, so a request the schema accepts ends at `capability_unavailable`.
+        # Nothing can run here, so a request the schema accepts ends at
+        # `capability_unavailable`; capture first has to find a fresh frame.
         with pytest.raises(Refused) as caught:
             gateway._admit('probe', capability, json.dumps(values), request={'owner': 'agent-a'}, dry_run=True)
         return caught.value
+
+    def accepted(code, capability):
+        return code == ('precondition_failed' if capability == 'capture' else 'capability_unavailable')
 
     try:
         manifest = json.loads(gateway._capabilities(None, Trigger.Response()).message)
@@ -662,13 +668,13 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
             for example in examples:
                 if 'deadline_unix_sec' in example:
                     example = {**example, 'deadline_unix_sec': time.time() + example['deadline_unix_sec']}
-                assert refusal(capability, example).code == 'capability_unavailable', (capability, example)
+                assert accepted(refusal(capability, example).code, capability), (capability, example)
                 for path, item, parent, siblings in stated(schema, example):
                     seen.add(path)
                     field = '.'.join(path)
                     for value, valid in boundaries(item):
                         error = refusal(capability, changed(example, path, value))
-                        assert (error.code == 'capability_unavailable') == valid, (field, value, str(error))
+                        assert accepted(error.code, capability) == valid, (field, value, str(error))
                         assert valid or (error.code in ('invalid_request', 'precondition_failed')
                                          and error.data['field'] == field), (field, value, error.data)
                     chosen = next((group['required'] for group in parent.get('alternatives', [])
@@ -691,7 +697,7 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
         assert entries['explore']['schema']['properties']['region']['properties']['radius_m']['max'] == 3.0
         # The legacy keys are views of the same descriptor.
         navigate = entries['navigate']
-        assert navigate['parameters'] == ['x', 'y', 'yaw', 'deadline_unix_sec', 'max_travel_m', 'target']
+        assert navigate['parameters'] == ['x', 'y', 'yaw', 'waypoint', 'deadline_unix_sec', 'max_travel_m', 'target']
         assert navigate['required_parameters'] == ['x', 'y'] and navigate['defaults'] == {'yaw': 0.0}
         assert navigate['schema']['properties']['max_travel_m'] == {
             'type': 'number', 'unit': 'm', 'exclusive_min': 0.5, 'max': 10}

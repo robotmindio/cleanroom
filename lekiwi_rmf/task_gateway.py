@@ -9,6 +9,7 @@ import re
 from queue import Empty, SimpleQueue
 import time
 import uuid
+from typing import Any
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
@@ -26,6 +27,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rosidl_runtime_py.convert import message_to_ordereddict
+from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -33,6 +35,7 @@ from unique_identifier_msgs.msg import UUID
 import yaml
 
 from lekiwi_rmf.action import Explore, RunSkill, Search
+from lekiwi_rmf.authority_policy import AuthorityPolicy
 from lekiwi_rmf.coverage_search import INCAPABLE_CODES
 from lekiwi_rmf.exploration import load_navigation_footprint, map_geometry, region_in_reach, task_limits
 from lekiwi_rmf.exploration_owner_guard import owned_goal_id
@@ -48,6 +51,7 @@ from lekiwi_rmf.navigation_targets import (
 )
 from lekiwi_rmf.navigation_observer import NavigationObserver, server_instance
 from lekiwi_rmf.navigation_distance import NavigationDistance
+from lekiwi_rmf.rmf_navigation import RmfNavigation, load_waypoints, name_for_pose
 from lekiwi_rmf.map_bundle import validate_map_bundle
 from lekiwi_rmf.motion_constraints import (
     GRIPPER_GROUP, GRIPPER_JOINT, GROUP, MAX_CONSTRAINTS, MAX_REGION_M, MAX_TIME_SEC as MOTION_MAX_TIME_SEC,
@@ -244,6 +248,14 @@ def arm_stopped(result):
 
 
 def _navigate_effective(gateway, values):
+    if 'waypoint' in values:
+        if gateway._rmf is not None:
+            # RMF is the base owner: the waypoint name is the whole goal.
+            return {'waypoint': values['waypoint'], 'max_duration_sec': gateway._timeout}
+        pose = gateway._waypoints.get(values['waypoint'])
+        if pose is None:
+            raise Refused('precondition_failed', f'unknown waypoint {values["waypoint"]}', field='waypoint')
+        return {'x': pose[0], 'y': pose[1], 'yaw': 0.0, 'max_duration_sec': gateway._timeout}
     pose = (gateway.resolve_target(values['target']) if 'target' in values
             else {'x': values['x'], 'y': values['y'], 'yaw': values.get('yaw', 0.0)})
     return {**{name: value for name, value in values.items() if name != 'target'}, **pose,
@@ -338,6 +350,8 @@ CAPABILITIES = {
         'schema': {
             'properties': {
                 'x': _METRES, 'y': _METRES, 'yaw': _POSE['yaw'],
+                'waypoint': {'type': 'string', 'pattern': '[A-Za-z0-9][A-Za-z0-9._-]{0,63}',
+                             'description': 'A place in the RMF nav graph.'},
                 'deadline_unix_sec': {'type': 'number', 'unit': 's', 'exclusive_min': 0, 'max_ahead_sec': 300},
                 'max_travel_m': {**_METRES, 'exclusive_min': TRAVEL_STOP_RESERVE_M, 'max': 10},
                 'target': {'type': 'object', 'properties': {
@@ -353,8 +367,10 @@ CAPABILITIES = {
                     'alternatives': [{'required': ['pose']}, {'required': ['anchored']},
                                      {'required': ['point'], 'optional': ['standoff_m']},
                                      {'required': ['object']}]}},
-            'alternatives': [{'required': ['x', 'y'], 'optional': ['yaw']}, {'required': ['target']}]},
+            'alternatives': [{'required': ['x', 'y'], 'optional': ['yaw']}, {'required': ['waypoint']},
+                            {'required': ['target']}]},
         'goal': _navigate_goal, 'effective': _navigate_effective,
+        'check': lambda gateway, values: gateway._check_navigation(values),
         'effects': {'reversibility': 'reversible', 'compensation': 'Navigate back to the starting pose.'},
         'effect': lambda state, _result: {'kind': 'pose_reached', 'source': 'nav2'} if state == 'succeeded' else None,
         'reasons': ('budget_exhausted',),
@@ -482,6 +498,21 @@ CAPABILITIES = {
         'description': 'Move the claw to a named SRDF gripper state or to position_rad within its limits, through '
                        'MoveIt and the arm controller like a reach. Success means the motion finished, not that '
                        'anything is held; verify a grasp or a release independently.'},
+    'capture': {
+        # A still frame from a mounted camera: no motion, but it holds the base and
+        # the perception query so a production record is never taken mid-manoeuvre.
+        'native': True, 'switch': ('allow_capture', True),
+        'schema': {'properties': {
+            'camera': {'type': 'string', 'enum': ['front', 'wrist'], 'default': 'front'},
+            'label': {'type': 'string', 'pattern': '[A-Za-z0-9._-]{0,64}', 'default': ''},
+            'max_age_sec': {'type': 'number', 'unit': 's', 'min': 0.1, 'max': 60.0, 'default': 2.0}}},
+        'check': lambda gateway, values: gateway._check_capture(values),
+        'effects': {'reversibility': 'reversible', 'compensation': 'Delete the artifact; no robot motion occurred.'},
+        'advertise': lambda gateway: {'effective_defaults': {'camera': 'front', 'label': '', 'max_age_sec': 2.0},
+                                      'directory': str(gateway._capture_directory)},
+        'description': 'Save one fresh image from a mounted camera to the capture directory and return its path, '
+                       'sha256 and stamp. It never moves the base or arm; a stale frame is refused, never '
+                       'returned as a new observation.'},
 }
 
 
@@ -531,6 +562,25 @@ class TaskGateway(Node):
         # The arm capabilities are off unless config/robot_tasks.yaml, their tracked switch, enables them.
         # The explorer's tracked allow_search owns availability of the search action server.
         self._enabled = {name: self.declare_parameter(*spec['switch']).value for name, spec in CAPABILITIES.items()}
+        # Who owns base motion: the RMF traffic manager, or this gateway's Nav2
+        # path. The manifest publishes it so a client sees it before submitting.
+        self._base_authority = self.declare_parameter('base_authority', 'gateway').value
+        if self._base_authority not in ('rmf', 'gateway'):
+            raise ValueError("base_authority must be 'rmf' or 'gateway'")
+        if self._base_authority == 'rmf':
+            # RMF drives Nav2 itself; navigate remains admitted and is delegated.
+            self._enabled['navigate'] = True
+        self._authority = AuthorityPolicy.load(
+            self.declare_parameter('authority_policy_file',
+                                   str(config_directory() / 'authority_policy.yaml')).value)
+        self.declare_parameter('nav_graph_file', str(config_directory().parent / 'maps' / 'nav_graph.yaml'))
+        self.declare_parameter('rmf_submit_service', '/submit_task')
+        self.declare_parameter('rmf_cancel_service', '/cancel_task')
+        self.declare_parameter('rmf_summary_topic', '/task_summary')
+        self._capture_directory = Path(
+            self.declare_parameter('capture_directory', str(Path.home() / '.ros/lekiwi/captures')).value
+        ).expanduser()
+        self._capture_topics = self._camera_topics()
         # Empty selects config/robot_skills.yaml, as in the skill runner; set both or neither.
         self.declare_parameter('registry_file', '')
         self.declare_parameter('map_bundle', '')
@@ -553,6 +603,11 @@ class TaskGateway(Node):
         if type(self._timeout) not in (float, int) or not math.isfinite(self._timeout) or self._timeout <= 0:
             raise ValueError('navigation_timeout_sec must be positive and finite')
         self._journal = TaskJournal(self.get_parameter('database_path').value)
+        self._waypoints = load_waypoints(self.get_parameter('nav_graph_file').value)
+        self._rmf = None
+        self._rmf_active: dict[str, str] = {}
+        self._rmf_cancel_requested: set[str] = set()
+        self._frames: dict[str, tuple[float, int, Any]] = {}
         self._skill_effects = {skill['skill_id']: skill['effects'] for skill in self._skills}
         # Dispatched tasks observed live by this process; recovered ones stay uncertain until then.
         self._live = set()
@@ -591,6 +646,10 @@ class TaskGateway(Node):
             map_context = {'ready': True, 'map_id': hashlib.sha256(Path(bundle_path).read_bytes()).hexdigest(),
                            'epoch': uuid.uuid4().hex, 'started_at': self.get_clock().now().nanoseconds / 10**9}
         self._map_publisher.publish(String(data=json.dumps(map_context)))
+        # The newest frame per mounted camera backs the `capture` capability; the
+        # gateway keeps one image per topic, never a buffer.
+        for camera, topic in self._capture_topics.items():
+            self.create_subscription(Image, topic, lambda message, camera=camera: self._frame(camera, message), 1)
         self._exploration_defaults = None
         self.create_subscription(String, '/robot/explore/defaults', self._explore_defaults, latched)
         self._search_defaults = None
@@ -605,13 +664,15 @@ class TaskGateway(Node):
         self.create_subscription(UUID, '/robot/explore/navigation_guarded', self._guard_ack, 10)
         clients = {}
         for capability, spec in CAPABILITIES.items():
+            if 'action' not in spec:
+                continue
             name, action = spec['action']
             if name not in clients:
                 # Capabilities executed by one action server share its clients and observations.
                 clients[name] = (ActionClient(self, action, name),
                                  self.create_client(action.Impl.GetResultService, f'{name}/_action/get_result'),
                                  self.create_client(CancelGoal, f'{name}/_action/cancel_goal'))
-                users = [other for other, item in CAPABILITIES.items() if item['action'][0] == name]
+                users = [other for other, item in CAPABILITIES.items() if item.get('action', ('',))[0] == name]
                 self.create_subscription(action.Impl.FeedbackMessage, f'{name}/_action/feedback', self._feedback, 10)
                 self.create_subscription(GoalStatusArray, f'{name}/_action/status',
                                          lambda message, users=users: self._status(message, users), latched)
@@ -638,17 +699,146 @@ class TaskGateway(Node):
         self._motion = self.create_client(TaskApi, MOTION_SERVICE)
         self._gripper_states, self._gripper_limits = self._gripper_model()
         self._resolver_setup()
+        if self._base_authority == 'rmf':
+            self._rmf = RmfNavigation(
+                self._resolver, self._resolver_executor,
+                self.get_parameter('nav_graph_file').value,
+                submit_service=self.get_parameter('rmf_submit_service').value,
+                cancel_service=self.get_parameter('rmf_cancel_service').value,
+                summary_topic=self.get_parameter('rmf_summary_topic').value)
         self._distance = NavigationDistance()
         self.create_subscription(Odometry, '/odom', self._distance.update, 1)
         self.create_service(Trigger, '/robot/navigation/odometry', self._odometry)
         self._diagnostics = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
         self.create_timer(1.0, self._health, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.create_timer(0.2, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.create_timer(0.5, self._poll_rmf, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def _health(self):
         message = DiagnosticArray(status=[self._budget.status()])
         message.header.stamp = self.get_clock().now().to_msg()
         self._diagnostics.publish(message)
+
+    def _camera_topics(self):
+        """Camera name -> image topic, from the same profile the detector uses."""
+        try:
+            document = yaml.safe_load((config_directory() / 'object_cameras.yaml').read_text())
+        except (OSError, yaml.YAMLError):
+            document = {}
+        topics = {}
+        for name in ('front', 'wrist'):
+            entry = (document or {}).get(name) or {}
+            topic = entry.get('image_topic')
+            topics[name] = topic if isinstance(topic, str) and topic else f'/camera/{name}/image_raw'
+        return topics
+
+    def _frame(self, camera, message):
+        stamp = message.header.stamp.sec + message.header.stamp.nanosec / 10**9
+        self._frames[camera] = (time.monotonic(), stamp, message)
+
+    def _fresh_frame(self, camera, max_age_sec):
+        frame = self._frames.get(camera)
+        if frame is None or time.monotonic() - frame[0] > max_age_sec:
+            return None
+        return frame
+
+    def _check_capture(self, values):
+        camera = values.get('camera', 'front')
+        if camera not in self._capture_topics:
+            raise Refused('invalid_request', 'unknown camera', field='camera')
+        if self._fresh_frame(camera, values.get('max_age_sec', 2.0)) is None:
+            raise Refused('precondition_failed', f'{camera} camera has no fresh frame',
+                          retryable=True, next_condition='wait_camera', field='camera')
+
+    def _check_navigation(self, values):
+        """RMF owns the base only on its waypoint graph; a free pose is refused, never routed."""
+        if self._rmf is None:
+            if 'waypoint' in values and values['waypoint'] not in self._waypoints:
+                raise Refused('precondition_failed', f'unknown waypoint {values["waypoint"]}', field='waypoint')
+            return
+        if 'waypoint' in values:
+            if values['waypoint'] not in self._waypoints:
+                raise Refused('precondition_failed', f'unknown waypoint {values["waypoint"]}', field='waypoint')
+        elif 'x' in values:
+            if name_for_pose(self._waypoints, values['x'], values.get('y', 0.0)) is None:
+                raise Refused('precondition_failed',
+                              'RMF navigates by waypoint; this pose is not on the nav graph',
+                              next_condition='choose_waypoint', field='target')
+        else:
+            raise Refused('precondition_failed', 'RMF navigates by waypoint; resolve the target first',
+                          next_condition='choose_waypoint', field='target')
+        # The route and its progress belong to RMF, so this gateway cannot honour a budget it cannot measure.
+        for bounded in ('deadline_unix_sec', 'max_travel_m'):
+            if bounded in values:
+                raise Refused('precondition_failed', f'RMF owns the route; {bounded} cannot be enforced',
+                              field=bounded)
+        if not self._rmf.available():
+            raise Refused('capability_unavailable', 'RMF dispatcher unavailable',
+                          retryable=True, next_condition='wait_fleet')
+
+    def _dispatch_rmf(self, row, now):
+        identifier = row['id']
+        effective = json.loads(row['result']).get('_task', {}).get('effective_parameters') or {}
+        waypoint = effective.get('waypoint')
+        if not waypoint:
+            waypoint = name_for_pose(self._waypoints, effective.get('x', 0.0), effective.get('y', 0.0))
+        if not waypoint:
+            self._update(identifier, 'failed', 'no RMF waypoint resolves this target', code='executor_error')
+            return
+        ok, rmf_task, detail = self._rmf.submit(waypoint, row['owner'] or 'task_api')
+        if not ok:
+            self._update(identifier, 'failed', detail or 'RMF refused the task', code='executor_error')
+            return
+        self._journal.mark_dispatched(identifier, rmf_task)
+        self._sent.add(identifier)
+        self._started[identifier] = now
+        self._rmf_active[identifier] = rmf_task
+        self._update(identifier, 'running', f'RMF station task {rmf_task}')
+        self._publish_resources()
+
+    def _poll_rmf(self):
+        if self._rmf is None:
+            return
+        for identifier, rmf_task in list(self._rmf_active.items()):
+            row = self._row(identifier)
+            if row is None or row['state'] in TERMINAL:
+                self._rmf_active.pop(identifier, None)
+                self._rmf_cancel_requested.discard(identifier)
+                self._rmf.drop(rmf_task)
+                continue
+            if row['state'] == 'canceling' and identifier not in self._rmf_cancel_requested:
+                self._rmf_cancel_requested.add(identifier)
+                self._rmf.cancel(rmf_task, 'task_api')
+            state = self._rmf.state(rmf_task)
+            if state in TERMINAL:
+                self._update(identifier, state, f'RMF task {rmf_task} {state}')
+                self._rmf_active.pop(identifier, None)
+                self._rmf_cancel_requested.discard(identifier)
+                self._rmf.drop(rmf_task)
+
+    def _execute_capture(self, row, now):
+        identifier, values = row['id'], json.loads(row['parameters'])
+        camera = values.get('camera', 'front')
+        frame = self._fresh_frame(camera, values.get('max_age_sec', 2.0))
+        if frame is None:
+            self._update(identifier, 'failed', 'camera frame went stale before dispatch', code='incomplete')
+            return
+        try:
+            import cv2
+            from cv_bridge import CvBridge
+
+            image = CvBridge().imgmsg_to_cv2(frame[2], desired_encoding='bgr8')
+            self._capture_directory.mkdir(parents=True, exist_ok=True)
+            suffix = f'-{values["label"]}' if values.get('label') else ''
+            path = self._capture_directory / f'{identifier}{suffix}.jpg'
+            if not cv2.imwrite(str(path), image):
+                raise RuntimeError(f'could not write {path}')
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except Exception as error:  # noqa: BLE001 - a failed artifact is a failed task
+            self._update(identifier, 'failed', f'capture failed: {error}', code='executor_error')
+            return
+        self._update(identifier, 'succeeded', f'captured {path.name}',
+                     result={'path': str(path), 'sha256': digest, 'stamp': frame[1], 'camera': camera})
 
     def _active(self):
         return self._journal.active()
@@ -673,8 +863,10 @@ class TaskGateway(Node):
             self._release_requests(identifier, row)
 
     def _release_requests(self, identifier, row):
-        for kind, client in (('send', None), ('result', self._result_clients[row['capability']]),
-                             ('cancel', self._cancel_clients[row['capability']])):
+        clients = ([('send', None), ('result', self._result_clients[row['capability']]),
+                    ('cancel', self._cancel_clients[row['capability']])]
+                   if 'action' in CAPABILITIES[row['capability']] else [])
+        for kind, client in clients:
             key = (kind, identifier)
             future = self._pending.pop(key, None)
             if future is not None:
@@ -743,6 +935,9 @@ class TaskGateway(Node):
         check_object(self._schema(capability), values, now=time.time())
         if not self._enabled[capability]:
             raise Refused('capability_unavailable', 'capability disabled by this deployment profile')
+        if request is not None and not self._authority.allows(request.get('owner', ''), capability):
+            raise Refused('authority_denied', f'{request.get("owner", "")} may not submit {capability}',
+                          next_condition='use_owner')
         if 'check' in spec:
             spec['check'](self, values)
         resources = CAPABILITY_RESOURCES[capability]
@@ -752,7 +947,9 @@ class TaskGateway(Node):
         if any(self._observed.values()) or self._children.busy():
             raise Refused('resource_busy', 'another ROS client has an active navigation, exploration, search, skill or arm goal',
                           holders=[{'resource': 'base', 'task_id': '', 'owner': 'external ROS client'}])
-        if not self._action_clients[capability].server_is_ready():
+        native = bool(spec.get('native'))
+        delegated = capability == 'navigate' and self._rmf is not None
+        if not (native or delegated) and not self._action_clients[capability].server_is_ready():
             raise Refused('capability_unavailable', 'capability action server unavailable',
                           retryable=True, next_condition='wait_capability_ready')
         effective = spec['effective'](self, values) if 'effective' in spec else None
@@ -1065,10 +1262,16 @@ class TaskGateway(Node):
         if row is not None and row['capability'] == 'search':
             # The label the detector asks for while this search holds the query; it restores its own on release.
             holder['query'] = [json.loads(row['parameters'])['query']]
-        if state != self._resource_snapshot:
-            self._resource_snapshot = state
-            self._resources.publish(String(data=json.dumps(
-                {'schema': 1, 'journal_id': self._journal.journal_id, 'resources': state}, sort_keys=True)))
+        base = state['base']
+        if self._rmf is not None:
+            base_owner = 'rmf'
+        else:
+            base_owner = base['owner'] if base is not None and base.get('owner') else 'gateway'
+        snapshot = {'schema': 1, 'journal_id': self._journal.journal_id, 'resources': state,
+                    'base_authority': self._base_authority, 'base_owner': base_owner}
+        if snapshot != self._resource_snapshot:
+            self._resource_snapshot = snapshot
+            self._resources.publish(String(data=json.dumps(snapshot, sort_keys=True)))
 
     def _get(self, request, response):
         row = self._row(request.task_id)
@@ -1126,9 +1329,14 @@ class TaskGateway(Node):
         spec, schema = CAPABILITIES[name], self._schema(name)
         properties, effects = schema['properties'], spec['effects']
         preconditions = [
-            {'condition': 'capability_enabled', 'switch': spec['switch'][0], 'satisfied': bool(self._enabled[name])},
-            {'condition': 'action_server_ready', 'action': spec['action'][0],
-             'satisfied': self._action_clients[name].server_is_ready()}]
+            {'condition': 'capability_enabled', 'switch': spec['switch'][0], 'satisfied': bool(self._enabled[name])}]
+        if spec.get('native'):
+            preconditions.append({'condition': 'camera_topics', 'satisfied': bool(self._capture_topics)})
+        elif name == 'navigate' and self._rmf is not None:
+            preconditions.append({'condition': 'rmf_available', 'satisfied': self._rmf.available()})
+        else:
+            preconditions.append({'condition': 'action_server_ready', 'action': spec['action'][0],
+                                  'satisfied': self._action_clients[name].server_is_ready()})
         return {
             'name': name, 'available': all(item['satisfied'] for item in preconditions),
             'parameters': list(properties),
@@ -1150,7 +1358,12 @@ class TaskGateway(Node):
 
     def _capabilities(self, _request, response):
         response.success = True
-        response.message = json.dumps({'schema': 1, 'capabilities': [self._capability(name) for name in CAPABILITIES],
+        response.message = json.dumps({'schema': 1,
+            # Who owns the base right now; a client reads this before submitting.
+            'base_authority': self._base_authority,
+            'base_owner': self._resource_snapshot.get('base_owner') if self._resource_snapshot else None,
+            'authority_policy': self._authority.classes(),
+            'capabilities': [self._capability(name) for name in CAPABILITIES],
             'terminal_states': sorted(TERMINAL),
             # `reason_code` values of a task by kind of state, and what each refusal code means for a retry.
             'reason_codes': {'terminal': sorted({*TERMINAL_CODES, *(code for spec in CAPABILITIES.values()
@@ -1391,6 +1604,12 @@ class TaskGateway(Node):
             self._update(identifier, 'failed', 'capability disabled by this deployment profile before submission',
                          code='capability_disabled')
             return
+        if capability == 'navigate' and self._rmf is not None:
+            self._dispatch_rmf(row, now)
+            return
+        if CAPABILITIES[capability].get('native'):
+            self._execute_capture(row, now)
+            return
         if any(self._observed.values()) or self._children.busy():
             return
         if capability == 'navigate':
@@ -1453,6 +1672,14 @@ class TaskGateway(Node):
         for row in self._active():
             identifier, capability = row['id'], row['capability']
             goal_id = UUID(uuid=list(row['goal_id']))
+            if capability == 'navigate' and self._rmf is not None:
+                # RMF owns this task: submit once, then let _poll_rmf follow the summary.
+                if row['cancel_requested']:
+                    self._update(identifier, 'canceled', 'canceled before RMF submission',
+                                 code='canceled_before_dispatch')
+                elif identifier not in self._sent:
+                    self._dispatch(row, now)
+                continue
             if capability == 'navigate' and not row['cancel_requested']:
                 metadata = json.loads(row['result']).get('_task', {})
                 limits = metadata.get('parameters', {})
@@ -1503,6 +1730,8 @@ class TaskGateway(Node):
                 self._navigation_tick(row, now)
             row = self._row(identifier)
             if row['state'] in TERMINAL:
+                continue
+            if capability not in self._cancel_clients:
                 continue
             if row['cancel_requested'] or identifier in self._pausing or identifier in self._unknown_results:
                 client = self._cancel_clients[capability]

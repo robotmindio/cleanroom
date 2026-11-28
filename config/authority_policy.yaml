@@ -1,0 +1,20 @@
+# Task API authority by owner class (lekiwi_rmf/authority_policy.py).
+# An owner is `<class>/<id>`: openfactory/graphene, fiber/<workflow>, agi/<session>,
+# operator/<id>. This is a capability limit, not authentication: the transport
+# certificate identifies the caller, and `authority` is a policy reference.
+# Safety stops are the supervisor's `/safety/disarm`, never a task capability.
+classes:
+  # Operators may run every task capability. Cancellation without a generation
+  # is already accepted from anyone; this only names what may be submitted.
+  operator:
+    capabilities: ["*"]
+  # Fiber keeps its full task surface; it owns workflows, not the safety path.
+  fiber:
+    capabilities: ["*"]
+  # Production work: move to a station, capture evidence, run qualified skills.
+  # Exploration and search stay with Fiber/AGI and the operator.
+  openfactory:
+    capabilities: ["navigate", "capture", "skill"]
+  # Embodiment sessions explore and search; they may also navigate and run a skill.
+  agi:
+    capabilities: ["explore", "search", "navigate", "skill"]
