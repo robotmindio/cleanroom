@@ -84,10 +84,14 @@ with the load (independent E-stop, unauthorized ZMQ, DDS and rosbridge policy,
 restarts, replay, collision-monitor and arm-workspace stops) are carried over
 explicitly from the unloaded
 [physical-acceptance-evidence-20261004.json](physical-acceptance-evidence-20261004.json);
-they are not relabelled as loaded trials. This braking evidence is preserved;
-the new footprint-prediction collision model has software coverage on isolated
-DDS, and its physical obstacle-response check is still pending. The earlier
-static-zone obstacle test does not qualify the new predictive behavior.
+they are not relabelled as loaded trials. This braking evidence is preserved.
+The new footprint-prediction collision model has software coverage on isolated
+DDS; its exact-body StopZone was re-measured on the assembled robot at
+`travel_stow` on 2026-11-29
+([acceptance gates](evidence/acceptance-gates-20261129.json)), holding the base
+still against a real lidar return. That is a static-zone check, so the moving
+`FootprintApproach` speed reduction for a return outside the body remains
+pending.
 Functional loaded navigation
 observations are in
 [base-payload-evidence-20261006.json](base-payload-evidence-20261006.json).

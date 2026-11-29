@@ -1,0 +1,51 @@
+{
+  "scope": "Finite live acceptance gates on the assembled robot with the deployed predictive-footprint collision model (exact CAD body StopZone + FootprintApproach) and the MoveIt arm-workspace monitor. Production stack stopped for each gate and restored on exit; no acceptance granted.",
+  "date": "2026-11-29",
+  "runner": "scripts/test-acceptance-gates.py",
+  "source_revision": "9e5226f3d6920b2f2bfe9fd1b3ec1f33ae7e0706",
+  "deployed_runtime_revision": "cbb2ee626b5175a570f478be3dd15daa9fe96bfc",
+  "mode": "bounded_test",
+  "checks": {
+    "collision_monitor_obstacle_stop": {
+      "passed": true,
+      "input": "real lidar obstacle",
+      "monitor_action": [
+        "StopZone",
+        1
+      ],
+      "requested_linear_m_s": 0.04,
+      "wheel_max_translation_m": 0.0005193308399160615,
+      "points_in_stop_zone": 38,
+      "nearest_point_m": 0.1542
+    },
+    "arm_workspace_intrusion_stop": {
+      "passed": true,
+      "input": "temporary MoveIt collision object at wrist",
+      "contacts": [
+        [
+          "forearm_collision_proxy",
+          "qualification_workspace_intrusion"
+        ],
+        [
+          "forearm_holder_collision_proxy",
+          "qualification_workspace_intrusion"
+        ],
+        [
+          "forearm_link_collision_proxy",
+          "qualification_workspace_intrusion"
+        ],
+        [
+          "wrist_collision_proxy",
+          "qualification_workspace_intrusion"
+        ]
+      ],
+      "action_accepted": false,
+      "maximum_joint_change_rad": 0.0
+    }
+  },
+  "limitations": [
+    "The obstacle gate places a real lidar return inside the exact-body StopZone, so the stop is the static body zone; it does not by itself measure the moving FootprintApproach speed reduction for a return outside the body.",
+    "Each gate is a single attended trial on dry concrete with the folded travel_stow; it does not re-measure stopping distance, payload or higher speed.",
+    "Source checkout 9e5226f differs from the deployed runtime cbb2ee6 only in tests and documentation, so the exercised runtime code is identical."
+  ]
+}
