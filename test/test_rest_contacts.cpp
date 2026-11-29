@@ -172,6 +172,75 @@ int main(int argc, char** argv)
         type != collision_detection::AllowedCollision::NEVER)
       throw std::runtime_error("the loaded settle exempted a pose pressed past the support");
 
+  // The settle the arm bottoms out in after its own weight slid it past the loaded
+  // settle (docs/evidence/settled-rest-20261129.json). It is 0.24 rad below
+  // travel_stow and nothing overlaps in the model, but it is a rest the arm holds:
+  // the gate closed on it and permission stayed withdrawn. It is accepted as its
+  // own measured placement, and the lift-out and fold to travel_stow stay accepted.
+  const std::array<double, 6> settled{-0.06444292622748293, -1.5558363617778024,
+                                      1.5005995678685313, 1.1921941352084344,
+                                      0.06137421545474586, 0.17920478242965};
+  auto set_settled = [&](moveit::core::RobotState& s) {
+    s.setToDefaultValues(model->getJointModelGroup("arm"), "travel_stow");
+    s.setVariablePosition("arm_shoulder_pan", settled[0]);
+    s.setVariablePosition("arm_shoulder_lift", settled[1]);
+    s.setVariablePosition("arm_elbow_flex", settled[2]);
+    s.setVariablePosition("arm_wrist_flex", settled[3]);
+    s.setVariablePosition("arm_wrist_roll", settled[4]);
+    s.setVariablePosition("arm_gripper", settled[5]);
+    s.update();
+  };
+  set_settled(state);
+  guarded = detector.guardedMatrix(state, forbidden);
+  for (const auto* part : {"forearm_link_collision_proxy", "forearm_holder_collision_proxy"})
+    if (!guarded.getEntry("shoulder_motor_collision_proxy", part, type) ||
+        type != collision_detection::AllowedCollision::ALWAYS)
+      throw std::runtime_error("the settle the arm bottoms out in was rejected");
+  for (const auto& pair : {std::make_pair("shoulder_holder_collision_proxy", "roll_holder_collision_proxy"),
+                           std::make_pair("shoulder_collision_proxy", "roll_holder_collision_proxy")})
+    if (!guarded.getEntry(pair.first, pair.second, type) ||
+        type != collision_detection::AllowedCollision::ALWAYS)
+      throw std::runtime_error("the settled rest lost a guide pair");
+  result.clear();
+  detector.checkSelfCollision(contact_request, result, state,
+      collision_detection::AllowedCollisionMatrix(*srdf));
+  if (result.collision)
+    throw std::runtime_error("the settled rest failed the complete collision check");
+  // The recovery plans straight to travel_stow, so every state of that motion must
+  // keep all four pairs exempt; the first tenth of it leaves the stow ball.
+  {
+    moveit::core::RobotState stow_state(model);
+    stow_state.setToDefaultValues(model->getJointModelGroup("arm"), "travel_stow");
+    stow_state.update();
+    for (int i = 0; i <= 20; ++i)
+    {
+      const double t = i / 20.0;
+      state = stow_state;
+      state.setVariablePosition("arm_shoulder_pan", settled[0] + t * (0.0092 - settled[0]));
+      state.setVariablePosition("arm_shoulder_lift", settled[1] + t * (-1.7967 - settled[1]));
+      state.setVariablePosition("arm_elbow_flex", settled[2] + t * (1.6249 - settled[2]));
+      state.setVariablePosition("arm_wrist_flex", settled[3] + t * (1.2306 - settled[3]));
+      state.setVariablePosition("arm_wrist_roll", settled[4] + t * (-0.0077 - settled[4]));
+      state.update();
+      guarded = detector.guardedMatrix(state, forbidden);
+      for (const auto& pair : {std::make_pair("shoulder_motor_collision_proxy", "forearm_link_collision_proxy"),
+                               std::make_pair("shoulder_motor_collision_proxy", "forearm_holder_collision_proxy"),
+                               std::make_pair("shoulder_holder_collision_proxy", "roll_holder_collision_proxy"),
+                               std::make_pair("shoulder_collision_proxy", "roll_holder_collision_proxy")})
+        if (!guarded.getEntry(pair.first, pair.second, type) ||
+            type != collision_detection::AllowedCollision::ALWAYS)
+          throw std::runtime_error("the stow motion from the settled rest was blocked");
+    }
+  }
+  // Lifted well above the settled placement it is neither this rest nor travel_stow.
+  set_settled(state);
+  state.setVariablePosition("arm_shoulder_lift", settled[1] + 0.12);
+  state.update();
+  guarded = detector.guardedMatrix(state, forbidden);
+  if (!guarded.getEntry("shoulder_motor_collision_proxy", "forearm_link_collision_proxy", type) ||
+      type != collision_detection::AllowedCollision::NEVER)
+    throw std::runtime_error("the settled rest accepted a pose lifted off it");
+
   // The operator-repositioned fold from the same record is the pose the arm
   // actually rested in after a hand correction. Only the forearm holder stays
   // in modeled contact, so that pair is the support and nothing else is exempt.
@@ -297,11 +366,12 @@ int main(int argc, char** argv)
       rest_allowed.setEntry(pair.link1_, pair.link2_, true);
   // Only the folds are settle measurements; the two SRDF free poses are exact
   // qualified placements.
-  const std::array<std::array<double, 6>, 4> rests{{
+  const std::array<std::array<double, 6>, 5> rests{{
     {0.8975979010256552, -1.0172776211624093, 1.6141418664598108, 0.808605288616274, -0.016877909250054834, 0.1805224646533974},
     {0.8991322564120239, -0.9789187365031932, 1.6126075110734421, 0.7825212470480071, -0.015343553863686354, 0.1805224646533974},
     {0.8975979010256552, -0.9651095380258754, 1.5727142710278574, 0.4955967897970711, -0.016877909250054834, 0.17788710020590257},
     {0.015343553863686438, -1.0341555304124643, 1.56964556025512, 0.7441623623887911, -0.11507665397764821, 0.17788710020590257},
+    {-0.06444292622748293, -1.5558363617778024, 1.5005995678685313, 1.1921941352084344, 0.06137421545474586, 0.17920478242965},
   }};
   for (const auto& rest : rests)
   {

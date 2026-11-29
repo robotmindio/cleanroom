@@ -52,6 +52,10 @@ RESTS = (
      'arm_wrist_flex': 0.4955967897970711, 'arm_wrist_roll': -0.016877909250054834},
     {'arm_shoulder_lift': -1.4223, 'arm_elbow_flex': 1.6203,
      'arm_wrist_flex': 1.0342, 'arm_wrist_roll': -0.0061},
+    # The settle the arm bottoms out in after sliding past the loaded settle
+    # (docs/evidence/settled-rest-20261129.json): 0.24 rad below travel_stow.
+    {'arm_shoulder_lift': -1.5558363617778024, 'arm_elbow_flex': 1.5005995678685313,
+     'arm_wrist_flex': 1.1921941352084344, 'arm_wrist_roll': 0.06137421545474586},
 )
 REST_BOUNDS = {'arm_shoulder_lift': 0.15, 'arm_elbow_flex': 0.07,
                'arm_wrist_flex': 0.12, 'arm_wrist_roll': 0.15}

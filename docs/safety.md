@@ -213,7 +213,11 @@ into the servo stays under 0.4 mm. Pan and the wrist do not move the forearm
 pair, so they stay free. The loaded settle rests 6-8 mm further along the
 corridor than the earlier records and up to 0.10 rad from them, so it is its own
 reference: without it the arm's own weight revoked its permission and left it
-unable to stow. Pressing into the support
+unable to stow. The pose the arm bottoms out in after sliding past that settle is
+its own reference too: it is 0.24 rad below `travel_stow`, 28 mm short of it and
+0.117 rad from the free-pose bound, and no rest pair overlaps there, so only the
+measured placement keeps the arm's own rest valid ([settled
+rest](evidence/settled-rest-20261129.json)). Pressing into the support
 is bounded by the never-exempt main forearm body, which meets the servo within
 0.01 rad of elbow pivot-in on the folds; a pose whose forearm body intersects the
 servo is rejected.
@@ -242,7 +246,8 @@ leaves the arm for an operator. It acts only while `safety/driver_state` reports
 `ARMED`: a disarmed driver aborts the trajectory, so waiting keeps the attempts
 and the give-up state for a real motion. Because the map is withheld until the
 arm is stowed, `scripts/deploy-split.sh` arms the robot and lets recovery stow it
-before it requires navigation readiness. It has been exercised against stand-in MoveIt
+before it requires navigation readiness; that readiness check still requires
+Nav2, the map, the stow and a fresh base lease. It has been exercised against stand-in MoveIt
 services; `scripts/test-settle-recovery.py` drives the powered arm to each
 measured rest placement and waits for the unattended return to
 `travel_stow`, recording every trial under `docs/evidence/`. Its `--torque-cut`
@@ -253,7 +258,9 @@ evidence record](evidence/supported-rest-20261116.json).
 Base motion still requires the accepted `travel_stow` posture within the production
 `stow_tolerance` (0.08 rad). Torque-off requires `travel_stow` or a measured rest
 placement, because those are the poses an unpowered arm rests in; this record
-grants no new transport or physical trajectory acceptance.
+grants no new transport or physical trajectory acceptance. `scripts/deploy-split.sh`
+checks that with the staged release's own rest family, since that is the release
+that will enforce it after the switch.
 
 The motor host validates every streamed or locally sampled action before writing
 it to LeRobot. Base commands are checked against the tracked Nav2 limits after

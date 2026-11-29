@@ -184,18 +184,20 @@ public:
             s.setVariablePosition("arm_gripper", 0.17788710020590257);
           },
           {0, 1}, into_support_m, away_from_support_m, lateral_m, release_rot_rad),
-        // Operator-repositioned fold from the same record. Only the forearm
-        // holder stays in modeled contact here, and it is the pose the arm
-        // actually rests in after a hand repositioning, so the start state must
-        // be accepted for any plan to be requested at all.
+        // The settle the arm bottoms out in once its own weight has slid it past
+        // the loaded settle, 0.24 rad below travel_stow and 28 mm short of it
+        // (docs/evidence/settled-rest-20261129.json). Nothing overlaps in the
+        // model here: the pose is a rest the arm holds, and without this reference
+        // the gate closed on it, permission stayed withdrawn and the arm could
+        // neither be stowed nor have its torque cut safely.
         make_corridor_ref([&](moveit::core::RobotState& s) {
             s.setToDefaultValues(arm, "travel_stow");
-            s.setVariablePosition("arm_shoulder_pan", 0.8975979010256552);
-            s.setVariablePosition("arm_shoulder_lift", -0.9651095380258754);
-            s.setVariablePosition("arm_elbow_flex", 1.5727142710278574);
-            s.setVariablePosition("arm_wrist_flex", 0.4955967897970711);
-            s.setVariablePosition("arm_wrist_roll", -0.016877909250054834);
-            s.setVariablePosition("arm_gripper", 0.17788710020590257);
+            s.setVariablePosition("arm_shoulder_pan", -0.06444292622748293);
+            s.setVariablePosition("arm_shoulder_lift", -1.5558363617778024);
+            s.setVariablePosition("arm_elbow_flex", 1.5005995678685313);
+            s.setVariablePosition("arm_wrist_flex", 1.1921941352084344);
+            s.setVariablePosition("arm_wrist_roll", 0.06137421545474586);
+            s.setVariablePosition("arm_gripper", 0.17920478242965);
           },
           {0, 1}, into_support_m, away_from_support_m, lateral_m, release_rot_rad),
       };
@@ -210,6 +212,18 @@ public:
           {2}, {0.025}, {0.10}),
         make_ref([&](moveit::core::RobotState& s) { s.setToDefaultValues(arm, "supported_rest"); },
           {2}, {0.025}, {0.10}),
+        // The settle above sits 0.10 rad from travel_stow with no modeled overlap,
+        // so it is measured with the same settle bound as the folded placements.
+        make_ref([&](moveit::core::RobotState& s) {
+            s.setToDefaultValues(arm, "travel_stow");
+            s.setVariablePosition("arm_shoulder_pan", -0.06444292622748293);
+            s.setVariablePosition("arm_shoulder_lift", -1.5558363617778024);
+            s.setVariablePosition("arm_elbow_flex", 1.5005995678685313);
+            s.setVariablePosition("arm_wrist_flex", 1.1921941352084344);
+            s.setVariablePosition("arm_wrist_roll", 0.06137421545474586);
+            s.setVariablePosition("arm_gripper", 0.17920478242965);
+          },
+          {2}, {0.020}, {0.10}),
       };
       supports_.push_back(std::move(shoulder_holder));
 
@@ -248,6 +262,17 @@ public:
             s.setVariablePosition("arm_wrist_flex", 0.7825212470480071);
             s.setVariablePosition("arm_wrist_roll", -0.015343553863686354);
             s.setVariablePosition("arm_gripper", 0.1805224646533974);
+          },
+          {3}, {0.020}, {0.10}),
+        // Same measured settle, for the second guide pair.
+        make_ref([&](moveit::core::RobotState& s) {
+            s.setToDefaultValues(arm, "travel_stow");
+            s.setVariablePosition("arm_shoulder_pan", -0.06444292622748293);
+            s.setVariablePosition("arm_shoulder_lift", -1.5558363617778024);
+            s.setVariablePosition("arm_elbow_flex", 1.5005995678685313);
+            s.setVariablePosition("arm_wrist_flex", 1.1921941352084344);
+            s.setVariablePosition("arm_wrist_roll", 0.06137421545474586);
+            s.setVariablePosition("arm_gripper", 0.17920478242965);
           },
           {3}, {0.020}, {0.10}),
       };

@@ -35,8 +35,9 @@ def test_a_measured_support_is_a_resting_place_for_a_torque_cut():
     assert check.stow_errors(stow, names, values), "the support must not be mistaken for travel_stow"
 
 
-def test_the_measured_loaded_settle_qualifies_a_torque_cut():
-    record = json.loads((ROOT / "docs/evidence/loaded-settle-20261129.json").read_text())
+@pytest.mark.parametrize("evidence", ["loaded-settle-20261129.json", "settled-rest-20261129.json"])
+def test_a_measured_settle_qualifies_a_torque_cut(evidence):
+    record = json.loads((ROOT / "docs/evidence" / evidence).read_text())
     measured = record["settled_joint_positions_rad"]
     assert check.rest_placement(list(measured), list(measured.values()))
 

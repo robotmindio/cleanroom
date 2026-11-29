@@ -29,14 +29,21 @@ ROOT = pathlib.Path(__file__).parents[1]
 def test_every_deployment_torque_cut_rechecks_fresh_stow(
         tmp_path, stow_checks, rpc_failures, invocations, expected, events):
     source = (ROOT / 'scripts/deploy-split.sh').read_text()
-    start = source.index('disarm() {')
-    function = source[start:source.index('\n}\n', start) + 3]
+
+    def function_of(name):
+        start = source.index(name + '() {')
+        return source[start:source.index('\n}\n', start) + 3]
+
+    function = function_of('disarm')
     calls = tmp_path / 'calls'
     checks = tmp_path / 'checks'
     checks.write_text(stow_checks.replace(' ', '\n') + '\n')
+    release = tmp_path / 'release'
+    (release / 'install/lekiwi_rmf/lib/python3.12/site-packages').mkdir(parents=True)
     harness = r'''
 set -euo pipefail
 PROJECT_ROOT=/qualified/source
+compute_release=$LEKIWI_TEST_RELEASE
 wait_for() { return 0; }
 die() { echo "$*" >&2; exit 1; }
 sleep() { :; }
@@ -58,8 +65,8 @@ timeout() {
 }
 '''
     env = {**os.environ, 'LEKIWI_TEST_CALLS': str(calls), 'LEKIWI_TEST_CHECKS': str(checks),
-           'LEKIWI_TEST_RPC_FAILURES': str(rpc_failures)}
-    result = subprocess.run(['bash', '-c', harness + function + '\n' + 'disarm\n' * invocations],
+           'LEKIWI_TEST_RELEASE': str(release), 'LEKIWI_TEST_RPC_FAILURES': str(rpc_failures)}
+    result = subprocess.run(['bash', '-c', harness + function + function_of('rest_check') + '\n' + 'disarm\n' * invocations],
                             env=env, text=True, capture_output=True, timeout=5)
     assert result.returncode == expected, result.stderr
     assert calls.read_text().splitlines() == events

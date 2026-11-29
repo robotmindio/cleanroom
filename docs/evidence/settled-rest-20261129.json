@@ -1,0 +1,28 @@
+{
+  "scope": "rest the arm bottoms out in on the shoulder-servo support after its own weight slides it past the loaded settle; measured while qualifying automatic recovery",
+  "date": "2026-11-29",
+  "revision": "8f1a14223393b3e5ffe76866bc14a21cf927e20c",
+  "method": "A deployment started the stack disarmed with the arm on its support (pose from the previous settle). arm_rest_recovery asked MoveIt to plan to travel_stow while the driver was disarmed, the driver aborted the goal, and the workspace monitor withdrew arm permission at the fold, so the driver cut torque and the arm slid further. Joint positions were read from /joint_states after it stopped and were identical across 45 s of samples with torque off. The rest-pair geometry was measured with the collision gate in src/rest_collision_env.hpp.",
+  "settled_joint_positions_rad": {
+    "arm_shoulder_pan": -0.06444292622748293,
+    "arm_shoulder_lift": -1.5558363617778024,
+    "arm_elbow_flex": 1.5005995678685313,
+    "arm_wrist_flex": 1.1921941352084344,
+    "arm_wrist_roll": 0.06137421545474586,
+    "arm_gripper": 0.17920478242965
+  },
+  "modelled_contact": {
+    "rest_pairs_in_contact": false,
+    "forearm_body_in_contact": false
+  },
+  "distance_from_recorded_references": {
+    "travel_stow": {"angle_rad": 0.116563, "along_support_m": 0.0276775, "lateral_m": 0.0032933},
+    "shoulder_corner_fold": {"angle_rad": 0.652101, "along_support_m": -0.0594634, "lateral_m": 0.0165389},
+    "supported_fold": {"angle_rad": 0.688926, "along_support_m": -0.0632337, "lateral_m": 0.0189014},
+    "operator_repositioned_fold": {"angle_rad": 0.662842, "along_support_m": -0.0645685, "lateral_m": 0.019787},
+    "loaded_settle": {"angle_rad": 0.590727, "along_support_m": -0.0577763, "lateral_m": 0.0155456}
+  },
+  "finding": "The settle is a rest the arm holds 0.24 rad below travel_stow, 28 mm short of it and 0.117 rad away, with no modelled overlap on any rest pair or on the never-exempt forearm body. The free-pose bound at travel_stow (25 mm, 0.10 rad) and every folded corridor rejected it, so MoveIt withdrew permission, the driver disarmed, and the arm slid from the fold into this pose. The torque-off gate also refused it, so the arm was left unable to stow and unable to be deployed over without a hand placement.",
+  "resolution": "The settle is a support reference of its own on all three supports, with the folded corridor bounds on the forearm pairs (4 mm into the support, 15 mm away, 2 mm lateral, 0.06 rad) and the 20 mm, 0.10 rad settle bound on the two guide pairs. The first tenth of the plan to travel_stow leaves the stow bound, so the reference also keeps that motion valid. The main forearm body against the servo is still never exempt, and the recovery and torque-off gate now share this measured placement.",
+  "note": "This record reports one measured placement. It is not a load calibration, and it does not qualify the arm for transport or for base motion, which still requires travel_stow within 0.08 rad."
+}
