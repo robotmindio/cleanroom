@@ -590,9 +590,28 @@ def test_live_acceptance_requirement_is_base_only():
     node = None
     try:
         node = SafetySupervisor()
+        # The physical profile leaves scan and depth optional, so neither is a
+        # requirement; acceptance still gates the base alone.
+        assert "scan" not in node._machine.requirements
+        assert "depth_stream" not in node._machine.requirements
+        assert "depth" not in node._machine.requirements
         assert node._machine.requirements["acceptance"] == Requirement(
             2**62, base=True, arm=False
         )
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.shutdown()
+
+
+def test_scan_and_depth_gates_withdraw_base_permission_when_enabled():
+    rclpy = pytest.importorskip("rclpy")
+    production = Path(__file__).parents[1] / "config" / "safety_production.yaml"
+    rclpy.init(args=["--ros-args", "--params-file", str(production),
+                     "-p", "require_scan:=true", "-p", "require_depth:=true"])
+    node = None
+    try:
+        node = SafetySupervisor()
         assert node._machine.requirements["scan"].max_age_ns == 500_000_000
         assert node._machine.requirements["depth"] == Requirement(
             500_000_000, base=False, arm=True, tolerate_invalid=True
@@ -697,7 +716,10 @@ def test_close_or_unreadable_depth_does_not_strand_the_stowed_base(points):
     import rclpy
 
     production = Path(__file__).parents[1] / "config" / "safety_production.yaml"
-    rclpy.init(args=["--ros-args", "--params-file", str(production)])
+    # The physical profile now leaves scan/depth optional; enable them here to
+    # exercise the depth-health gating the code still supports.
+    rclpy.init(args=["--ros-args", "--params-file", str(production),
+                     "-p", "require_scan:=true", "-p", "require_depth:=true"])
     node = None
     try:
         node = SafetySupervisor()

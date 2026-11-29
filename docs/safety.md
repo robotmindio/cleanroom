@@ -31,12 +31,19 @@ motion also requires the arm inside the accepted stow pose.
 | Input | Topic | Purpose |
 | --- | --- | --- |
 | Driver state | `safety/driver_state` | Motor-link and torque state |
-| Full scan | `/scan` | Obstacle coverage and freshness |
-| Depth | `/camera/depth/points` | Arm-workspace obstacles |
 | Odometry | `/odom` | Base state |
 | Joint state | `/joint_states` | Arm feedback and stow interlock |
 | Motor health | `/hardware/diagnostics` | Servo and bus faults |
 | Arm collision gate | `/safety/arm_workspace_clear` | Live MoveIt scene/state validity |
+
+`/scan` and `/camera/depth/points` are mounted and published but **not
+required** on the physical robot (`require_scan` and `require_depth` are
+false). An offline sensor withdraws no permission: the base keeps moving while
+the collision monitor's `/scan` source is silent, and the arm keeps moving
+while MoveIt's workspace cloud is silent. Each is the sole guard for its scope,
+so an offline sensor leaves that scope unguarded until it returns. Set either
+key true to restore its freshness gate. Simulation keeps both gates true, so it
+still exercises permission withdrawal.
 
 `/imu/data`, `/battery_state`, `safety/bumper_active` and `safety/estop_active`
 are not required, because the robot has no source for them (see the table
@@ -92,6 +99,16 @@ DDS; its exact-body StopZone was re-measured on the assembled robot at
 still against a real lidar return. That is a static-zone check, so the moving
 `FootprintApproach` speed reduction for a return outside the body remains
 pending.
+
+**Sensor-gate policy change (2026-11-29):** the production supervisor no longer
+gates motion on `/scan` or `/camera/depth/points` (`require_scan` and
+`require_depth` are false), so a lidar or Astra disconnect no longer withdraws
+base or arm permission. The record's `scan_disconnect`/`depth_disconnect` fault
+tests describe the previous policy; `validate_acceptance_file` still requires
+them, so the record now asserts behavior the runtime does not implement and
+needs re-validation under the new policy. The physical fault runners skip those
+two steps while the gates are off.
+
 Functional loaded navigation
 observations are in
 [base-payload-evidence-20261006.json](base-payload-evidence-20261006.json).
@@ -183,14 +200,13 @@ them. Full surrounding coverage needs a moved lidar or a second sensor.
 
 The Astra depth cloud is not a collision-monitor source: it faces
 sideways/rearward and its minimum depth (~0.55 m) lies beyond both zones, so it
-cannot see an obstacle inside them. `require_depth` gates base motion on its
-freshness and a valid XYZ frame layout, including fresh frames with no returns.
-Nearby or unreadable surfaces therefore do not strand the stowed base when the
-lidar is healthy. Missing, stale, malformed or stampless depth frames still
-withdraw base permission. Arm motion additionally requires enough valid depth
-measurements; an empty or blind cloud continues to deny the arm. The attended
-base qualification mode still requires both scopes. Obstacles below the LD06
-plane are not detected.
+cannot see an obstacle inside them. `require_depth` is false on the physical
+robot, so a missing, stale, malformed or blind depth stream withdraws no
+permission: the base is not gated on the Astra, and the arm no longer requires
+valid depth from it. The Astra still feeds the SLAM cloud and MoveIt's
+workspace cloud, so an offline Astra degrades localization and arm-workspace
+obstacles without withdrawing permission. Set `require_depth` true to restore
+the gate. Obstacles below the LD06 plane are not detected.
 The Astra compactor retains every finite return when a sparse frame fits its
 existing point budget, avoiding an artificial arm-depth fault from sampling
 between valid pixels. Larger frames retain the tracked eight-pixel stride;

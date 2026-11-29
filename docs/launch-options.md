@@ -191,8 +191,8 @@ until hardware publishes them:
 | Input | Topic | Purpose |
 | --- | --- | --- |
 | Driver state | `safety/driver_state` | Motor-link and torque state |
-| Full scan | `/scan` | Obstacle coverage and freshness |
-| Depth | `/camera/depth/points` | Arm-workspace obstacles |
+| Full scan (not required) | `/scan` | Obstacle coverage and freshness |
+| Depth (not required) | `/camera/depth/points` | Arm-workspace obstacles |
 | Odometry | `/odom` | Base state |
 | IMU (not required) | `/imu/data` | Base dynamics |
 | Joint state | `/joint_states` | Arm feedback and stow interlock |
@@ -201,6 +201,12 @@ until hardware publishes them:
 | Battery (not required) | `/battery_state` | Voltage and charge limits |
 | Motor health | `/hardware/diagnostics` | Servo/bus faults |
 | Arm collision gate | `/safety/arm_workspace_clear` | Live MoveIt scene/state validity |
+
+`require_scan` and `require_depth` are false on the physical robot: the base
+and arm keep working when the lidar or Astra is offline, at the cost of that
+scope's obstacle coverage (the collision monitor and MoveIt workspace cloud
+simply have no source). Set either true to restore its freshness gate;
+simulation keeps both true.
 
 `config/safety_acceptance.yaml` records the validated physical acceptance
 scope; its conditions, speeds and stopping budget are listed under

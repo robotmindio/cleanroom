@@ -8,6 +8,11 @@ safety_supervisor:
     # Gazebo currently owns base actuation directly and has no hardware driver.
     require_driver_state: false
     require_acceptance: false
+    # Simulation keeps the scan and depth gates that the physical profile
+    # dropped, so the continuous permission withdrawal MoveIt and the stow
+    # interlock rely on stays exercised (see scripts/sim-qualification.py).
+    require_scan: true
+    require_depth: true
     # The simulated robot's own CAD geometry occludes 71 degrees of its scan;
     # 4.8 rad still requires 275 degrees of usable coverage. The physical profile has separately measured coverage.
     minimum_scan_coverage: 4.8

@@ -203,8 +203,12 @@ class FaultTest(navigation.Test):
                 lambda:self.remote(['sudo','-n','systemctl','start','lekiwi-host.service'],Twist()),
                 'driver:')
             return
-        for name,unit,reason in [('scan_disconnect','lekiwi-lidar.service','scan:'),
-                                 ('depth_disconnect','lekiwi-astra.service','depth:')]:
+        gates = navigation.required_safety_inputs()
+        for name,unit,reason,key in [('scan_disconnect','lekiwi-lidar.service','scan:','require_scan'),
+                                     ('depth_disconnect','lekiwi-astra.service','depth:','require_depth')]:
+            if not gates.get(key, True):
+                print('skip', name, ':', key, 'is false in the production profile', flush=True)
+                continue
             self.fault(name,
                 lambda command,u=unit:self.remote(['sudo','-n','systemctl','stop',u],command),
                 lambda u=unit:self.remote(['sudo','-n','systemctl','start',u],Twist()),reason)
