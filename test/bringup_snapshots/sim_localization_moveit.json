@@ -321,6 +321,7 @@
      "nav2_params_file": "$(share lekiwi_rmf)/config/nav2_params.yaml",
      "permission_timeout": 0.5,
      "publish_frequency": 20.0,
+     "qualification_mode": false,
      "require_acceptance": false,
      "require_arm_workspace": true,
      "require_battery": false,

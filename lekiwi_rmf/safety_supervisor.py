@@ -213,6 +213,10 @@ class SafetySupervisor(Node):
         self.declare_parameter("stow_joint_positions", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
         self.declare_parameter("require_acceptance", True)
         self.declare_parameter("bounded_base_test", False)
+        # TEST ONLY (qualification_mode:=true): relaxes the scan/depth gates for a
+        # test battery, never a production launch. Marked on safety/test_mode and
+        # in diagnostics so a permissive run is never mistaken for qualified.
+        self.declare_parameter("qualification_mode", False)
         self.declare_parameter("acceptance_file", "")
         self.declare_parameter("nav2_params_file", "")
 
@@ -220,6 +224,12 @@ class SafetySupervisor(Node):
         # enforcement must not change independently at runtime.
         self._strict = bool(self.get_parameter("strict").value)
         self._bounded_base_test = bool(self.get_parameter("bounded_base_test").value)
+        self._qualification_mode = bool(self.get_parameter("qualification_mode").value)
+        if self._qualification_mode:
+            self.get_logger().warn(
+                "qualification_mode: scan/depth freshness gates are relaxed for testing; "
+                "this launch is NOT production-qualified"
+            )
         sensor_timeout = positive_seconds_ns(float(self.get_parameter("sensor_timeout").value), "sensor_timeout")
         depth_timeout = positive_seconds_ns(float(self.get_parameter("depth_timeout").value), "depth_timeout")
         state_timeout = positive_seconds_ns(float(self.get_parameter("state_timeout").value), "state_timeout")
@@ -332,6 +342,7 @@ class SafetySupervisor(Node):
         self._base_pub = self.create_publisher(Bool, "safety/base_motion_permitted", latched)
         self._arm_pub = self.create_publisher(Bool, "safety/arm_motion_permitted", latched)
         self._stow_pub = self.create_publisher(Bool, "safety/arm_stowed", latched)
+        self._test_mode_pub = self.create_publisher(Bool, "safety/test_mode", latched)
         self._diagnostics_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
         self.create_subscription(String, "safety/driver_state", self._on_driver, latched)
         self.create_subscription(LaserScan, "/scan", self._on_scan, sensor_qos)
@@ -534,6 +545,7 @@ class SafetySupervisor(Node):
         self._base_pub.publish(base)
         self._arm_pub.publish(arm)
         self._stow_pub.publish(Bool(data=decision.arm_stowed))
+        self._test_mode_pub.publish(Bool(data=self._qualification_mode))
 
         status = DiagnosticStatus()
         status.name = "lekiwi/safety_supervisor"
@@ -547,6 +559,7 @@ class SafetySupervisor(Node):
             KeyValue(key="faults", value="; ".join(decision.faults)),
             KeyValue(key="latched_faults", value="; ".join(decision.latched_faults)),
             KeyValue(key="bounded_base_test", value=str(self._bounded_base_test).lower()),
+            KeyValue(key="test_mode", value=str(self._qualification_mode).lower()),
         ]
         diagnostics = DiagnosticArray()
         diagnostics.header.stamp = self.get_clock().now().to_msg()

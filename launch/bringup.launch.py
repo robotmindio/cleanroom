@@ -142,6 +142,7 @@ def _stack(context):
     nav2_launch = lambda name: PathJoinSubstitution([FindPackageShare("nav2_bringup"), "launch", name])  # noqa: E731
     flag = lambda name: LaunchConfiguration(name).perform(context) == "true"  # noqa: E731
     bounded_base_test = flag("bounded_base_test")
+    qualification_mode = flag("qualification_mode")
     start_telemetry = flag("start_telemetry")
     test_stage = LaunchConfiguration('base_test_stage').perform(context)
     if test_stage and not bounded_base_test:
@@ -167,7 +168,14 @@ def _stack(context):
         qualification,
     )
     # Simulation layers its few differences over the physical robot's profile.
-    safety_params_files = [config("safety_production.yaml"), *([config("safety_simulation.yaml")] if sim else [])]
+    # qualification_mode is a TEST-ONLY overlay (see safety_qualification.yaml):
+    # it relaxes the scan/depth gates for a test battery and is marked by the
+    # supervisor on safety/test_mode. Production launches never include it.
+    safety_params_files = [
+        config("safety_production.yaml"),
+        *([config("safety_simulation.yaml")] if sim else []),
+        *([config("safety_qualification.yaml")] if qualification_mode else []),
+    ]
     lease = permission_timeout(Path(get_package_share_directory("lekiwi_rmf")) / "config")
     use_sim_time = str(sim)
 
@@ -181,6 +189,7 @@ def _stack(context):
         parameters=[*safety_params_files, {
             "use_sim_time": sim,
             "bounded_base_test": bounded_base_test,
+            "qualification_mode": qualification_mode,
             # Simulation keeps its qualified enforcement; real mode is strict only
             # for larger robots that opt in with safety_policy:=strict.
             "strict": sim or strict_policy,
@@ -495,6 +504,7 @@ def generate_launch_description():
             DeclareLaunchArgument("headless", default_value="true", choices=["true", "false"]),
             DeclareLaunchArgument("remote_ip", default_value="127.0.0.1"),
             DeclareLaunchArgument("bounded_base_test", default_value="false", choices=["true", "false"]),
+            DeclareLaunchArgument("qualification_mode", default_value="false", choices=["true", "false"]),
             DeclareLaunchArgument("base_test_stage", default_value=""),
             DeclareLaunchArgument("base_test_linear_limit", default_value=str(test_linear)),
             DeclareLaunchArgument("base_test_angular_limit", default_value=str(test_angular)),

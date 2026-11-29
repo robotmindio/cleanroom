@@ -1654,6 +1654,7 @@
      },
      "permission_timeout": 0.5,
      "publish_frequency": 20.0,
+     "qualification_mode": false,
      "require_acceptance": true,
      "require_arm_workspace": true,
      "require_battery": false,
@@ -1726,7 +1727,9 @@
   "output": "screen",
   "parameters": {
    "camera_ids": [
-    "front"
+    "front",
+    "wrist",
+    "astra_color"
    ],
    "fallback_model_name": "rtdetr_v2_r18",
    "max_rate_hz": 2.0,
@@ -1750,7 +1753,9 @@
   "output": "screen",
   "parameters": {
    "camera_ids": [
-    "front"
+    "front",
+    "wrist",
+    "astra_color"
    ],
    "fallback_model_name": "rtdetr_v2_r18",
    "max_bytes": 2147483648,

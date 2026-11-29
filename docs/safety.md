@@ -53,6 +53,17 @@ electrical or mechanical failure. Arming and recovery behaviour is described in
 [Arming and recovery](launch-options.md#arming-and-recovery) and
 [Current motor-health behavior](#current-motor-health-behavior).
 
+### Qualification mode
+
+`qualification_mode:=true` layers `config/safety_qualification.yaml`, which
+drops the `/scan` and depth freshness gates so the base and arm keep working
+while a test battery runs. With the gates off an offline lidar leaves the base
+obstacle stop unguarded and an offline Astra leaves the arm workspace
+unguarded. It is **test only**: the supervisor marks the run on
+`/safety/test_mode`, in `/diagnostics` (`test_mode=true`) and with a startup
+warning, and production launches never pass it. Revert to the default (gates
+on) before any non-test run.
+
 ## Physical acceptance
 
 Published vendor values for the parts are collected in

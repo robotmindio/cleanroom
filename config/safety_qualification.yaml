@@ -1,0 +1,10 @@
+# TEST ONLY. Loaded only with qualification_mode:=true; never in a production
+# launch. It relaxes the scan and depth freshness gates so the full test battery
+# can run on a robot an operator is actively testing. It is deliberately kept
+# out of config/safety_production.yaml so a production launch stays qualified.
+# The supervisor marks the mode on /safety/test_mode, in /diagnostics
+# (test_mode=true) and in a startup warning.
+safety_supervisor:
+  ros__parameters:
+    require_scan: false
+    require_depth: false

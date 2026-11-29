@@ -1007,6 +1007,25 @@ def test_bounded_test_requires_lease_and_all_measured_inputs():
         rclpy.shutdown()
 
 
+def test_qualification_mode_is_marked_on_the_test_mode_topic_and_diagnostics():
+    import rclpy
+    from diagnostic_msgs.msg import DiagnosticArray
+    rclpy.init(args=['--ros-args', '-p', 'qualification_mode:=true'])
+    node = SafetySupervisor()
+    try:
+        test_mode, diagnostics = [], []
+        node._test_mode_pub = types.SimpleNamespace(publish=test_mode.append)
+        node._diagnostics_pub = types.SimpleNamespace(publish=diagnostics.append)
+        node._publish()
+        assert test_mode[-1].data is True
+        assert any(isinstance(message, DiagnosticArray) for message in diagnostics)
+        values = {item.key: item.value for item in diagnostics[-1].status[0].values}
+        assert values['test_mode'] == 'true'
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
 def test_navigation_test_inherits_all_installed_arguments(tmp_path):
     import runpy
     parse = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/test-navigation.py'))['installed_stack_arguments']

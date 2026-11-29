@@ -127,6 +127,16 @@ def test_permission_consumers_refuse_to_start_without_the_lease(module, node_cla
         rclpy.try_shutdown()
 
 
+def test_qualification_mode_is_a_marked_test_only_overlay():
+    production = find_node(resolve_bringup(profile="wired"), name="safety_supervisor")["parameters"]
+    assert production["require_scan"] is True and production["require_depth"] is True
+    assert production["qualification_mode"] is False
+    relaxed = find_node(resolve_bringup(profile="wired", qualification_mode="true"),
+                        name="safety_supervisor")["parameters"]
+    assert relaxed["require_scan"] is False and relaxed["require_depth"] is False
+    assert relaxed["qualification_mode"] is True
+
+
 def test_simulation_profile_only_overrides_the_physical_profile():
     production = yaml.safe_load((ROOT / "config/safety_production.yaml").read_text())
     simulation = yaml.safe_load((ROOT / "config/safety_simulation.yaml").read_text())
