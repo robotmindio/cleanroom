@@ -1,0 +1,150 @@
+{
+  "scope": "recovery from the folded support, and the torque-off settle at travel_stow",
+  "date": "2026-11-29",
+  "revision": "cbb2ee626b5175a570f478be3dd15daa9fe96bfc",
+  "deployed_revision": "cbb2ee626b5175a570f478be3dd15daa9fe96bfc",
+  "note": "The arm stayed powered on every support pose; only the settle at travel_stow was unpowered. This record reports the trials; it does not grant physical acceptance.",
+  "travel_stow_settle": {
+    "settled_joint_positions_rad": {
+      "arm_shoulder_pan": 0.018412264636423703,
+      "arm_shoulder_lift": -1.7905927358922047,
+      "arm_elbow_flex": 1.6202792880052854,
+      "arm_wrist_flex": 1.2228812429358071,
+      "arm_wrist_roll": -0.00153435538636848,
+      "arm_gripper": 0.1765694179821551
+    },
+    "still_stowed": true,
+    "recovered": true
+  },
+  "rests": [
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.018412264636423703,
+        "arm_shoulder_lift": -1.4223,
+        "arm_elbow_flex": 1.6203,
+        "arm_wrist_flex": 1.0342,
+        "arm_wrist_roll": -0.0061
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 5.819921647998854,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    },
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.018412264636423703,
+        "arm_shoulder_lift": -1.0172776211624093,
+        "arm_elbow_flex": 1.6141418664598108,
+        "arm_wrist_flex": 0.808605288616274,
+        "arm_wrist_roll": -0.016877909250054834
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 22.37813900099718,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    },
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.00920613231821188,
+        "arm_shoulder_lift": -0.9789187365031932,
+        "arm_elbow_flex": 1.6126075110734421,
+        "arm_wrist_flex": 0.7825212470480071,
+        "arm_wrist_roll": -0.015343553863686354
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 21.966307480000978,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    },
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.00920613231821188,
+        "arm_shoulder_lift": -0.9651095380258754,
+        "arm_elbow_flex": 1.5727142710278574,
+        "arm_wrist_flex": 0.4955967897970711,
+        "arm_wrist_roll": -0.016877909250054834
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 18.525669781000033,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    },
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.00920613231821188,
+        "arm_shoulder_lift": -1.0341555304124643,
+        "arm_elbow_flex": 1.56964556025512,
+        "arm_wrist_flex": 0.7441623623887911,
+        "arm_wrist_roll": -0.11507665397764821
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 19.925912251001137,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    },
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.010740487704580498,
+        "arm_shoulder_lift": -1.5558363617778024,
+        "arm_elbow_flex": 1.5005995678685313,
+        "arm_wrist_flex": 1.1921941352084344,
+        "arm_wrist_roll": 0.06137421545474586
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 20.36726548599836,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    },
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.012274843090949145,
+        "arm_shoulder_lift": -1.0172776211624093,
+        "arm_elbow_flex": 1.6141418664598108,
+        "arm_wrist_flex": 0.808605288616274,
+        "arm_wrist_roll": -0.016877909250054834
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 23.066993504999118,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    },
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.00920613231821188,
+        "arm_shoulder_lift": -1.0172776211624093,
+        "arm_elbow_flex": 1.6141418664598108,
+        "arm_wrist_flex": 0.808605288616274,
+        "arm_wrist_roll": -0.016877909250054834
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 21.41803222299859,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    },
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 0.00920613231821188,
+        "arm_shoulder_lift": -0.9589187365031931,
+        "arm_elbow_flex": 1.6126075110734421,
+        "arm_wrist_flex": 0.8325212470480071,
+        "arm_wrist_roll": -0.015343553863686354
+      },
+      "inside_support_region": true,
+      "left_stow": true,
+      "stowed_after_sec": 19.472024874001363,
+      "recovered": true,
+      "final_joint_positions_rad": null
+    }
+  ],
+  "recovered": 9,
+  "attempted": 9,
+  "all_recovered": true
+}

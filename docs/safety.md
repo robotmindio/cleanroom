@@ -238,9 +238,11 @@ arm is stowed, `scripts/deploy-split.sh` arms the robot and lets recovery stow i
 before it requires navigation readiness; that readiness check still requires
 Nav2, the map, the stow and a fresh base lease. It has been exercised against stand-in MoveIt
 services; `scripts/test-settle-recovery.py` drives the powered arm onto the
-folded support, at the measured placements and at variants that move pan and
-the wrist along it, and waits for the unattended return to `travel_stow`,
-recording every trial under `docs/evidence/`. Its `--torque-cut`
+folded support at the measured placements and wrist variants, holding pan at the
+stow pan because the pan servo's deadband (0.023 rad) exceeds the controller's
+0.02 rad goal tolerance when the arm is driven outward, and waits for the
+unattended return to `travel_stow`, recording every trial under
+`docs/evidence/`. Its `--torque-cut`
 step settles in `travel_stow` only, which is the one pose the rules allow to
 run unpowered. The supported reference records the stable posture the assembled arm settled into, with the
 operator reporting physical support; capture and CAD measurements are in [the

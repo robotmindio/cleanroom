@@ -1,0 +1,35 @@
+{
+  "scope": "recovery from the folded support, and the torque-off settle at travel_stow",
+  "date": "2026-11-29",
+  "revision": "cbb2ee626b5175a570f478be3dd15daa9fe96bfc",
+  "deployed_revision": "cbb2ee626b5175a570f478be3dd15daa9fe96bfc",
+  "note": "The arm stayed powered on every support pose; only the settle at travel_stow was unpowered. This record reports the trials; it does not grant physical acceptance.",
+  "travel_stow_settle": {
+    "settled_joint_positions_rad": {
+      "arm_shoulder_pan": -0.006137421545474531,
+      "arm_shoulder_lift": -1.78445531434673,
+      "arm_elbow_flex": 1.6141418664598108,
+      "arm_wrist_flex": 1.2244155983221758,
+      "arm_wrist_roll": -0.00153435538636848,
+      "arm_gripper": 0.17920478242965
+    },
+    "still_stowed": true,
+    "recovered": true
+  },
+  "rests": [
+    {
+      "goal_joint_positions_rad": {
+        "arm_shoulder_pan": 1.3978,
+        "arm_shoulder_lift": -1.4223,
+        "arm_elbow_flex": 1.6203,
+        "arm_wrist_flex": 1.0342,
+        "arm_wrist_roll": -0.0061
+      },
+      "recovered": false,
+      "error": "could not drive the arm to the rest placement: move_group failed (status 6, error -4)"
+    }
+  ],
+  "recovered": 0,
+  "attempted": 1,
+  "all_recovered": false
+}

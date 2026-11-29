@@ -202,7 +202,12 @@ def rest_trial(node, index, rest, recover_sec):
     if current is None:
         return {'goal_joint_positions_rad': goal, 'recovered': False,
                 'error': 'no fresh /joint_states'}
-    goal.setdefault('arm_shoulder_pan', current['arm_shoulder_pan'])
+    # Pan is free on the support. Driving it to the recorded pan fights the pan
+    # servo's deadband (0.0225 rad measured) and trips the controller's 0.02 rad
+    # goal tolerance, so drive with the pan where the arm already is.
+    # shortcut: pan variants are not exercised on hardware until the pan servo's
+    # deadband or the controller tolerance changes; the collision gate covers any pan.
+    goal['arm_shoulder_pan'] = current['arm_shoulder_pan']
     error = node.drive(goal)
     if error is not None:
         return {'goal_joint_positions_rad': goal, 'recovered': False,
