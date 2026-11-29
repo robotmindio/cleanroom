@@ -78,7 +78,7 @@ ros_setup() {
   set -u
   reset_ros2_daemon
 }
-rest_check() { # the release being installed owns the measured rest family
+rest_check() { # the release being installed owns the arm support region
   local site
   site=$(echo "$compute_release"/install/lekiwi_rmf/lib/python*/site-packages)
   [[ -d $site && $site != *" "* ]] || die "the staged release has no lekiwi_rmf package to check the arm"
@@ -94,7 +94,7 @@ disarm() {
     # Startup can re-arm the driver. Every cut, including post-restart calls
     # and retries, needs a new resting-place check.
     rest_check --max-age 0.5 || \
-      die "move the arm onto travel_stow or one of its supports before cutting torque"
+      die "move the arm onto travel_stow or its folded support before cutting torque"
     if response=$(timeout 30 ros2 service call /safety/disarm std_srvs/srv/Trigger '{}' 2>&1) &&
       [[ $response == *"success=True"* ]]; then
       break
@@ -467,7 +467,7 @@ fi
 log "Confirming torque-off and stopping the compute stack"
 # Disarming cuts arm torque; off travel_stow and its supports the unpowered arm falls.
 # The staged release is the one that will run, so it decides where the arm may rest.
-rest_check || die "move the arm onto travel_stow or one of its supports before deploying"
+rest_check || die "move the arm onto travel_stow or its folded support before deploying"
 disarm
 # Older installed units broadcast SIGINT and interrupt RTAB-Map's save when
 # launch forwards it again. Close their launcher before the first unit refresh.

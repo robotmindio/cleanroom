@@ -3,8 +3,9 @@
 
 Anything that cuts arm torque runs this first. Two states qualify: the SRDF
 travel_stow pose within the production supervisor's stow_tolerance, and any
-placement of the measured rest family (the supports the arm physically settles
-on, from lekiwi_rmf.arm_rest_recovery). Everywhere else the unpowered arm falls.
+folded pose in the support region the arm settles on (lekiwi_rmf.arm_rest_recovery),
+because there the forearm pads already carry it. Everywhere else the unpowered
+arm falls.
 A message received after start whose stamp is at most --max-age old must carry
 the arms joints. The gripper group is not required; it cannot fall onto anything.
 Never commands motion.
@@ -56,7 +57,7 @@ def stow_errors(stow, names, positions, tolerance=TOLERANCE):
 
 
 def rest_placement(names, positions):
-    """The measured support the arm rests on, or ``None``."""
+    """The folded support the arm rests on, or ``None``."""
     if len(names) != len(positions) or len(names) != len(set(names)):
         return None
     measured = {name: float(position) for name, position in zip(names, positions)}
@@ -99,10 +100,10 @@ def main():
                 rest = rest_placement(message.name, message.position)
                 if rest is not None:
                     measured = dict(zip(message.name, message.position))
-                    print("arm rests on a measured support: " + ", ".join(
+                    print("arm rests on its folded support: " + ", ".join(
                         f"{name} {measured[name]:+.3f}" for name in rest))
                     return 0
-                print("arm is not in travel_stow and not on a measured support: " + ", ".join(
+                print("arm is not in travel_stow and not on its folded support: " + ", ".join(
                     f"{name} {'missing' if error is None else f'{error:+.3f} rad'}" for name, error in errors.items()),
                     file=sys.stderr)
                 return 1

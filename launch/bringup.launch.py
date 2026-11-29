@@ -333,8 +333,8 @@ def _stack(context):
             ),
             # The driver keeps the arm armed, so a power-up or a re-arm can leave it
             # resting on its supports, where the base lease withholds motion. The
-            # collision gate accepts that measured rest family; this plans and executes
-            # only the return to travel_stow. Off in simulation, which starts stowed.
+            # collision gate accepts the folded support; this plans and executes only
+            # the return to travel_stow. Off in simulation, which starts stowed.
             Node(
                 package="lekiwi_rmf",
                 executable="arm_rest_recovery",

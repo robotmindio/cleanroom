@@ -110,17 +110,18 @@ intrusion stop are in the acceptance record. Tracked in
 - Qualify automatic recovery on power-up after the arm settles under gravity
   into an expected support pose. With the approved payload and healthy safety
   inputs, the arm must separate from the support and reach `travel_stow` without
-  manual repositioning. The guard admits the measured elbow unpivot and the
-  measured settle band, and one operator-repositioned fold was planned and
+  manual repositioning. The collision gate admits the folded support by contact
+  at any pan and wrist, and one operator-repositioned fold was planned and
   executed out to a confirmed `travel_stow` on 2026-11-28 from a rearmed,
   stationary pose. `arm_rest_recovery` now plans and executes that return
-  automatically from the measured rest family; it has only been exercised
+  automatically from the folded support region; it has only been exercised
   against stand-in MoveIt services, so the robot settle sequence, the variation
   around support poses and the
   [three-contact fold](docs/evidence/supported-fold-20261128.json) with its
-  24.9 mm wrist-guide overlap remain open. Include measured variation around the expected support poses. Keep
-  the base stopped through recovery. Test that unexpected contacts, loss of fresh
-  feedback, and a motion that pushes into a support still stop the arm.
+  24.9 mm wrist-guide overlap remain open on hardware. Include measured variation
+  around the expected support poses. Keep the base stopped through recovery. Test
+  that unexpected contacts, loss of fresh feedback, and a motion that pushes into
+  a support still stop the arm.
 - Recheck the newly launched RViz MotionPlanning panel as well as `move_group`
   after any RViz, MoveIt, desktop image or configuration revision.
 - Qualify arm payload beyond the tested case. The installed reported 200 g

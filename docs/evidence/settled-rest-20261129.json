@@ -23,6 +23,6 @@
     "loaded_settle": {"angle_rad": 0.590727, "along_support_m": -0.0577763, "lateral_m": 0.0155456}
   },
   "finding": "The settle is a rest the arm holds 0.24 rad below travel_stow, 28 mm short of it and 0.117 rad away, with no modelled overlap on any rest pair or on the never-exempt forearm body. The free-pose bound at travel_stow (25 mm, 0.10 rad) and every folded corridor rejected it, so MoveIt withdrew permission, the driver disarmed, and the arm slid from the fold into this pose. The torque-off gate also refused it, so the arm was left unable to stow and unable to be deployed over without a hand placement.",
-  "resolution": "The settle is a support reference of its own on all three supports, with the folded corridor bounds on the forearm pairs (4 mm into the support, 15 mm away, 2 mm lateral, 0.06 rad) and the 20 mm, 0.10 rad settle bound on the two guide pairs. The first tenth of the plan to travel_stow leaves the stow bound, so the reference also keeps that motion valid. The main forearm body against the servo is still never exempt, and the recovery and torque-off gate now share this measured placement.",
+  "resolution": "Superseded by the contact rule in rest-band-20261129.json: the four resting interfaces are exempt by contact at any pose, so this settle is accepted as part of the same support without a reference of its own.",
   "note": "This record reports one measured placement. It is not a load calibration, and it does not qualify the arm for transport or for base motion, which still requires travel_stow within 0.08 rad."
 }

@@ -3,13 +3,15 @@
 
 The driver holds the arm armed, so a power-up or a re-arm leaves it resting where it
 fell. The base lease withholds motion while the arm is not stowed and the collision gate
-now accepts the measured rest family, so the missing step is to ask MoveIt for the stow
-motion. This node does only that, and only from the measured rest placements: it never
-chases an arm that a task or an operator put somewhere on purpose.
+accepts the forearm resting on its support, so the missing step is to ask MoveIt for the
+stow motion. This node does only that, and only from the folded support: it never chases
+an arm that a task or an operator put somewhere on purpose.
 
-The rest windows are the recorded settle family. They are a trigger, not a safety gate:
-MoveIt still plans and validates the motion against the current scene, and the driver's
-arm permission, the stow gate and the collision model stay unchanged.
+The support region is the folded envelope, not a list of recorded settles: the forearm
+pads rest on the servo corner at any pan and any wrist, and the arm's own weight has
+already slid it 0.24 rad along the corner. It is a trigger, not a safety gate: MoveIt
+still plans and validates the motion against the current scene, and the driver's arm
+permission, the stow gate and the collision model stay unchanged.
 """
 
 import math
@@ -37,38 +39,21 @@ GROUP = 'arm'
 GROUP_JOINTS = tuple(name for name in ARM_JOINTS if name != 'arm_gripper')
 STOW = group_states((config_directory() / 'lekiwi.srdf').read_text())[GROUP]['travel_stow']
 
-# The measured settle family: the servo corner support
-# (docs/evidence/shoulder-servo-support-20261127.json), the three-contact and the
-# operator-repositioned folds (docs/evidence/supported-fold-20261128.json) and the
-# gravity-supported posture (docs/evidence/supported-rest-20261116.json). Pan is shared
-# by every support, so it is free; the bounds cover the settle band the collision gate
-# accepts, not a single recorded placement.
-RESTS = (
-    {'arm_shoulder_lift': -1.0172776211624093, 'arm_elbow_flex': 1.6141418664598108,
-     'arm_wrist_flex': 0.808605288616274, 'arm_wrist_roll': -0.016877909250054834},
-    {'arm_shoulder_lift': -0.9789187365031932, 'arm_elbow_flex': 1.6126075110734421,
-     'arm_wrist_flex': 0.7825212470480071, 'arm_wrist_roll': -0.015343553863686354},
-    {'arm_shoulder_lift': -0.9651095380258754, 'arm_elbow_flex': 1.5727142710278574,
-     'arm_wrist_flex': 0.4955967897970711, 'arm_wrist_roll': -0.016877909250054834},
-    {'arm_shoulder_lift': -1.4223, 'arm_elbow_flex': 1.6203,
-     'arm_wrist_flex': 1.0342, 'arm_wrist_roll': -0.0061},
-    # The settle the arm bottoms out in after sliding past the loaded settle
-    # (docs/evidence/settled-rest-20261129.json): 0.24 rad below travel_stow.
-    {'arm_shoulder_lift': -1.5558363617778024, 'arm_elbow_flex': 1.5005995678685313,
-     'arm_wrist_flex': 1.1921941352084344, 'arm_wrist_roll': 0.06137421545474586},
-)
-REST_BOUNDS = {'arm_shoulder_lift': 0.15, 'arm_elbow_flex': 0.07,
-               'arm_wrist_flex': 0.12, 'arm_wrist_roll': 0.15}
+# The folded support: the envelope the forearm rests on the servo corner in. The pads
+# are on the forearm, so the contact does not depend on pan or the wrist; lift and elbow
+# do move it, and the recorded settles span lift -1.80..-0.96 and elbow 1.50..1.62
+# (docs/evidence/rest-band-20261129.json). The bounds cover the joint range the folded
+# arm can hold, not a single recorded placement.
+REST_REGION = {'arm_shoulder_lift': (-1.83, -0.92), 'arm_elbow_flex': (1.40, 1.69)}
 
 
 def arm_rest(positions):
-    """The measured rest the arm is settled in, or ``None``."""
-    if not all(name in positions for name in REST_BOUNDS):
+    """The folded support pose the arm is resting in, or ``None``."""
+    if not all(name in positions for name in REST_REGION):
         return None
-    for rest in RESTS:
-        if all(abs(positions[name] - rest[name]) <= REST_BOUNDS[name] for name in REST_BOUNDS):
-            return rest
-    return None
+    if not all(low <= positions[name] <= high for name, (low, high) in REST_REGION.items()):
+        return None
+    return {name: positions[name] for name in GROUP_JOINTS}
 
 
 def stow_request(positions):

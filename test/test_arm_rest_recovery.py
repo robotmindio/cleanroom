@@ -25,7 +25,7 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from lekiwi_rmf.arm_rest_recovery import GROUP_JOINTS, REST_BOUNDS, RESTS, ArmRestRecovery, arm_rest, stow_request
+from lekiwi_rmf.arm_rest_recovery import GROUP_JOINTS, REST_REGION, ArmRestRecovery, arm_rest, stow_request
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from ros_test_utils import release_graph
 
@@ -38,7 +38,10 @@ def srdf_state(group, name):
 
 
 STOW = srdf_state('arm', 'travel_stow')
-SETTLED = {'arm_shoulder_pan': 0.9, **RESTS[1]}
+# The operator-repositioned fold, one of the settles measured on the robot.
+SETTLED = {'arm_shoulder_pan': 0.9, 'arm_shoulder_lift': -0.9651095380258754,
+           'arm_elbow_flex': 1.5727142710278574, 'arm_wrist_flex': 0.4955967897970711,
+           'arm_wrist_roll': -0.016877909250054834}
 
 
 def wait(predicate, timeout=10.0):
@@ -50,21 +53,25 @@ def wait(predicate, timeout=10.0):
     return False
 
 
-@pytest.mark.parametrize('rest', RESTS)
-def test_every_measured_rest_settles_inside_the_window(rest):
-    for pan in (-2.5, 0.0, 2.5):
-        assert arm_rest({**rest, 'arm_shoulder_pan': pan}) is not None
+def test_a_folded_arm_rests_on_the_support_at_any_pan_and_any_wrist():
+    # The pads are on the forearm, so pan and the whole wrist group cannot move the
+    # contact: every one of these is a place the arm can come to rest.
+    for pan in (-1.9, 0.0, 1.9):
+        for flex in (0.0, 0.6, 1.2, 1.6):
+            for roll in (-1.0, 0.0, 1.0):
+                assert arm_rest({**SETTLED, 'arm_shoulder_pan': pan,
+                                 'arm_wrist_flex': flex, 'arm_wrist_roll': roll}) is not None
 
 
-def test_a_window_covers_a_settle_on_either_side_but_not_another_posture():
-    rest = RESTS[1]
-    for name, bound in REST_BOUNDS.items():
-        assert arm_rest({**rest, name: rest[name] + 0.99 * bound}) is not None
-        assert arm_rest({**rest, name: rest[name] - 0.99 * bound}) is not None
-    # Windows overlap by design (the recorded rests are different placements of one
-    # contact), so only a pose outside the whole family is left alone.
-    assert arm_rest({**rest, 'arm_shoulder_lift': -0.5, 'arm_wrist_flex': 1.6}) is None
-    assert arm_rest({**STOW, 'arm_shoulder_pan': 0.0}) is None
+def test_the_region_edges_are_inclusive_and_a_lifted_or_unfolded_arm_is_not_a_rest():
+    for name, (low, high) in REST_REGION.items():
+        assert arm_rest({**SETTLED, name: low}) is not None
+        assert arm_rest({**SETTLED, name: high}) is not None
+    assert arm_rest({**SETTLED, 'arm_shoulder_lift': -0.5}) is None
+    assert arm_rest({**SETTLED, 'arm_elbow_flex': 0.6}) is None
+    assert arm_rest({**STOW, 'arm_shoulder_lift': STOW['arm_shoulder_lift'] + 1.0}) is None
+    assert arm_rest({'arm_shoulder_lift': -1.5}) is None
+    assert arm_rest({**SETTLED, 'arm_shoulder_lift': float('nan')}) is None
 
 
 def test_stow_request_plans_from_the_settled_arm_to_the_srdf_travel_stow():
@@ -179,9 +186,9 @@ def test_one_recovery_attempt_per_cooldown_and_no_more_after_three_failures(grap
     assert wait(lambda: len(robot.goals) == 1), 'stowing again did not clear the give-up state'
 
 
-def test_a_pose_outside_the_measured_rests_is_left_alone(graph):
+def test_a_pose_off_the_support_is_left_alone(graph):
     robot, _ = graph
-    robot.joints = dict(STOW)
+    robot.joints = {**STOW, 'arm_shoulder_lift': -0.5}
     time.sleep(2.0)
     assert robot.plan_calls == 0 and robot.goals == []
 

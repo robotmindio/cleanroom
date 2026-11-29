@@ -1,4 +1,4 @@
-"""The torque-cut gate accepts travel_stow and the measured rest placements."""
+"""The torque-cut gate accepts travel_stow and the folded support region."""
 
 import importlib.util
 import json
@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from lekiwi_rmf.arm_rest_recovery import RESTS
 
 ROOT = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location("check_travel_stow", ROOT / "scripts/check-travel-stow.py")
@@ -26,11 +25,12 @@ def test_gate_uses_the_tracked_arm_stow_and_its_tolerance():
     assert check.stow_errors(stow, names[1:], off[1:])["arm_shoulder_pan"] is None
 
 
-def test_a_measured_support_is_a_resting_place_for_a_torque_cut():
-    rest = RESTS[0]
+def test_the_folded_support_is_a_resting_place_for_a_torque_cut():
+    rest = {"arm_shoulder_lift": -0.9651095380258754, "arm_elbow_flex": 1.5727142710278574,
+            "arm_wrist_flex": 0.4955967897970711, "arm_wrist_roll": -0.016877909250054834}
     names = [*rest, "arm_shoulder_pan", "arm_gripper"]
     values = [*rest.values(), 0.3, 1.0]
-    assert check.rest_placement(names, values) == rest
+    assert check.rest_placement(names, values) is not None
     stow = check.travel_stow()
     assert check.stow_errors(stow, names, values), "the support must not be mistaken for travel_stow"
 
@@ -42,9 +42,9 @@ def test_a_measured_settle_qualifies_a_torque_cut(evidence):
     assert check.rest_placement(list(measured), list(measured.values()))
 
 
-def test_a_pose_off_stow_and_off_every_support_is_never_a_resting_place():
+def test_a_pose_off_stow_and_off_the_support_is_never_a_resting_place():
     stow = check.travel_stow()
-    lifted = {**stow, "arm_shoulder_lift": stow["arm_shoulder_lift"] + 0.185}
+    lifted = {**stow, "arm_shoulder_lift": stow["arm_shoulder_lift"] + 1.0}
     assert check.rest_placement(list(lifted), list(lifted.values())) is None
     assert check.stow_errors(stow, list(lifted), list(lifted.values()))
 

@@ -195,52 +195,41 @@ The 10 Hz rate and minimum valid-point requirement are unchanged.
 
 ## Motor-host motion limits
 
-MoveIt's `LeKiwiRestFCL` recognizes the measured rest placements of the four
-SRDF `MechanicalRest` pairs. `travel_stow` and `supported_rest` are free poses
-with a 25 mm and 0.10 rad symmetric bound.
-The forearm-on-servo support is referenced at both SRDF poses and at the three
-measured folds: the [servo corner
-support](evidence/shoulder-servo-support-20261127.json), the [three-contact
-fold](evidence/supported-fold-20261128.json), and the operator-repositioned fold
-recorded in that same record, plus the [loaded
-settle](evidence/loaded-settle-20261129.json) the arm fell into under its own
-weight. Each folded reference is a corridor along the direction the shoulder lift
-moves the forearm off the support: 15 mm away from the support, 4 mm into it,
-2 mm lateral and 0.06 rad about the elbow. The corridor replaced a 1 mm box that
-left about 8 mrad of lift and rejected the arm's own settling: across the
-measured family the forearm slides up to 7 mm along the corner while its travel
-into the servo stays under 0.4 mm. Pan and the wrist do not move the forearm
-pair, so they stay free. The loaded settle rests 6-8 mm further along the
-corridor than the earlier records and up to 0.10 rad from them, so it is its own
-reference: without it the arm's own weight revoked its permission and left it
-unable to stow. The pose the arm bottoms out in after sliding past that settle is
-its own reference too: it is 0.24 rad below `travel_stow`, 28 mm short of it and
-0.117 rad from the free-pose bound, and no rest pair overlaps there, so only the
-measured placement keeps the arm's own rest valid ([settled
-rest](evidence/settled-rest-20261129.json)). Pressing into the support
-is bounded by the never-exempt main forearm body, which meets the servo within
-0.01 rad of elbow pivot-in on the folds; a pose whose forearm body intersects the
-servo is rejected.
-The wrist-guide pair (gripper-support guide on the shoulder) is referenced at
-`travel_stow`, `supported_rest` and both folds. The operator confirmed contact at
-the supported fold and a visible gap at the corner fold, where the model still
-reports 24.9 mm of overlap, so the model cannot separate those placements. The
-folded references therefore accept the same 20 mm and 0.10 rad settle as the
-free poses, and the forearm body still bounds real interference.
-<!-- DEBT: replace the wrist-guide proxys with measured clearance when the CAD matches the printed guide. -->
-A support whose pairs do not match a reference keeps its ordinary check, so a
-wrist roll of 0.15 rad revokes the wrist-guide support while the unrelated
-forearm support stays open. The main forearm body against the shoulder servo is
-not exempt anywhere.
-A fold that rests the wrist guide on the shoulder is inside the gate and can be
-planned out of the exemption, but no such fold has been executed out on the
-robot yet.
+MoveIt's `LeKiwiRestFCL` exempts the four SRDF `MechanicalRest` pairs by contact,
+not by recorded pose. The arm has no actuator holding it off its stops: when it is
+not driven it settles onto the forearm pads (the forearm against the shoulder servo
+corner) and onto the wrist guide against the shoulder. Which joint values it settles
+at is not knowable in advance, and its own weight has already slid it 0.24 rad along
+the corner ([settled rest](evidence/settled-rest-20261129.json)). Bounding the
+contact by recorded placements rejected rests the arm actually held, withdrew its
+permission and left it unable to stow, so the exempt pairs are the resting
+interfaces themselves: the two forearm pads and the two wrist-guide pairs, open
+wherever they touch, at any pan and any wrist.
+Pressing into the support is bounded by the never-exempt main forearm body, which
+meets the servo 0.017 rad of elbow past `travel_stow` (0.3 mm of overlap). Across
+11,564 modeled (lift, elbow) poses the deepest pad overlap with the body still clear
+is 7.1 mm, so the body is the real end stop and a pose whose forearm body intersects
+the servo is rejected ([rest band](evidence/rest-band-20261129.json)).
+The wrist-guide pairs are exempt for a different reason: their proxies cannot
+measure contact at all. The operator confirmed a visible gap at the corner fold
+where the model reports 24.9 mm of overlap, and rolling the wrist 0.15 rad into the
+guide reports 25.0 mm, so no depth separates a rest from a press there.
+Self-contacts are ignored up to 3 mm, the proxies' measured noise. At the recorded
+rests the model reports nothing outside the resting interfaces, but a settle moves
+pan, lift and wrist within the range the arm holds, and there it reports 0.2-2.3 mm
+between the wrist roll holder and the arm pedestal, the base and the gripper, and
+the gripper and the electronics stack. Those are the contacts that disarmed the arm
+on its own support. Measured interference is larger: the wrist folded into the
+shoulder is 5.3-14.9 mm and the forearm body into the servo 6.1 mm. The forearm-body
+stop keeps zero tolerance, and world checking (lidar, depth, floor keepout) is
+untouched by any of this.
 One such fold, repositioned by the operator, was planned and executed out to a
 confirmed `travel_stow` on 2026-11-28; the trial, its limits and its scope are
 in that fold's [recovery record](evidence/supported-fold-20261128.json).
 `arm_rest_recovery` closes the loop: when the arm is armed and permitted, not
-stowed, stationary and inside the measured rest family, it plans and executes
-only the return to `travel_stow`, with MoveIt's own plan and execution and the
+stowed, stationary and folded on its support (lift -1.83..-0.92 rad, elbow
+1.40..1.69 rad, any pan and wrist), it plans and executes only the return to
+`travel_stow`, with MoveIt's own plan and execution and the
 same gate. It leaves every other pose alone, and after three failed attempts it
 leaves the arm for an operator. It acts only while `safety/driver_state` reports
 `ARMED`: a disarmed driver aborts the trajectory, so waiting keeps the attempts
@@ -248,18 +237,19 @@ and the give-up state for a real motion. Because the map is withheld until the
 arm is stowed, `scripts/deploy-split.sh` arms the robot and lets recovery stow it
 before it requires navigation readiness; that readiness check still requires
 Nav2, the map, the stow and a fresh base lease. It has been exercised against stand-in MoveIt
-services; `scripts/test-settle-recovery.py` drives the powered arm to each
-measured rest placement and waits for the unattended return to
-`travel_stow`, recording every trial under `docs/evidence/`. Its `--torque-cut`
+services; `scripts/test-settle-recovery.py` drives the powered arm onto the
+folded support, at the measured placements and at variants that move pan and
+the wrist along it, and waits for the unattended return to `travel_stow`,
+recording every trial under `docs/evidence/`. Its `--torque-cut`
 step settles in `travel_stow` only, which is the one pose the rules allow to
 run unpowered. The supported reference records the stable posture the assembled arm settled into, with the
 operator reporting physical support; capture and CAD measurements are in [the
 evidence record](evidence/supported-rest-20261116.json).
 Base motion still requires the accepted `travel_stow` posture within the production
-`stow_tolerance` (0.08 rad). Torque-off requires `travel_stow` or a measured rest
-placement, because those are the poses an unpowered arm rests in; this record
-grants no new transport or physical trajectory acceptance. `scripts/deploy-split.sh`
-checks that with the staged release's own rest family, since that is the release
+`stow_tolerance` (0.08 rad). Torque-off requires `travel_stow` or a pose folded on its
+support, because there the forearm pads already carry the arm; this record grants
+no new transport or physical trajectory acceptance. `scripts/deploy-split.sh`
+checks that with the staged release's own support region, since that is the release
 that will enforce it after the switch.
 
 The motor host validates every streamed or locally sampled action before writing

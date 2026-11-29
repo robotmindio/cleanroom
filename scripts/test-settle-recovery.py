@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Qualify automatic recovery from the measured rest placements, on the real robot.
+"""Qualify automatic recovery from the folded support, on the real robot.
 
-Each trial drives the arm under power to one of the recorded rest placements -- postures
-where the arm rests on its own supports, which the collision gate accepts -- and then waits
-for ``arm_rest_recovery`` to plan and execute the arm back to ``travel_stow`` with no
-operator help. The arm stays powered throughout, so no unpowered arm rests anywhere except
-``travel_stow``.
+Each trial drives the arm under power to a pose on the folded support -- the recorded
+placements plus variants that move pan and the wrist along the same support -- and then
+waits for ``arm_rest_recovery`` to plan and execute the arm back to ``travel_stow`` with
+no operator help. The arm stays powered throughout, so no unpowered arm rests anywhere
+except ``travel_stow``.
 
 Every step that could leave the arm unpowered first runs ``check-travel-stow.py``,
-which accepts ``travel_stow`` and the measured rest placements alike.
+which accepts ``travel_stow`` and any folded pose in the support region.
 
 ``--torque-cut`` asks one more question first: cut torque in ``travel_stow`` (the only pose
 the safety rules allow it), let the arm settle and re-arm. It records whether an unpowered
@@ -36,10 +36,43 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool
 from std_srvs.srv import Trigger
 
-from lekiwi_rmf.arm_rest_recovery import RESTS, STOW, arm_rest
+from lekiwi_rmf.arm_rest_recovery import STOW, arm_rest
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Trial goals, not the acceptance rule (that is REST_REGION and the collision gate): the
+# recorded placements the arm has been observed to hold, plus variants that move pan and
+# the wrist along the same support. travel_stow is left out; it starts stowed.
+REST_TARGETS = (
+    {'arm_shoulder_pan': 1.3978, 'arm_shoulder_lift': -1.4223, 'arm_elbow_flex': 1.6203,
+     'arm_wrist_flex': 1.0342, 'arm_wrist_roll': -0.0061},
+    {'arm_shoulder_pan': 0.8975979010256552, 'arm_shoulder_lift': -1.0172776211624093,
+     'arm_elbow_flex': 1.6141418664598108, 'arm_wrist_flex': 0.808605288616274,
+     'arm_wrist_roll': -0.016877909250054834},
+    {'arm_shoulder_pan': 0.8991322564120239, 'arm_shoulder_lift': -0.9789187365031932,
+     'arm_elbow_flex': 1.6126075110734421, 'arm_wrist_flex': 0.7825212470480071,
+     'arm_wrist_roll': -0.015343553863686354},
+    {'arm_shoulder_pan': 0.8975979010256552, 'arm_shoulder_lift': -0.9651095380258754,
+     'arm_elbow_flex': 1.5727142710278574, 'arm_wrist_flex': 0.4955967897970711,
+     'arm_wrist_roll': -0.016877909250054834},
+    {'arm_shoulder_pan': 0.015343553863686438, 'arm_shoulder_lift': -1.0341555304124643,
+     'arm_elbow_flex': 1.56964556025512, 'arm_wrist_flex': 0.7441623623887911,
+     'arm_wrist_roll': -0.11507665397764821},
+    {'arm_shoulder_pan': -0.06444292622748293, 'arm_shoulder_lift': -1.5558363617778024,
+     'arm_elbow_flex': 1.5005995678685313, 'arm_wrist_flex': 1.1921941352084344,
+     'arm_wrist_roll': 0.06137421545474586},
+    # The same fold panned either way, and the settle band's upper edge.
+    {'arm_shoulder_pan': 0.4975979010256552, 'arm_shoulder_lift': -1.0172776211624093,
+     'arm_elbow_flex': 1.6141418664598108, 'arm_wrist_flex': 0.808605288616274,
+     'arm_wrist_roll': -0.016877909250054834},
+    {'arm_shoulder_pan': 1.2975979010256552, 'arm_shoulder_lift': -1.0172776211624093,
+     'arm_elbow_flex': 1.6141418664598108, 'arm_wrist_flex': 0.808605288616274,
+     'arm_wrist_roll': -0.016877909250054834},
+    {'arm_shoulder_pan': 1.1991322564120239, 'arm_shoulder_lift': -0.9589187365031932,
+     'arm_elbow_flex': 1.6126075110734421, 'arm_wrist_flex': 0.8325212470480071,
+     'arm_wrist_roll': -0.015343553863686354},
+)
 STOW_CHECK = ROOT / 'scripts' / 'check-travel-stow.py'
 EVIDENCE = ROOT / 'docs' / 'evidence'
 
@@ -169,7 +202,7 @@ def rest_trial(node, index, rest, recover_sec):
     if current is None:
         return {'goal_joint_positions_rad': goal, 'recovered': False,
                 'error': 'no fresh /joint_states'}
-    goal['arm_shoulder_pan'] = current['arm_shoulder_pan']
+    goal.setdefault('arm_shoulder_pan', current['arm_shoulder_pan'])
     error = node.drive(goal)
     if error is not None:
         return {'goal_joint_positions_rad': goal, 'recovered': False,
@@ -182,16 +215,16 @@ def rest_trial(node, index, rest, recover_sec):
     elapsed = time.monotonic() - started
     stowed_ok = recovered and stow_check()[0]
     print(f'rest {index}: drove to {json.dumps({k: round(v, 4) for k, v in goal.items()})} '
-          f'left_stow={bool(reached)} inside_measured_family={bool(support)} '
+          f'left_stow={bool(reached)} inside_support_region={bool(support)} '
           f'stowed_after {elapsed:.1f}s recovered={stowed_ok}', flush=True)
-    return {'goal_joint_positions_rad': goal, 'inside_measured_rest_family': bool(support),
+    return {'goal_joint_positions_rad': goal, 'inside_support_region': bool(support),
             'left_stow': bool(reached), 'stowed_after_sec': elapsed, 'recovered': stowed_ok,
             'final_joint_positions_rad': node.fresh_joints()}
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--yes', action='store_true', help='drive the arm to the rest placements')
+    parser.add_argument('--yes', action='store_true', help='drive the arm onto its support')
     parser.add_argument('--torque-cut', action='store_true',
                         help='also settle in travel_stow by cutting torque there')
     parser.add_argument('--settle-sec', type=float, default=5.0)
@@ -206,19 +239,19 @@ def main():
     node.spin_for(2.0)
     deployed = Path('/home/nex/lekiwi_ws/current').resolve().name
     record = {
-        'scope': 'recovery from the measured rest placements, and the torque-off settle at travel_stow',
+        'scope': 'recovery from the folded support, and the torque-off settle at travel_stow',
         'date': time.strftime('%Y-%m-%d'),
         'revision': subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'],
                                    capture_output=True, text=True).stdout.strip(),
         'deployed_revision': deployed,
-        'note': 'The arm stayed powered at every rest placement; only the settle at travel_stow '
+        'note': 'The arm stayed powered on every support pose; only the settle at travel_stow '
                 'was unpowered. This record reports the trials; it does not grant physical acceptance.',
     }
     try:
         if options.torque_cut:
             record['travel_stow_settle'] = torque_cut_trial(node, options.settle_sec)
         record['rests'] = []
-        for index, rest in enumerate(RESTS):
+        for index, rest in enumerate(REST_TARGETS):
             trial = rest_trial(node, index, rest, options.recover_sec)
             record['rests'].append(trial)
             if not trial['recovered']:
@@ -230,11 +263,11 @@ def main():
     attempted = len(record['rests'])
     recovered = sum(trial['recovered'] for trial in record['rests'])
     record.update(recovered=recovered, attempted=attempted,
-                  all_recovered=recovered == attempted and attempted == len(RESTS))
+                  all_recovered=recovered == attempted and attempted == len(REST_TARGETS))
     out = Path(options.out) if options.out else EVIDENCE / f'settle-recovery-{record["date"]}.json'
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(record, indent=2) + '\n')
-    print(f'wrote {out}: {recovered}/{attempted} rest placements recovered', flush=True)
+    print(f'wrote {out}: {recovered}/{attempted} support poses recovered', flush=True)
     return 0 if record['all_recovered'] else 1
 
 

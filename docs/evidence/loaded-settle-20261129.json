@@ -22,6 +22,6 @@
     "operator_repositioned_fold": {"angle_rad": 0.0721147, "along_support_m": -0.00800241, "lateral_m": 0.0002924}
   },
   "finding": "The settle is the same physical support but sits 6-8 mm further along the corridor and up to 0.10 rad from every earlier record, so the 0.06 rad release bound rejected it. MoveIt then reported the contact to arm_workspace_monitor, which withdrew arm permission, and the driver disarmed with the arm on its support. The recovery plan was aborted (ExecuteTrajectory status 6) and could not be retried while permission stayed withdrawn, so the arm could not reach travel_stow without help.",
-  "resolution": "The measured settle is now a support reference of its own, with the same corridor bounds as the other placements (4 mm into the support, 15 mm away, 2 mm lateral, 0.06 rad). The never-exempt main forearm body stays clear, which still bounds pressure past the support.",
+  "resolution": "Superseded by the contact rule in rest-band-20261129.json: the four resting interfaces are exempt by contact at any pose, so this settle is accepted as part of the same support without a reference of its own.",
   "note": "This record reports one measured placement on one support. It is not a load calibration of the whole settle family."
 }

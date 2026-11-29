@@ -1,0 +1,54 @@
+{
+  "scope": "modelled self-contact of the arm over its folded support envelope, and the boundary between proxy noise and real interference",
+  "date": "2026-11-29",
+  "revision": "a599e8d",
+  "method": "Offline probe against build/lekiwi_rmf/rest-test.urdf (the vendored CAD proxies) and config/lekiwi.srdf, using the collision gate in src/rest_collision_env.hpp. Rest depths were read at the seven measured settles. (lift, elbow) was scanned at 0.005 rad over lift [-1.825, -0.85] and elbow [1.40, 1.69] with the two pad pairs and the forearm-body pair. The recovery envelope (pan -1.9..1.9, lift -1.82..-0.92, elbow 1.40..1.69, flex -1.65..1.65, roll -1.0..1.0) was sampled on an 11x6x4x9x3 grid with every SRDF-allowed pair and 50 contact points per pair.",
+  "modelled_overlap_mm": {
+    "pairs": ["shoulder_motor x forearm_link (pad)", "shoulder_motor x forearm_holder (pad)", "shoulder_holder x roll_holder (guide)", "shoulder x roll_holder (guide)", "shoulder_motor x forearm (body)"],
+    "travel_stow": [4.34, 3.99, 1.04, 0.0, 0.0],
+    "supported_rest": [4.16, 4.16, 0.0, 0.14, 0.0],
+    "corner_fold": [4.16, 4.16, 0.0, 1.58, 0.0],
+    "supported_fold": [4.60, 4.60, 0.0, 24.90, 0.0],
+    "repositioned_fold": [0.0, 5.33, 0.0, 0.0, 0.0],
+    "loaded_settle": [0.0, 4.63, 0.0, 0.0, 0.0],
+    "bottomed_settle": [0.0, 0.0, 0.17, 0.0, 0.0]
+  },
+  "pad_and_body_scan": {
+    "poses": 11564,
+    "step_rad": 0.005,
+    "poses_with_pad_contact": 4640,
+    "poses_with_pad_contact_and_no_body_contact": 2420,
+    "deepest_pad_overlap_with_body_clear_mm": 7.10,
+    "first_body_contact": {"lift_rad": -1.82, "elbow_rad": 1.64},
+    "reading": "Pad overlap alone never exceeds 7.1 mm: before that the forearm body meets the servo. The body is the physical end stop, so it keeps zero tolerance."
+  },
+  "self_contact_noise": {
+    "recorded_rests": "no contact outside the four resting interfaces at any of the seven recorded poses",
+    "rest_neighbourhood_sweep": {
+      "range": "pan +-0.30, lift +-0.02, elbow -0.04..0, flex -0.08..+0.05, roll +-0.30 rad around each recorded rest",
+      "poses": 1701,
+      "worst_mm": 2.31,
+      "worst_pair": "arm_pedestal_collision_proxy x roll_holder_collision_proxy",
+      "worst_at": "supported_fold pan +0.30, lift +0.02, flex +0.05",
+      "other_pairs": ["base_link x gripper_collision_proxy", "gripper_collision_proxy x rpi5_stack_collision_proxy"]
+    },
+    "sampling_effect": {
+      "at_4_contact_points_per_pair_mm": 0.85,
+      "at_50_contact_points_per_pair_mm": 2.31,
+      "reading": "FCL stops collecting contact points at the limit and does not keep the deepest, so the gate asks for 50 per pair on the collision path."
+    }
+  },
+  "interference": {
+    "wrist_folded_into_shoulder_mm": {"at_flex_1.40": 5.33, "at_flex_1.55": 10.79, "at_flex_1.65": 14.91},
+    "forearm_body_into_servo_mm": 6.09,
+    "reading": "Measured interference is more than twice the noise band, so the band does not hide it."
+  },
+  "wrist_guide": {
+    "model_overlap_at_visible_gap_mm": 24.9,
+    "model_overlap_with_wrist_rolled_0.15_rad_in_mm": 25.0,
+    "reading": "No depth separates a guide rest from a guide press, so the two guide pairs are exempt unconditionally."
+  },
+  "finding": "The arm rests on its forearm pads and wrist guide at joint values that its own weight moves by up to 0.24 rad, and the model reports no non-rest contact at the recorded poses. Away from those exact values, within the same support, it reports up to 2.3 mm between the wrist roll holder and the arm pedestal, the base and the gripper, and the gripper and the electronics stack, while real interference in the same envelope is 5.3 mm or more. Bounding the resting interfaces by recorded pose rejected settles the arm actually held; filtering every self-contact by a fixed depth needs a band between 2.3 and 5.3 mm.",
+  "resolution": "LeKiwiRestFCL exempts the four SRDF MechanicalRest pairs by contact at any pose, keeps the forearm body against the servo at zero tolerance, and ignores self-contacts outside those pairs up to 3 mm of modelled overlap. The detailed contact query asks for 50 points per pair so the depth is not under-reported.",
+  "note": "The 3 mm band is a proxy tolerance, not a calibrated penetration limit: it sits between the measured noise (2.3 mm) and the measured interference (5.3 mm) with only a factor of 1.3 of margin. A valid settle whose non-rest overlap fell between 2.3 and 5.3 mm would be rejected; none has been measured. The band is not a load calibration or a transport qualification."
+}
