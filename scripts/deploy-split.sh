@@ -86,9 +86,9 @@ disarm() {
   # so retry through that window instead of failing the deployment on it.
   while true; do
     # Startup can re-arm the driver. Every cut, including post-restart calls
-    # and retries, needs a new measured travel_stow check.
+    # and retries, needs a new resting-place check.
     python3 "$PROJECT_ROOT/scripts/check-travel-stow.py" --max-age 0.5 || \
-      die "move the arm to travel_stow before cutting torque"
+      die "move the arm onto travel_stow or one of its supports before cutting torque"
     if response=$(timeout 30 ros2 service call /safety/disarm std_srvs/srv/Trigger '{}' 2>&1) &&
       [[ $response == *"success=True"* ]]; then
       break
@@ -363,7 +363,9 @@ validate_robot() { # device sensors reach compute, the release is intact, the ro
   if [[ $state != ARMED ]]; then
     wait_for 60 "$PROJECT_ROOT/scripts/rearm-robot.sh" || die "required re-arm failed; deployment remains unverified"
   fi
-  operational_ready 30 true || die "armed robot did not grant fresh base permission"
+  # A robot armed on a measured support needs arm_rest_recovery to plan and execute
+  # the return to travel_stow before the base lease is granted.
+  operational_ready 120 true || die "armed robot did not grant fresh base permission"
 }
 # Both machines already run the verified target release with current service
 # configuration: nothing has to stop for it to be validated.
@@ -456,8 +458,9 @@ if [[ $release_selected == true && $pi_reboot_needed == false ]] &&
 fi
 
 log "Confirming torque-off and stopping the compute stack"
-# Disarming cuts arm torque; anywhere but travel_stow the unpowered arm falls.
-python3 "$PROJECT_ROOT/scripts/check-travel-stow.py" || die "move the arm to travel_stow before deploying"
+# Disarming cuts arm torque; off travel_stow and its supports the unpowered arm falls.
+python3 "$PROJECT_ROOT/scripts/check-travel-stow.py" || \
+  die "move the arm onto travel_stow or one of its supports before deploying"
 disarm
 # Older installed units broadcast SIGINT and interrupt RTAB-Map's save when
 # launch forwards it again. Close their launcher before the first unit refresh.

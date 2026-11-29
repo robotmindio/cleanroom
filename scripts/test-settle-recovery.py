@@ -7,6 +7,9 @@ for ``arm_rest_recovery`` to plan and execute the arm back to ``travel_stow`` wi
 operator help. The arm stays powered throughout, so no unpowered arm rests anywhere except
 ``travel_stow``.
 
+Every step that could leave the arm unpowered first runs ``check-travel-stow.py``,
+which accepts ``travel_stow`` and the measured rest placements alike.
+
 ``--torque-cut`` asks one more question first: cut torque in ``travel_stow`` (the only pose
 the safety rules allow it), let the arm settle and re-arm. It records whether an unpowered
 arm at stow moves out of the stow window at all; it cannot exercise recovery, because

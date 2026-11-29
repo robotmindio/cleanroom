@@ -246,9 +246,10 @@ step settles in `travel_stow` only, which is the one pose the rules allow to
 run unpowered. The supported reference records the stable posture the assembled arm settled into, with the
 operator reporting physical support; capture and CAD measurements are in [the
 evidence record](evidence/supported-rest-20261116.json).
-Base motion and
-torque-off still require the accepted `travel_stow` posture within the production `stow_tolerance` (0.08 rad);
-this record grants no new transport or physical trajectory acceptance.
+Base motion still requires the accepted `travel_stow` posture within the production
+`stow_tolerance` (0.08 rad). Torque-off requires `travel_stow` or a measured rest
+placement, because those are the poses an unpowered arm rests in; this record
+grants no new transport or physical trajectory acceptance.
 
 The motor host validates every streamed or locally sampled action before writing
 it to LeRobot. Base commands are checked against the tracked Nav2 limits after

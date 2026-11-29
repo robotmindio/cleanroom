@@ -1296,7 +1296,8 @@ wait_for() { shift; [[ $1 != /release/scripts/rearm-robot.sh ]] || note rearm; }
     assert result.returncode == 0, result.stderr
     expected = ["verified", "ready 120 false"]
     if strict == "false":
-        expected += (["rearm"] if rearmed else []) + ["ready 30 true"]
+        # A robot armed on a measured support needs arm_rest_recovery to stow before the base lease.
+        expected += (["rearm"] if rearmed else []) + ["ready 120 true"]
     assert calls.read_text().splitlines() == expected
 
 

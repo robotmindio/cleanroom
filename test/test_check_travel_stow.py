@@ -1,10 +1,13 @@
-"""The torque-cut gate accepts only the SRDF travel_stow pose."""
+"""The torque-cut gate accepts travel_stow and the measured rest placements."""
 
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from lekiwi_rmf.arm_rest_recovery import RESTS
 
 ROOT = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location("check_travel_stow", ROOT / "scripts/check-travel-stow.py")
@@ -21,6 +24,28 @@ def test_gate_uses_the_tracked_arm_stow_and_its_tolerance():
     off[1] += check.TOLERANCE + 0.01
     assert set(check.stow_errors(stow, names, off)) == {"arm_shoulder_lift"}
     assert check.stow_errors(stow, names[1:], off[1:])["arm_shoulder_pan"] is None
+
+
+def test_a_measured_support_is_a_resting_place_for_a_torque_cut():
+    rest = RESTS[0]
+    names = [*rest, "arm_shoulder_pan", "arm_gripper"]
+    values = [*rest.values(), 0.3, 1.0]
+    assert check.rest_placement(names, values) == rest
+    stow = check.travel_stow()
+    assert check.stow_errors(stow, names, values), "the support must not be mistaken for travel_stow"
+
+
+def test_the_measured_loaded_settle_qualifies_a_torque_cut():
+    record = json.loads((ROOT / "docs/evidence/loaded-settle-20261129.json").read_text())
+    measured = record["settled_joint_positions_rad"]
+    assert check.rest_placement(list(measured), list(measured.values()))
+
+
+def test_a_pose_off_stow_and_off_every_support_is_never_a_resting_place():
+    stow = check.travel_stow()
+    lifted = {**stow, "arm_shoulder_lift": stow["arm_shoulder_lift"] + 0.185}
+    assert check.rest_placement(list(lifted), list(lifted.values())) is None
+    assert check.stow_errors(stow, list(lifted), list(lifted.values()))
 
 
 @pytest.mark.parametrize("position", [float("nan"), float("inf"), -float("inf")])

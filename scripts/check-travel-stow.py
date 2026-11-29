@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Exit 0 only when fresh /joint_states put the arm in the SRDF travel_stow pose.
+"""Exit 0 only when fresh /joint_states put the arm where an unpowered arm can rest.
 
-Anything that cuts arm torque runs this first: elsewhere the unpowered arm falls.
-Compares the arm group's travel_stow joints (config/lekiwi.srdf) within the
-production supervisor's stow_tolerance,
-using a message received after start whose stamp is at most --max-age old. The
-gripper group is not required; it cannot fall onto anything. Never commands motion.
+Anything that cuts arm torque runs this first. Two states qualify: the SRDF
+travel_stow pose within the production supervisor's stow_tolerance, and any
+placement of the measured rest family (the supports the arm physically settles
+on, from lekiwi_rmf.arm_rest_recovery). Everywhere else the unpowered arm falls.
+A message received after start whose stamp is at most --max-age old must carry
+the arms joints. The gripper group is not required; it cannot fall onto anything.
+Never commands motion.
 """
 
 import argparse
@@ -20,6 +22,7 @@ import yaml
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import JointState
 
+from lekiwi_rmf.arm_rest_recovery import arm_rest
 from lekiwi_rmf.motion_guards import (
     FUTURE_STAMP_TOLERANCE_NS,
     positive_seconds_ns,
@@ -50,6 +53,16 @@ def stow_errors(stow, names, positions, tolerance=TOLERANCE):
         elif not math.isfinite(measured[name]) or abs(measured[name] - target) > tolerance:
             errors[name] = measured[name] - target
     return errors
+
+
+def rest_placement(names, positions):
+    """The measured support the arm rests on, or ``None``."""
+    if len(names) != len(positions) or len(names) != len(set(names)):
+        return None
+    measured = {name: float(position) for name, position in zip(names, positions)}
+    if not all(math.isfinite(value) for value in measured.values()):
+        return None
+    return arm_rest(measured)
 
 
 def fresh_joint_stamp(message, now_ns, max_age_ns):
@@ -83,7 +96,13 @@ def main():
                 if not errors:
                     print("arm is in travel_stow")
                     return 0
-                print("arm is NOT in travel_stow: " + ", ".join(
+                rest = rest_placement(message.name, message.position)
+                if rest is not None:
+                    measured = dict(zip(message.name, message.position))
+                    print("arm rests on a measured support: " + ", ".join(
+                        f"{name} {measured[name]:+.3f}" for name in rest))
+                    return 0
+                print("arm is not in travel_stow and not on a measured support: " + ", ".join(
                     f"{name} {'missing' if error is None else f'{error:+.3f} rad'}" for name, error in errors.items()),
                     file=sys.stderr)
                 return 1
