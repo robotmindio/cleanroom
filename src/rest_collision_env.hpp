@@ -166,6 +166,24 @@ public:
             s.setVariablePosition("arm_gripper", 0.1805224646533974);
           },
           {0, 1}, into_support_m, away_from_support_m, lateral_m, release_rot_rad),
+        // Loaded settle measured on the robot after the arm was driven to the
+        // corner fold and the servos gave way under its own weight
+        // (docs/evidence/loaded-settle-20261129.json). It rests on the same
+        // support but 6-8 mm further along the corridor and up to 0.10 rad from
+        // every earlier record, with 1.0 mm of modeled overlap on the forearm
+        // holder alone, and the never-exempt forearm body is still clear. The
+        // earlier references alone rejected it, which withdrew arm permission
+        // and left the arm unable to stow.
+        make_corridor_ref([&](moveit::core::RobotState& s) {
+            s.setToDefaultValues(arm, "travel_stow");
+            s.setVariablePosition("arm_shoulder_pan", 0.015343553863686438);
+            s.setVariablePosition("arm_shoulder_lift", -1.0341555304124643);
+            s.setVariablePosition("arm_elbow_flex", 1.56964556025512);
+            s.setVariablePosition("arm_wrist_flex", 0.7441623623887911);
+            s.setVariablePosition("arm_wrist_roll", -0.11507665397764821);
+            s.setVariablePosition("arm_gripper", 0.17788710020590257);
+          },
+          {0, 1}, into_support_m, away_from_support_m, lateral_m, release_rot_rad),
         // Operator-repositioned fold from the same record. Only the forearm
         // holder stays in modeled contact here, and it is the pose the arm
         // actually rests in after a hand repositioning, so the start state must

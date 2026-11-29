@@ -202,13 +202,18 @@ The forearm-on-servo support is referenced at both SRDF poses and at the three
 measured folds: the [servo corner
 support](evidence/shoulder-servo-support-20261127.json), the [three-contact
 fold](evidence/supported-fold-20261128.json), and the operator-repositioned fold
-recorded in that same record. Each folded reference is a corridor along the
-direction the shoulder lift moves the forearm off the support: 15 mm away from
-the support, 4 mm into it, 2 mm lateral and 0.06 rad about the elbow. The
-corridor replaced a 1 mm box that left about 8 mrad of lift and rejected the
-arm's own settling: across the measured family the forearm slides up to 7 mm
-along the corner while its travel into the servo stays under 0.4 mm. Pan and the
-wrist do not move the forearm pair, so they stay free. Pressing into the support
+recorded in that same record, plus the [loaded
+settle](evidence/loaded-settle-20261129.json) the arm fell into under its own
+weight. Each folded reference is a corridor along the direction the shoulder lift
+moves the forearm off the support: 15 mm away from the support, 4 mm into it,
+2 mm lateral and 0.06 rad about the elbow. The corridor replaced a 1 mm box that
+left about 8 mrad of lift and rejected the arm's own settling: across the
+measured family the forearm slides up to 7 mm along the corner while its travel
+into the servo stays under 0.4 mm. Pan and the wrist do not move the forearm
+pair, so they stay free. The loaded settle rests 6-8 mm further along the
+corridor than the earlier records and up to 0.10 rad from them, so it is its own
+reference: without it the arm's own weight revoked its permission and left it
+unable to stow. Pressing into the support
 is bounded by the never-exempt main forearm body, which meets the servo within
 0.01 rad of elbow pivot-in on the folds; a pose whose forearm body intersects the
 servo is rejected.
@@ -234,9 +239,11 @@ stowed, stationary and inside the measured rest family, it plans and executes
 only the return to `travel_stow`, with MoveIt's own plan and execution and the
 same gate. It leaves every other pose alone, and after three failed attempts it
 leaves the arm for an operator. It has been exercised against stand-in MoveIt
-services; `scripts/test-settle-recovery.py` runs the attended torque-off settle
-trials that qualify it and records each trial under `docs/evidence/`. The supported
-reference records the stable posture the assembled arm settled into, with the
+services; `scripts/test-settle-recovery.py` drives the powered arm to each
+measured rest placement and waits for the unattended return to
+`travel_stow`, recording every trial under `docs/evidence/`. Its `--torque-cut`
+step settles in `travel_stow` only, which is the one pose the rules allow to
+run unpowered. The supported reference records the stable posture the assembled arm settled into, with the
 operator reporting physical support; capture and CAD measurements are in [the
 evidence record](evidence/supported-rest-20261116.json).
 Base motion and

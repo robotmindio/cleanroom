@@ -124,13 +124,53 @@ int main(int argc, char** argv)
   detector.checkSelfCollision(contact_request, result, state, collision_detection::AllowedCollisionMatrix(*srdf));
   if (result.collision)
     throw std::runtime_error("a small settle on the shoulder corner support was rejected");
-  state.setVariablePosition("arm_shoulder_lift", state.getVariablePosition("arm_shoulder_lift") + 0.13);
+  state.setVariablePosition("arm_shoulder_lift", state.getVariablePosition("arm_shoulder_lift") + 0.25);
   state.update();
   guarded = detector.guardedMatrix(state, forbidden);
   for (const auto* part : {"forearm_link_collision_proxy", "forearm_holder_collision_proxy"})
     if (!guarded.getEntry("shoulder_motor_collision_proxy", part, type) ||
         type != collision_detection::AllowedCollision::NEVER)
       throw std::runtime_error("shoulder corner support accepted a pose outside the measured placement");
+
+  // The loaded settle measured on the robot (docs/evidence/loaded-settle-20261129.json)
+  // rests on the same support 6-8 mm further along the corridor and up to 0.10 rad
+  // from every earlier record. It is a placement of its own, so it is a reference of
+  // its own: without it the arm's own weight revoked its permission and it could not
+  // stow. Only the holder overlaps, by 1.0 mm; the never-exempt forearm body is clear.
+  const std::array<double, 6> loaded{0.015343553863686438, -1.0341555304124643, 1.56964556025512,
+                                     0.7441623623887911, -0.11507665397764821, 0.17788710020590257};
+  auto set_loaded = [&](moveit::core::RobotState& s) {
+    s.setToDefaultValues(model->getJointModelGroup("arm"), "travel_stow");
+    s.setVariablePosition("arm_shoulder_pan", loaded[0]);
+    s.setVariablePosition("arm_shoulder_lift", loaded[1]);
+    s.setVariablePosition("arm_elbow_flex", loaded[2]);
+    s.setVariablePosition("arm_wrist_flex", loaded[3]);
+    s.setVariablePosition("arm_wrist_roll", loaded[4]);
+    s.setVariablePosition("arm_gripper", loaded[5]);
+    s.update();
+  };
+  set_loaded(state);
+  guarded = detector.guardedMatrix(state, forbidden);
+  for (const auto* part : {"forearm_link_collision_proxy", "forearm_holder_collision_proxy"})
+    if (!guarded.getEntry("shoulder_motor_collision_proxy", part, type) ||
+        type != collision_detection::AllowedCollision::ALWAYS)
+      throw std::runtime_error("the measured loaded settle was rejected");
+  result.clear();
+  detector.checkSelfCollision(contact_request, result, state, collision_detection::AllowedCollisionMatrix(*srdf));
+  if (result.collision)
+    throw std::runtime_error("the measured loaded settle failed the complete collision check");
+  if (!guarded.getEntry("shoulder_motor_collision_proxy", "forearm_link_collision_proxy", type) ||
+      !guarded.getEntry("shoulder_motor_collision_proxy", "forearm_holder_collision_proxy", type))
+    throw std::runtime_error("the loaded settle lost a support pair");
+  // Pressing further into the support than the measured placement leaves the band.
+  set_loaded(state);
+  state.setVariablePosition("arm_elbow_flex", loaded[2] - 0.06);
+  state.update();
+  guarded = detector.guardedMatrix(state, forbidden);
+  for (const auto* part : {"forearm_link_collision_proxy", "forearm_holder_collision_proxy"})
+    if (!guarded.getEntry("shoulder_motor_collision_proxy", part, type) ||
+        type != collision_detection::AllowedCollision::NEVER)
+      throw std::runtime_error("the loaded settle exempted a pose pressed past the support");
 
   // The operator-repositioned fold from the same record is the pose the arm
   // actually rested in after a hand correction. Only the forearm holder stays
@@ -257,10 +297,11 @@ int main(int argc, char** argv)
       rest_allowed.setEntry(pair.link1_, pair.link2_, true);
   // Only the folds are settle measurements; the two SRDF free poses are exact
   // qualified placements.
-  const std::array<std::array<double, 6>, 3> rests{{
+  const std::array<std::array<double, 6>, 4> rests{{
     {0.8975979010256552, -1.0172776211624093, 1.6141418664598108, 0.808605288616274, -0.016877909250054834, 0.1805224646533974},
     {0.8991322564120239, -0.9789187365031932, 1.6126075110734421, 0.7825212470480071, -0.015343553863686354, 0.1805224646533974},
     {0.8975979010256552, -0.9651095380258754, 1.5727142710278574, 0.4955967897970711, -0.016877909250054834, 0.17788710020590257},
+    {0.015343553863686438, -1.0341555304124643, 1.56964556025512, 0.7441623623887911, -0.11507665397764821, 0.17788710020590257},
   }};
   for (const auto& rest : rests)
   {
