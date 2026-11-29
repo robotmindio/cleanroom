@@ -88,6 +88,13 @@ matrix review is recorded, and the physical MoveIt trials and arm-workspace
 intrusion stop are in the acceptance record. Tracked in
 [#7](https://github.com/robotmindio/cleanroom/issues/7).
 
+- **Enabled ahead of the trials (2026-11-29).** The operator turned on
+  `allow_reach`, `allow_gripper` and `allow_skills` in `config/robot_tasks.yaml`,
+  so the task gateway admits arm motion. The stow interlock, the arm-workspace
+  gate and the arm permission lease still apply, but none of the trials below
+  has passed: planning, collision model, payload, recovery and the wrist stream
+  are unverified on this body. Revert is the three switches.
+
 - The real joint-zero calibration and folded `travel_stow` are tracked. Confirm
   the assembled arm rests on its contacts within the production 0.08 rad `stow_tolerance`
   using fresh joint states before any torque cut. Qualify the physical arm/cable

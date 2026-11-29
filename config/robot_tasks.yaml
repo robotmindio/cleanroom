@@ -1,6 +1,7 @@
-# lekiwi_rmf/task_gateway.py: the tracked settings of the task API. The arm capabilities all
-# stay false on the physical robot until the arm trials in DEFERRED.md pass; enabling one is an
-# operator decision made here, never a parameter set after startup.
+# lekiwi_rmf/task_gateway.py: the tracked settings of the task API. Enabling an
+# arm capability is an operator decision made here, never a parameter set after
+# startup. The arm trials in DEFERRED.md were not required to turn them on; they
+# remain open, so reach/gripper/skill run unqualified (see docs/robot-tasks.md).
 robot_tasks:
   ros__parameters:
     # Who owns base motion. `rmf` delegates navigate to the RMF dispatcher over
@@ -10,11 +11,11 @@ robot_tasks:
     # `capture`: one fresh frame from a mounted camera, no motion.
     allow_capture: true
     # `skill`: qualified entries of config/robot_skills.yaml, run by the skill runner.
-    allow_skills: false
+    allow_skills: true
     # `reach`: a joint target planned and executed by MoveIt's MoveGroup (needs start_moveit).
-    allow_reach: false
+    allow_reach: true
     # `gripper`: an SRDF gripper state or a claw position, through the same MoveGroup path as `reach`.
-    allow_gripper: false
+    allow_gripper: true
     # `navigate` to `target.object`: the entry's sigma_m may be at most this share of standoff_m.
     # The base stops standoff_m from the estimate, facing it. At 0.5 an object one sigma from its
     # estimate is still at least half the standoff away and within 30 degrees of the heading; a

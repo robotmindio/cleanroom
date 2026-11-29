@@ -627,10 +627,10 @@
   "parameters": {
    "allow_capture": true,
    "allow_exploration": true,
-   "allow_gripper": false,
+   "allow_gripper": true,
    "allow_navigation": true,
-   "allow_reach": false,
-   "allow_skills": false,
+   "allow_reach": true,
+   "allow_skills": true,
    "arm_calibration_file": "$(env HOME)/.ros/lekiwi_arm_calibration.json",
    "base_authority": "gateway",
    "map_bundle": "",

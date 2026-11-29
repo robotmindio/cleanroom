@@ -368,8 +368,8 @@ preconditions, failure reasons and bounded recovery.
 
 **Current gap:** Nav2 and MoveIt solve geometric motion problems. The task
 gateway advertises navigate, explore, search, reach, gripper and skill; reach,
-gripper and skill are off by default (`allow_reach`, `allow_gripper`,
-`allow_skills`) pending arm trials. Navigate accepts generic targets (a pose, an
+gripper and skill are enabled (`allow_reach`, `allow_gripper`, `allow_skills`)
+ahead of the arm trials, so arm motion is unqualified. Navigate accepts generic targets (a pose, an
 anchored pose, a map point with a standoff, an object-map entry), every
 capability publishes the schema its validation enforces, and a refusal states
 `retryable`, `next_condition` and the `field` at fault. The object map gives

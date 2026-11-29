@@ -51,10 +51,12 @@ RGB-D; unsupported sensor and fleet topologies keep it unavailable. Physical
 qualification remains open. A search `succeeded` only when it found the label
 or reached its target coverage; budget, inaccessible space and missing
 instruments are `failed` with the outcome and an honest coverage report.
-`skill`, `reach` and `gripper` command the arm and are off unless `allow_skills`,
+`skill`, `reach` and `gripper` command the arm and are on only while `allow_skills`,
 `allow_reach` or `allow_gripper` is true in `config/robot_tasks.yaml`, the only
-switch for them. All are false; turning one on for the physical robot is an
-operator decision that follows the arm trials in `DEFERRED.md`.
+switch for them. All three are true on the physical robot: the operator enabled
+them without waiting for the arm trials in `DEFERRED.md`, which remain open, so
+arm motion is unqualified and runs under the same stow interlock and workspace
+gate as RViz.
 
 ## Navigation targets
 
@@ -407,8 +409,8 @@ and safety path as RViz. It holds the arm and keeps the base still, its effect i
 reversible, and `succeeded` requires MoveIt's `SUCCESS` error code. The result keeps
 MoveIt's code, planning time and final joints, not the trajectories. Success means
 the motion finished, not that a constraint holds; check that with `verify`.
-`allow_reach` in `config/robot_tasks.yaml` is false, like `allow_skills`, until arm
-planning is qualified on this body.
+`allow_reach` in `config/robot_tasks.yaml` is true, like `allow_skills`, so reach
+is admitted; arm planning is not yet qualified on this body (`DEFERRED.md`).
 
 `gripper` takes either `state`, a gripper group state of the SRDF (`open`, `closed`,
 `travel_stow`), or `position_rad` within the claw's joint limits. It is the same
@@ -422,7 +424,7 @@ arm calibration MoveIt applies (`arm_calibration_file`): `closed` is jaw contact
 `compensable`, not reversible: opening releases what the claw holds and closing may
 grasp, so it needs schema 2 and a failed task asks for a compensation plan. Success
 means the motion finished, not that anything is held. `allow_gripper` in
-`config/robot_tasks.yaml` is false. Picking, placing and handing over are learned
+`config/robot_tasks.yaml` is true. Picking, placing and handing over are learned
 skills, not capabilities of this API.
 
 ## Fiber and permissions
