@@ -1,8 +1,9 @@
 # Enables observation; native search has its own exploration switch, reach stays off. Recognition
 # accuracy remains unqualified for any claim beyond the tracked label set.
 start: true
-# Start with one qualified image-only camera; all selected streams must be fresh.
-cameras: [front]
+# Every mounted camera is selected; the detector serves whichever selected streams
+# have a fresh frame, so one offline camera degrades only its own coverage.
+cameras: [front, wrist, astra_color]
 # The labels every open-vocabulary recognizer localizes at startup and whenever a client clears its
 # own query; extend the list to extend that vocabulary (at most 16 labels). Synonyms of one object
 # (cup, mug) compete for the same proposal and lower its score, so name each kind of object once.

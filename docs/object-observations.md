@@ -282,8 +282,9 @@ similarity evidence. Only the remote recognizer can match concepts.
 
 `config/object_cameras.yaml` binds each camera ID to its source topic, optical
 frame, mount, CameraInfo, registered depth and optional measured calibration.
-`config/object_perception_deployment.yaml` selects the required camera IDs.
-The default is `front`; front and wrist are image-only. Astra's registered depth
+`config/object_perception_deployment.yaml` selects the camera IDs to serve. It
+selects all three mounted cameras (`front`, `wrist`, `astra_color`); front and
+wrist are image-only. Astra's registered depth
 belongs to Astra. Changing an image topic cannot silently inherit Astra identity
 or depth. Calibration paths must be relative tracked files. Aliased image
 sources, duplicate optical frames and calibration identity mismatches fail at
@@ -297,10 +298,13 @@ came from. They are engineering defaults until
 [threshold calibration](threshold-calibration.md) records a fit for that camera.
 
 One recognizer fairly schedules the newest pending capture of each selected
-camera. One collector owns the database and global services. All selected
-streams are required: a healthy camera cannot mask a missing required camera.
-Select additional cameras only after their coverage and aggregate processing
-budget are qualified; the two-Hz setting is a total inference start limit, not two Hz
+camera that is publishing. One collector owns the database and global services.
+A selected camera that stops publishing degrades only its own coverage: the
+others keep being served, and `/robot/observations/status` reports each stream's
+readiness separately (its overall success still requires every selected stream
+ready, so a caller that needs one camera reads that stream's entry). Camera
+coverage and the aggregate processing budget are unqualified until measured;
+the two-Hz setting is a total inference start limit, not two Hz
 per camera. Do not increase front resolution without measuring optical quality,
 transport, processing latency and the camera's corresponding calibration, and
 not beyond the evidence pixel budget (see ROS contracts).
