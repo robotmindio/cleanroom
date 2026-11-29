@@ -595,16 +595,7 @@ class OnboardBraking(FAULT.FaultTest):
             self.angular_test=angular
             self.test_speed=self.config['angular_speed_rad_s' if angular else 'linear_speed_m_s']
             axis='angular' if angular else 'linear'
-            gates=navigation.required_safety_inputs()
-            if self.config.get('selected_fault') in ('scan_disconnect','depth_disconnect') and not gates.get(
-                    'require_scan' if self.config['selected_fault']=='scan_disconnect' else 'require_depth', True):
-                print('skip', self.config['selected_fault'],
-                      ': its requirement is false in the production profile',flush=True)
-                return
             for label,pid,reason in [('scan_disconnect',scan[0],'scan:'),('compute_command_loss',driver[0],'driver:')]:
-                if label=='scan_disconnect' and not gates.get('require_scan',True):
-                    print('skip scan_disconnect: require_scan is false in the production profile',flush=True)
-                    continue
                 if self.config.get('selected_fault') and self.config['selected_fault']!=label:
                     continue
                 if axis+'/'+label in self.checks and not self.config.get('selected_fault'):
@@ -630,7 +621,7 @@ class OnboardBraking(FAULT.FaultTest):
             def resume_depth():
                 self.remote(['bash','-c',shlex.join(['kill','-CONT',self.config['depth_filter_pid']])+
                     ' && '+shlex.join(['sudo','-n','systemctl','stop','lekiwi-loaded-depth-restore.timer'])],Twist())
-            if gates.get('require_depth',True) and self.config.get('selected_fault') in (None,'depth_disconnect') and (axis+'/depth_disconnect' not in self.checks or self.config.get('selected_fault')):
+            if self.config.get('selected_fault') in (None,'depth_disconnect') and (axis+'/depth_disconnect' not in self.checks or self.config.get('selected_fault')):
                 self.move(self.pulse_start('rotation_ccw' if angular else 'forward'))
                 self.fault('depth_disconnect',pause_depth,resume_depth,'depth:')
                 self.checks[axis+'/depth_disconnect']=self.checks.pop('depth_disconnect')

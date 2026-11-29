@@ -38,13 +38,6 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / '.benchmarks/navigation-test'
 
 
-def required_safety_inputs():
-    """Production gate flags, so a fault test can skip an input the robot does not require."""
-    import yaml
-    production = yaml.safe_load((ROOT / 'config' / 'safety_production.yaml').read_text())
-    return production['safety_supervisor']['ros__parameters']
-
-
 def installed_stack_arguments(path=Path('/etc/default/lekiwi-stack')):
     for line in path.read_text().splitlines():
         if line.startswith('LEKIWI_STACK_ARGS='):

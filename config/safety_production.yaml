@@ -15,23 +15,15 @@ safety_supervisor:
     battery_timeout: 2.0
     require_driver_state: true
     require_acceptance: true
-    # Optional perception: the base and arm keep working when an individual
-    # sensor is offline, so scan and depth no longer gate motion. The lidar is
-    # the base obstacle stop and the Astra depth the arm workspace input; with
-    # the gate off, losing one leaves that scope unguarded (the collision
-    # monitor and MoveIt workspace cloud simply have no source). Re-enable each
-    # true to restore the freshness gate. The coverage/validity limits below are
-    # used only while the matching requirement is on.
-    require_scan: false
+    require_scan: true
     require_full_scan: true
     # The current 100 deg body mask leaves 260 deg of measured scan coverage.
     # The 4.3 rad threshold leaves about 14 deg for scan-span variation.
     minimum_scan_coverage: 4.3
     minimum_scan_valid_fraction: 0.05
-    require_depth: false
-    # Consulted only while require_depth is true: the arm also requires enough
-    # valid returns, and nearby surfaces inside the Astra's minimum range must
-    # not strand the base.
+    require_depth: true
+    # Base requires a fresh, well-formed stream; arm also requires valid returns.
+    # Nearby surfaces inside the Astra's minimum range must not strand the base.
     minimum_depth_valid_points: 16
     minimum_depth_valid_fraction: 0.01
     minimum_depth_range: 0.05
