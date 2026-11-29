@@ -25,8 +25,9 @@ from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from lekiwi_rmf.motion_constraints import group_states
@@ -115,6 +116,7 @@ class ArmRestRecovery(Node):
         self._joints_at = 0.0
         self._permitted = None
         self._stowed = None
+        self._armed = None
         self._last_pose = None
         self._stable_since = None
         self._last_attempt = 0.0
@@ -129,6 +131,9 @@ class ArmRestRecovery(Node):
         self.create_subscription(JointState, '/joint_states', self._on_joints, 10, callback_group=group)
         self.create_subscription(Bool, '/safety/arm_motion_permitted', self._on_permitted, 10, callback_group=group)
         self.create_subscription(Bool, '/safety/arm_stowed', self._on_stowed, 10, callback_group=group)
+        self.create_subscription(String, '/safety/driver_state', self._on_driver_state,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                                 callback_group=group)
         self.create_timer(0.5, self._tick, callback_group=group)
         self.get_logger().info('arm rest recovery ' + ('enabled' if self._enabled else 'disabled'))
 
@@ -145,6 +150,10 @@ class ArmRestRecovery(Node):
         with self._lock:
             self._permitted = bool(message.data)
 
+    def _on_driver_state(self, message):
+        with self._lock:
+            self._armed = message.data == 'ARMED'
+
     def _on_stowed(self, message):
         with self._lock:
             self._stowed = bool(message.data)
@@ -157,8 +166,9 @@ class ArmRestRecovery(Node):
         """The settled rest to recover from, or ``None`` while recovery must wait."""
         now = time.monotonic()
         with self._lock:
+            # A disarmed driver aborts the goal; wait for ARMED instead of spending attempts.
             if (not self._enabled or self._recovering or self._permitted is not True
-                    or self._stowed is not False or self._joints is None
+                    or self._armed is not True or self._stowed is not False or self._joints is None
                     or now - self._joints_at > self._joint_age):
                 return None
             rest = arm_rest(self._joints)

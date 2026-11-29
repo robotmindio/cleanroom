@@ -20,8 +20,9 @@ from rclpy.context import Context
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from lekiwi_rmf.arm_rest_recovery import GROUP_JOINTS, REST_BOUNDS, RESTS, ArmRestRecovery, arm_rest, stow_request
@@ -88,6 +89,7 @@ class FakeRobot(Node):
         self.goals = []
         self.joints = dict(SETTLED)
         self.permitted, self.stowed = True, False
+        self.driver = 'ARMED'
         self.create_service(GetMotionPlan, '/plan_kinematic_path', self.plan, callback_group=group)
         self.server = ActionServer(self, ExecuteTrajectory, '/execute_trajectory', self.execute,
                                    goal_callback=lambda _: GoalResponse.ACCEPT,
@@ -95,6 +97,9 @@ class FakeRobot(Node):
         self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
         self.permit_pub = self.create_publisher(Bool, '/safety/arm_motion_permitted', 10)
         self.stow_pub = self.create_publisher(Bool, '/safety/arm_stowed', 10)
+        self.driver_pub = self.create_publisher(
+            String, '/safety/driver_state',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_timer(0.05, self.publish, callback_group=group)
 
     def plan(self, request, response):
@@ -123,6 +128,7 @@ class FakeRobot(Node):
         self.joint_pub.publish(message)
         self.permit_pub.publish(Bool(data=self.permitted))
         self.stow_pub.publish(Bool(data=self.stowed))
+        self.driver_pub.publish(String(data=self.driver))
 
     def destroy_node(self):
         self.server.destroy()
@@ -178,6 +184,16 @@ def test_a_pose_outside_the_measured_rests_is_left_alone(graph):
     robot.joints = dict(STOW)
     time.sleep(2.0)
     assert robot.plan_calls == 0 and robot.goals == []
+
+
+def test_a_disarmed_driver_holds_the_goal_until_the_arm_is_armed(graph):
+    robot, _ = graph
+    robot.driver = 'DISARMED'
+    time.sleep(2.0)
+    # The driver aborts a disarmed goal, so no plan is requested and nothing is given up.
+    assert robot.plan_calls == 0 and robot.goals == []
+    robot.driver = 'ARMED'
+    assert wait(lambda: len(robot.goals) == 1), 'arming the driver did not start the recovery'
 
 
 def test_recovery_waits_for_arm_permission_and_defers_to_a_stowed_arm(graph):

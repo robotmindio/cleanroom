@@ -1294,10 +1294,10 @@ wait_for() { shift; [[ $1 != /release/scripts/rearm-robot.sh ]] || note rearm; }
     result = subprocess.run(["bash", "-c", harness + function + "validate_robot\n"],
                             env=env, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
-    expected = ["verified", "ready 120 false"]
-    if strict == "false":
-        # A robot armed on a measured support needs arm_rest_recovery to stow before the base lease.
-        expected += (["rearm"] if rearmed else []) + ["ready 120 true"]
+    # A robot armed on a measured support needs the arm before the map and base lease: the
+    # map needs a stowed arm, and only the armed arm_rest_recovery can stow it.
+    expected = ["verified", "ready 120 false"] if strict == "true" else (
+        ["verified"] + (["rearm"] if rearmed else []) + ["ready 120 true"])
     assert calls.read_text().splitlines() == expected
 
 

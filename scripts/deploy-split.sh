@@ -354,18 +354,19 @@ validate_robot() { # device sensors reach compute, the release is intact, the ro
   [[ $lidar_frame == laser ]] || die "canonical /scan is not the LD06 frame: $lidar_frame"
 
   verify_release || die "qualified release changed during deployment"
-  operational_ready 120 false || die "navigation did not become operationally ready"
-  # A domestic robot stays armed, so arm one this deployment (or a failed earlier run)
-  # left disarmed; only LEKIWI_DISARM_ON_FAILURE=true keeps it disarmed for an operator.
-  # Arming holds the measured pose and zeroes the command, so an armed robot is left alone.
-  [[ ${LEKIWI_DISARM_ON_FAILURE:-false} != true ]] || return 0
-  state=$(driver_state) || state=""
-  if [[ $state != ARMED ]]; then
-    wait_for 60 "$PROJECT_ROOT/scripts/rearm-robot.sh" || die "required re-arm failed; deployment remains unverified"
+  # A domestic robot stays armed, and arm first: a map needs the arm stowed, and only an
+  # armed arm_rest_recovery can stow one resting on its support. Arming holds the measured
+  # pose and zeroes the command, so an armed robot is left alone. Only
+  # LEKIWI_DISARM_ON_FAILURE=true keeps it disarmed for an operator.
+  if [[ ${LEKIWI_DISARM_ON_FAILURE:-false} != true ]]; then
+    state=$(driver_state) || state=""
+    if [[ $state != ARMED ]]; then
+      wait_for 60 "$PROJECT_ROOT/scripts/rearm-robot.sh" || die "required re-arm failed; deployment remains unverified"
+    fi
+    operational_ready 120 true || die "armed robot did not grant fresh base permission"
+    return 0
   fi
-  # A robot armed on a measured support needs arm_rest_recovery to plan and execute
-  # the return to travel_stow before the base lease is granted.
-  operational_ready 120 true || die "armed robot did not grant fresh base permission"
+  operational_ready 120 false || die "navigation did not become operationally ready"
 }
 # Both machines already run the verified target release with current service
 # configuration: nothing has to stop for it to be validated.

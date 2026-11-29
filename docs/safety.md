@@ -238,7 +238,11 @@ in that fold's [recovery record](evidence/supported-fold-20261128.json).
 stowed, stationary and inside the measured rest family, it plans and executes
 only the return to `travel_stow`, with MoveIt's own plan and execution and the
 same gate. It leaves every other pose alone, and after three failed attempts it
-leaves the arm for an operator. It has been exercised against stand-in MoveIt
+leaves the arm for an operator. It acts only while `safety/driver_state` reports
+`ARMED`: a disarmed driver aborts the trajectory, so waiting keeps the attempts
+and the give-up state for a real motion. Because the map is withheld until the
+arm is stowed, `scripts/deploy-split.sh` arms the robot and lets recovery stow it
+before it requires navigation readiness. It has been exercised against stand-in MoveIt
 services; `scripts/test-settle-recovery.py` drives the powered arm to each
 measured rest placement and waits for the unattended return to
 `travel_stow`, recording every trial under `docs/evidence/`. Its `--torque-cut`
