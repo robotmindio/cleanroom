@@ -1855,6 +1855,14 @@ def test_recorded_running_identifies_each_kind_by_its_recorded_pid(tmp_path, kin
     runtime = tmp_path / "logs" / "runtime"
     runtime.mkdir(parents=True)
     try:
+        # The recording matches the process command line, so the child must have
+        # exec'd before its pid is written; Popen returns before that exec.
+        command_line = pathlib.Path(f"/proc/{sentinel.pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and (
+                not command_line.exists() or command_line.read_bytes().split(b"\0")[0] != name.encode()):
+            time.sleep(0.01)
+        assert command_line.read_bytes().split(b"\0")[0] == name.encode()
         (runtime / f"{kind}.pid").write_text(f"{sentinel.pid}\n", encoding="utf-8")
         other = "zenoh" if kind != "zenoh" else "host"
         (runtime / f"{other}.pid").write_text(f"{sentinel.pid}\n", encoding="utf-8")
