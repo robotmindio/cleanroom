@@ -45,13 +45,12 @@ episode; marks that do not alternate reject the episode) and counts them per
 episode. An episode has one outcome for its whole length; it is not divided into
 segments.
 
-The repository has no way to move the physical arm by hand while recording:
-`scripts/teleop.py` drives only the base, and `scripts/arm_jog.py` steps one joint
-at a time. Physical demonstrations therefore need an arm teleoperation source that
-commands `/arm_controller/follow_joint_trajectory` (the guarded path, so
-`/hardware/applied_command` records what was applied). Until one exists,
-demonstrations come from MoveIt motions, another skill, or scripted simulation
-episodes (below).
+The repository moves the physical arm with `scripts/arm-teleop.sh`: `1`-`6` select a
+joint, the left and right arrows step it, `9`/`0` change the step, and every step is one
+short goal on `/arm_controller/follow_joint_trajectory` (the guarded path, so
+`/hardware/applied_command` records what was applied). `scripts/arm_jog.py` steps one
+joint once, and `scripts/teleop.py` drives the base. Keep the base still: the export
+refuses an episode whose base command was ever nonzero.
 
 ## Action space, cameras and task text
 

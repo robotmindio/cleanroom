@@ -370,6 +370,20 @@ Arrows drive: up and down for forward and back, left and right to strafe, `1` an
 to turn, space to stop, `9` and `0` for slower and faster. Those keys send the same
 character on every layout, so a Dvorak or Latin American keyboard needs no setting.
 
+To jog the arm by hand (the base stays still):
+
+```bash
+scripts/arm-teleop.sh
+```
+
+`1`-`6` select a joint (shoulder pan, shoulder lift, elbow, wrist flex,
+wrist roll, gripper), the left and right arrows step it down and up, `9` and `0`
+shrink and grow the step. Each step is one short trajectory on
+`/arm_controller/follow_joint_trajectory`, the same guarded action MoveIt uses, so the
+arm permission lease, calibration, joint limits and workspace stop all apply; the
+driver holds the reached pose between steps. `scripts/arm-jog.sh JOINT DELTA --yes`
+sends a single explicit step instead.
+
 To drive it from RViz instead, click **2D Goal Pose**, then press on the map where the
 robot should end up and drag before releasing to set which way it should face.
 

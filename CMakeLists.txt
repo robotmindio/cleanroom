@@ -72,6 +72,7 @@ install(PROGRAMS lekiwi_rmf/rmf_owner_guard.py DESTINATION lib/${PROJECT_NAME} R
 install(PROGRAMS
   scripts/arm_calibration.py
   scripts/arm_jog.py
+  scripts/arm_teleop.py
   scripts/odom_scale.py
   scripts/teleop.py
   scripts/free_space.py
@@ -240,6 +241,7 @@ if(BUILD_TESTING)
     add_lekiwi_pytest(test_local_arm_executor)
     add_lekiwi_pytest(test_arm_calibration)
     add_lekiwi_pytest(test_arm_jog)
+    add_lekiwi_pytest(test_arm_teleop)
     add_lekiwi_pytest(test_capture_stow)
     add_lekiwi_pytest(test_check_travel_stow)
     add_lekiwi_pytest(test_recover_device_usb)
