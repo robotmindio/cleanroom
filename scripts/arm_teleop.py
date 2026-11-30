@@ -141,7 +141,8 @@ def main():
     finally:
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
         node.destroy_node()
-        rclpy.shutdown()
+        # Ctrl-C is SIGINT, so rclpy's own handler may have shut the context down already.
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
