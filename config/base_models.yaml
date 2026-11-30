@@ -1,0 +1,29 @@
+# Pretrained checkpoints a task-conditioned trainer starts from, by policy type
+# (lekiwi_rmf/training.py validates this file; config/trainers.yaml admits the type).
+# Both are Apache-2.0. scripts/fetch-base-models.sh downloads exactly these revisions to
+# ~/.ros/lekiwi/base-models/<name>/ and records the SHA-256 of every file; training runs
+# offline (HF_HUB_OFFLINE=1) and refuses a directory that no longer matches that record.
+# `policy` is the policy checkpoint the run fine-tunes. `backbone` is the VLM whose
+# configuration and tokenizer the policy constructs itself from; training copies them into
+# the checkpoint, where artifact_sha256 pins them, and the runner never fetches weights.
+models:
+  smolvla:
+    policy:
+      repo_id: lerobot/smolvla_base
+      revision: 5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6
+      files: ['*.json', '*.safetensors']
+    backbone:
+      repo_id: HuggingFaceTB/SmolVLM2-500M-Video-Instruct
+      revision: 4cde9d208e19519c36917aa170fffc7e381aa0ad
+      files:
+        - added_tokens.json
+        - chat_template.json
+        - config.json
+        - generation_config.json
+        - merges.txt
+        - preprocessor_config.json
+        - processor_config.json
+        - special_tokens_map.json
+        - tokenizer.json
+        - tokenizer_config.json
+        - vocab.json

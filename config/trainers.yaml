@@ -4,16 +4,17 @@
 trainers:
   lerobot_policy:
     script: scripts/train-skill.py
-    model_types: [act]
+    model_types: [act, smolvla]
     modalities: [joint_state, rgb_camera]
     data_format: lerobot dataset from scripts/export-lerobot.py (ROS units, applied arm command as action)
     body: lekiwi arm joints named in config/robot_skills.yaml
     config:
       # act ignores the task text, so a skill trained with it cannot declare parameters
-      # (scripts/register-skill.py refuses them). LeRobot 0.4.1's task-conditioned types (smolvla, pi0,
-      # pi05, groot) are not admitted: they need extras, base-model weights and a tokenizer that
-      # scripts/install-lerobot-export.sh does not install and a skill's artifact_sha256 does not pin.
-      policy: {type: string, enum: [act]}
+      # (scripts/register-skill.py refuses them). smolvla reads the task text; it starts from
+      # the pinned checkpoints in config/base_models.yaml (scripts/fetch-base-models.sh), and
+      # the backbone's configuration and tokenizer are copied into the checkpoint, where
+      # artifact_sha256 pins them with the weights.
+      policy: {type: string, enum: [act, smolvla]}
       steps: {type: integer, min: 1}
       batch_size: {type: integer, min: 1}
       seed: {type: integer, min: 0}

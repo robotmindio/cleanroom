@@ -9,8 +9,9 @@ tolerance is dropped and counted, never interpolated.
 Only episodes the recorder labelled `success` are exported unless `--outcomes` says
 otherwise. The action is the arm command; an episode that also commanded the base is
 refused unless `--base-actions` exports the base commands too, which the skill runner
-refuses to execute. Every frame's `task` is lekiwi_rmf.skills.conditioning of the
-episode's task and parameters, the same text the runner gives the policy.
+then publishes through the mux's guarded manual channel. Every frame's `task` is
+lekiwi_rmf.skills.conditioning of the episode's task and parameters, the same text the
+runner gives the policy.
 """
 
 import argparse
@@ -130,7 +131,7 @@ def frames(streams, fps, tolerance, base_actions=False):
         if moving:
             # An arm-only policy trained on this episode would imitate half of what was demonstrated.
             raise ValueError(f'the episode commands the base ({", ".join(moving)}); record it with the base still, '
-                             'or pass --base-actions for a skill the runner will refuse to execute')
+                             'or pass --base-actions to export a skill that also drives the base')
         output.append({
             'observation.state': np.array([joints[name] for name in ARM_JOINTS], np.float32),
             'action': np.array([sample['action'].position[item] for item in kept], np.float32),
@@ -156,7 +157,7 @@ def main():
     parser.add_argument('--action-topic', default='/hardware/applied_command',
                         help='applied_command (ROS units, replayable) or applied_action (raw host packet)')
     parser.add_argument('--base-actions', action='store_true',
-                        help='export the base commands as actions too; the skill runner refuses such a skill')
+                        help='export the base commands as actions too; the runner publishes them through the mux')
     parser.add_argument('--outcomes', default='success',
                         help=f'comma-separated episode outcomes to export, from {OUTCOMES}')
     parser.add_argument('--tolerance', type=float, default=.15, help='maximum stream age per tick, seconds')

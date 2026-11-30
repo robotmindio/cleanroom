@@ -45,8 +45,11 @@ def dataset(root, action_names=ACTIONS):
     (root / 'meta').mkdir(parents=True)
     (root / 'data').mkdir()
     (root / 'meta/info.json').write_text(json.dumps({'fps': 10, 'total_episodes': 1, 'total_frames': 3, 'features': {
-        'observation.state': {'names': list(ARM_JOINTS)}, 'action': {'names': action_names},
-        'observation.images.front': {'dtype': 'video'}}}))
+        'observation.state': {'dtype': 'float32', 'names': list(ARM_JOINTS), 'shape': [6]},
+        'action': {'dtype': 'float32', 'names': action_names, 'shape': [len(action_names)]},
+        'observation.images.front': {'dtype': 'video', 'shape': [480, 640, 3],
+                                     'names': ['height', 'width', 'channels']},
+        'intervened': {'dtype': 'float32', 'shape': [1], 'names': None}}}))
     (root / 'data/file-000.parquet').write_bytes(b'frames')
     (root / 'export-report.json').write_text(json.dumps({'schema': 1, 'fps': 10, 'action_topic': '/hardware/applied_command'}))
     return root
@@ -61,9 +64,22 @@ if arguments.get('steps') == '13':
 model = Path(arguments['output_dir']) / 'checkpoints/last/pretrained_model'
 model.mkdir(parents=True)
 (model / 'model.safetensors').write_bytes(b'weights')
-(model / 'config.json').write_text('{}')
+config = {'type': 'smolvla', 'vlm_model_name': '/fetched/backbone'} if 'policy.path' in arguments else {}
+(model / 'config.json').write_text(json.dumps(config))
 Path(sys.argv[3]).write_text(json.dumps({'elapsed_sec': 1.0, 'device_name': 'cpu'}))
 '''
+
+
+def fetched_base_model(root, policy='smolvla'):
+    """A base model directory as scripts/fetch-base-models.py leaves it, pinned by its record."""
+    spec = training.load_base_models()[policy]
+    directory = root / policy
+    for part in ('policy', 'backbone'):
+        (directory / part).mkdir(parents=True)
+        (directory / part / 'config.json').write_text('{}')
+    record = {part: {**spec[part], 'files': training.frozen_files(directory / part)} for part in ('policy', 'backbone')}
+    (directory / 'record.json').write_text(json.dumps(record))
+    return directory
 
 
 @pytest.fixture
@@ -101,6 +117,75 @@ def test_local_training_freezes_the_dataset_and_pins_the_weights(tmp_path, fake_
     assert run['termination'] == 'completed' and run['dataset_sha256'] == training.files_digest(files)
 
 
+def test_the_run_gives_the_base_checkpoint_this_dataset_features(tmp_path):
+    root = dataset(tmp_path / 'export', action_names=[*ACTIONS, 'base_x_vel'])
+    inputs, outputs = train.policy_features(root)
+    assert inputs == {'observation.state': {'type': 'STATE', 'shape': [6]},
+                      'observation.images.front': {'type': 'VISUAL', 'shape': [3, 480, 640]}}
+    assert outputs == {'action': {'type': 'ACTION', 'shape': [7]}}
+    base = tmp_path / 'base'
+    base.mkdir()
+    (base / 'config.json').write_text(json.dumps({'type': 'smolvla', 'chunk_size': 50}))
+    prepared = train.prepare_policy(base, root, tmp_path / 'prepared')
+    config = json.loads((prepared / 'config.json').read_text())
+    assert config == {'type': 'smolvla', 'chunk_size': 50, 'input_features': inputs, 'output_features': outputs}
+
+
+def test_a_task_conditioned_policy_starts_from_the_pinned_base_model(tmp_path, fake_python, monkeypatch):
+    root = dataset(tmp_path / 'export')
+    models = tmp_path / 'base-models'
+    fetched_base_model(models)
+    monkeypatch.setattr(training, 'BASE_MODELS', models)
+    output = tmp_path / 'run'
+    assert run_train(monkeypatch, root, '--output', output, '--policy', 'smolvla', '--steps', 5,
+                     '--python', fake_python, '--skip-load-check') == 0
+    manifest = json.loads((output / 'manifest.json').read_text())
+    arguments = manifest['training']['lerobot_arguments']
+    assert arguments[0] == f'--policy.path={output / "base-policy"}'
+    assert f'--policy.vlm_model_name={models / "smolvla/backbone"}' in arguments and '--policy.type=smolvla' not in arguments
+    assert '--policy.load_vlm_weights=false' in arguments
+    # The backbone configuration and tokenizer travel in the checkpoint, named relatively, and are pinned.
+    assert json.loads((output / 'checkpoint/config.json').read_text())['vlm_model_name'] == 'vlm'
+    assert (output / 'checkpoint/vlm/config.json').is_file()
+    assert manifest['training']['base_model']['policy']['repo_id'] == 'lerobot/smolvla_base'
+    assert manifest['checkpoint']['artifact_sha256'] == artifact_digest(output / 'checkpoint')
+    # A base model that changed after it was fetched never starts a run.
+    (models / 'smolvla/policy/config.json').write_text('{"changed": true}')
+    with pytest.raises(SystemExit) as error:
+        run_train(monkeypatch, root, '--output', tmp_path / 'other', '--policy', 'smolvla', '--python', fake_python)
+    assert error.value.code == 2 and not (tmp_path / 'other').exists()
+
+
+def test_base_model_declarations_pin_both_checkpoints(tmp_path):
+    def declared(**changes):
+        spec = {'policy': {'repo_id': 'lerobot/smolvla_base', 'revision': 'a' * 40},
+                'backbone': {'repo_id': 'org/backbone', 'revision': 'b' * 40, 'files': ['*.json']}}
+        spec.update(changes)
+        path = tmp_path / f'{len(list(tmp_path.iterdir()))}.yaml'
+        path.write_text(json.dumps({'models': {'smolvla': spec}}))
+        return path
+
+    assert set(training.load_base_models(declared())) == {'smolvla'}
+    for changes in ({'backbone': {'repo_id': 'org/backbone', 'revision': 'main'}},
+                    {'policy': {'repo_id': 'lerobot/smolvla_base'}},
+                    {'policy': {'repo_id': 'lerobot/smolvla_base', 'revision': 'a' * 40, 'files': ['vlm/x.json']}},
+                    {'policy': {'repo_id': 'unpinned', 'revision': 'a' * 40}}):
+        with pytest.raises(ValueError):
+            training.load_base_models(declared(**changes))
+
+
+def test_a_base_model_that_changed_or_is_missing_never_starts_a_run(tmp_path):
+    models = fetched_base_model(tmp_path / 'base-models')
+    assert training.verified_base_model('smolvla', tmp_path / 'base-models')[0] == models / 'policy'
+    with pytest.raises(training.TrainingError, match='run scripts/fetch-base-models.sh'):
+        training.verified_base_model('smolvla', tmp_path / 'missing')
+    record = json.loads((models / 'record.json').read_text())
+    record['policy']['revision'] = 'f' * 40
+    (models / 'record.json').write_text(json.dumps(record))
+    with pytest.raises(training.TrainingError, match='not the pinned'):
+        training.verified_base_model('smolvla', tmp_path / 'base-models')
+
+
 def test_training_failures_are_reported_and_never_produce_a_manifest(tmp_path, fake_python, monkeypatch, capsys):
     root = dataset(tmp_path / 'export')
     assert run_train(monkeypatch, root, '--output', tmp_path / 'run', '--steps', 13, '--python', fake_python) == 1
@@ -116,7 +201,7 @@ def test_training_failures_are_reported_and_never_produce_a_manifest(tmp_path, f
 
 def test_cluster_job_targets_the_working_gpu_and_bounds_its_lifetime():
     args = SimpleNamespace(memory_gib=8, time_limit_min=10, slot_wait_min=5, node='robotmind-web-001',
-                           context='morelos', namespace='robotmind', cluster_device='cuda')
+                           context='morelos', namespace='robotmind', cluster_device='cuda', policy='smolvla')
     cluster = train.Cluster(args)
     job = cluster.job()
     pod = job['spec']['template']['spec']
@@ -161,7 +246,8 @@ def test_a_job_waiting_for_a_gpu_slot_reports_why_and_gives_up_in_bounded_time(m
     monkeypatch.setattr(training.time, 'sleep', lambda _seconds: None)
     clock = iter(range(0, 10**6, 30))
     monkeypatch.setattr(training.time, 'monotonic', lambda: next(clock))
-    args = SimpleNamespace(cluster_device='cuda', node='robotmind-web-001', slot_wait_min=5, time_limit_min=10)
+    args = SimpleNamespace(cluster_device='cuda', node='robotmind-web-001', slot_wait_min=5, time_limit_min=10,
+                           policy='act')
     cluster = FakeCluster(args, [pending('0/2 nodes are available: 1 Insufficient nvidia.com/gpu')])
     with pytest.raises(training.TrainingError, match='no slot on robotmind-web-001 within 5 min'):
         cluster.wait(10**6)

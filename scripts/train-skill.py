@@ -14,6 +14,13 @@ scripts/install-lerobot-export.sh) or `--cluster`, a one-pod Kubernetes Job on t
 GPU node (lekiwi_rmf/training.py ClusterJob; `--cluster-device cpu` runs the same Job
 without claiming the GPU). The pod installs the pinned LeRobot release over a pinned
 PyTorch image (CUDA 12.6 still ships sm_60 kernels, which the GTX 1070, sm_61, runs).
+
+`--policy smolvla` (config/trainers.yaml) is task-conditioned: it fine-tunes the
+checkpoint and VLM pinned in config/base_models.yaml, which scripts/fetch-base-models.sh
+fetches once and this script verifies file by file. The run executes offline, writes the
+dataset's own features onto a per-run copy of that configuration, and carries the
+backbone's configuration and tokenizer into `checkpoint/vlm/`, so the artifact the
+runner loads is self-contained.
 """
 
 import argparse
@@ -28,9 +35,10 @@ import sys
 REPOSITORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY))
 from lekiwi_rmf.training import (  # noqa: E402
-    ClusterJob, RunRecord, TrainingError, add_cluster_arguments, check_cluster_arguments, cluster_failure, digest,
-    files_digest, frozen_files, revision, tail, trainer_declaration, validate_config, write_json)
-from lekiwi_rmf.skills import artifact_digest  # noqa: E402
+    ClusterJob, RunRecord, TrainingError, add_cluster_arguments, base_model_record, check_cluster_arguments,
+    cluster_failure, digest, files_digest, freeze_backbone, frozen_files, revision, tail, trainer_declaration,
+    validate_config, verified_base_model, write_json)
+from lekiwi_rmf.skills import TASK_CONDITIONED_POLICIES, artifact_digest  # noqa: E402
 
 TRAINER = 'lerobot_policy'
 LEROBOT = 'lerobot==0.4.1'
@@ -59,7 +67,8 @@ open(compute_path, 'w').write(json.dumps(compute))
 '''
 
 # Proves the returned checkpoint loads the way lekiwi_rmf/skill_runner.py LeRobotPolicy loads it (on CPU)
-# and produces a chunk; keep the two in step.
+# and produces a chunk; keep the two in step. A task-conditioned checkpoint names its backbone directory
+# relatively, so the absolute one verified on this host is passed in.
 LOAD_CHECK = r'''
 import json, sys
 import torch
@@ -67,11 +76,15 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 path = sys.argv[1]
 config = PreTrainedConfig.from_pretrained(path)
+if len(sys.argv) > 2:
+    config.vlm_model_name = sys.argv[2]
+    config.load_vlm_weights = False
 config.device = 'cpu'
 policy = get_policy_class(config.type).from_pretrained(path, config=config).eval()
 # Same CPU overrides as LeRobotPolicy: a cuda-trained checkpoint must run on the CPU compute host.
 cpu = {'device_processor': {'device': 'cpu'}}
-pre, post = make_pre_post_processors(policy.config, pretrained_path=path, preprocessor_overrides=cpu,
+pre_cpu = {**cpu, **({'tokenizer_processor': {'tokenizer_name': sys.argv[2]}} if len(sys.argv) > 2 else {})}
+pre, post = make_pre_post_processors(policy.config, pretrained_path=path, preprocessor_overrides=pre_cpu,
                                      postprocessor_overrides=cpu)
 observation = {name: torch.zeros(feature.shape) for name, feature in policy.config.input_features.items()}
 with torch.inference_mode():
@@ -108,23 +121,72 @@ def dataset_summary(root):
             'export': json.loads(report.read_text()) if report.is_file() else None}
 
 
-def lerobot_arguments(args, dataset_root, output_dir, device):
-    return [f'--dataset.repo_id={args.repo_id}', f'--dataset.root={dataset_root}', '--dataset.video_backend=pyav',
-            f'--policy.type={args.policy}', f'--policy.device={device}', '--policy.push_to_hub=false',
-            f'--output_dir={output_dir}', f'--steps={args.steps}', f'--save_freq={args.steps}',
-            f'--batch_size={args.batch_size}', f'--seed={args.seed}', f'--num_workers={args.num_workers}',
-            f'--log_freq={max(1, min(200, args.steps // 10))}', '--wandb.enable=false', *args.lerobot_args]
+def policy_features(dataset):
+    """The policy's input and output features, taken from the dataset this run trains on.
+
+    A base checkpoint was trained on another body: its camera names, image size and action width are
+    not ours. The run writes these onto its own copy of the checkpoint's configuration, so the
+    checkpoint the runner loads speaks the same keys and shapes as the export without renaming
+    anything at either end.
+    """
+    features = json.loads((dataset / 'meta/info.json').read_text()).get('features', {})
+    inputs, outputs = {}, {}
+    for name, spec in features.items():
+        shape = list(spec['shape'])
+        if spec['dtype'] in ('image', 'video'):
+            # Datasets record (height, width, channels); a policy feature is channel-first.
+            inputs[name] = {'type': 'VISUAL', 'shape': [shape[2], shape[0], shape[1]]}
+        elif name == 'observation.state':
+            inputs[name] = {'type': 'STATE', 'shape': shape}
+        elif name.startswith('action'):
+            outputs[name] = {'type': 'ACTION', 'shape': shape}
+    if not inputs or 'action' not in outputs:
+        raise TrainingError(f'{dataset}: dataset lacks action or observation.state features', 'invalid_input')
+    return inputs, outputs
 
 
-def train_local(args, output):
+def prepare_policy(base, dataset, target):
+    """A per-run copy of the pinned checkpoint whose configuration matches this dataset."""
+    shutil.copytree(base, target)
+    config = json.loads((target / 'config.json').read_text())
+    config['input_features'], config['output_features'] = policy_features(dataset)
+    (target / 'config.json').write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+    return target
+
+
+def package(policy):
+    return 'lerobot[smolvla]==0.4.1' if policy in TASK_CONDITIONED_POLICIES else LEROBOT
+
+
+def lerobot_arguments(args, dataset_root, output_dir, device, policy=None, backbone=None):
+    arguments = [f'--dataset.repo_id={args.repo_id}', f'--dataset.root={dataset_root}', '--dataset.video_backend=pyav',
+                 f'--policy.device={device}', '--policy.push_to_hub=false',
+                 f'--output_dir={output_dir}', f'--steps={args.steps}', f'--save_freq={args.steps}',
+                 f'--batch_size={args.batch_size}', f'--seed={args.seed}', f'--num_workers={args.num_workers}',
+                 f'--log_freq={max(1, min(200, args.steps // 10))}', '--wandb.enable=false', *args.lerobot_args]
+    if policy is None:
+        return [f'--policy.type={args.policy}', *arguments]
+    # The policy starts from the pinned checkpoint; the VLM weights come from that state dict, so the
+    # backbone directory only supplies the architecture config and tokenizer. Never fetch while training.
+    return [f'--policy.path={policy}', f'--policy.vlm_model_name={backbone}', '--policy.load_vlm_weights=false',
+            *arguments]
+
+
+def train_local(args, output, base=None):
     python = Path(args.python).expanduser()
     if not python.is_file():
         raise TrainingError(f'{python} is missing; run scripts/install-lerobot-export.sh first', 'invalid_input')
-    arguments = lerobot_arguments(args, args.dataset, output / 'lerobot', args.device)
-    with (output / 'train.log').open('w') as log:
-        completed = subprocess.run([str(python), '-c', TRAIN, str(output / 'compute.json'), *arguments],
-                                   stdout=log, stderr=subprocess.STDOUT, check=False,
-                                   env={**os.environ, 'PYTHONNOUSERSITE': '1', 'HF_HUB_OFFLINE': '1'})
+    policy = prepare_policy(base[0], args.dataset, output / 'base-policy') if base else None
+    try:
+        arguments = lerobot_arguments(args, args.dataset, output / 'lerobot', args.device,
+                                      policy, base[1] if base else None)
+        with (output / 'train.log').open('w') as log:
+            completed = subprocess.run([str(python), '-c', TRAIN, str(output / 'compute.json'), *arguments],
+                                       stdout=log, stderr=subprocess.STDOUT, check=False,
+                                       env={**os.environ, 'PYTHONNOUSERSITE': '1', 'HF_HUB_OFFLINE': '1'})
+    finally:
+        if policy is not None:
+            shutil.rmtree(policy, ignore_errors=True)
     if completed.returncode:
         raise TrainingError(f'training failed ({completed.returncode}); see {output / "train.log"}:\n{tail(output / "train.log")}')
     shutil.copytree(output / 'lerobot/checkpoints/last/pretrained_model', output / 'checkpoint')
@@ -135,14 +197,29 @@ def train_local(args, output):
 class Cluster(ClusterJob):
     """The skill trainer's Job: the pinned LeRobot release over the pinned PyTorch image."""
 
-    def __init__(self, args):
-        super().__init__(args, prefix='skill-train', image=IMAGE, env={'LEROBOT': LEROBOT})
+    def __init__(self, args, base=None):
+        super().__init__(args, prefix='skill-train', image=IMAGE, env={'LEROBOT': package(args.policy)})
+        self.base = base
 
     def train(self, output, files):
-        arguments = lerobot_arguments(self.args, '/work/dataset', '/work/output', self.args.cluster_device)
-        result = output / 'cluster-result'
-        code = self.run({'train.py': TRAIN, 'install.sh': INSTALL, 'run.sh': RUN,
-                         'arguments.json': json.dumps(arguments)}, {'dataset': (self.args.dataset, files)}, result)
+        inputs = {'dataset': (self.args.dataset, files)}
+        policy = None
+        if self.base is not None:
+            # The per-run configuration and the pinned backbone travel with the job; the pod verifies
+            # every file before training.
+            policy = prepare_policy(self.base[0], self.args.dataset, output / 'base-policy')
+            inputs['policy'] = (policy, frozen_files(policy))
+            inputs['backbone'] = (str(self.base[1]), frozen_files(self.base[1]))
+        try:
+            arguments = lerobot_arguments(
+                self.args, '/work/dataset', '/work/output', self.args.cluster_device,
+                '/work/policy' if policy else None, '/work/backbone' if policy else None)
+            result = output / 'cluster-result'
+            code = self.run({'train.py': TRAIN, 'install.sh': INSTALL, 'run.sh': RUN,
+                             'arguments.json': json.dumps(arguments)}, inputs, result)
+        finally:
+            if policy is not None:
+                shutil.rmtree(policy, ignore_errors=True)
         for name in ('train.log', 'install.log', 'compute.json'):
             if (result / name).is_file():
                 shutil.copy(result / name, output / name)
@@ -153,9 +230,10 @@ class Cluster(ClusterJob):
         return arguments, json.loads((output / 'compute.json').read_text())
 
 
-def load_check(python, checkpoint):
-    completed = subprocess.run([str(python), '-c', LOAD_CHECK, str(checkpoint)], capture_output=True, text=True,
-                               check=False, env={**os.environ, 'PYTHONNOUSERSITE': '1', 'HF_HUB_OFFLINE': '1'})
+def load_check(python, checkpoint, vlm=None):
+    completed = subprocess.run([str(python), '-c', LOAD_CHECK, str(checkpoint), *([str(vlm)] if vlm else [])],
+                               capture_output=True, text=True, check=False,
+                               env={**os.environ, 'PYTHONNOUSERSITE': '1', 'HF_HUB_OFFLINE': '1'})
     if completed.returncode:
         raise TrainingError(f'the checkpoint does not load:\n{completed.stderr[-2000:]}')
     return json.loads(completed.stdout.strip().splitlines()[-1])
@@ -190,6 +268,8 @@ def main():
         declaration = trainer_declaration(TRAINER)
         config = validate_config(declaration, {'policy': args.policy, 'steps': args.steps, 'batch_size': args.batch_size,
                                                'seed': args.seed, 'num_workers': args.num_workers})
+        # A task-conditioned policy always starts from a pinned checkpoint; act trains from scratch.
+        base = verified_base_model(args.policy) if args.policy in TASK_CONDITIONED_POLICIES else None
     except (TrainingError, ValueError) as error:
         parser.error(str(error))
     try:
@@ -205,27 +285,31 @@ def main():
         record.start(device=args.cluster_device if args.cluster else args.device)
         started = datetime.datetime.now(datetime.UTC)
         if args.cluster:
-            cluster = Cluster(args)
+            cluster = Cluster(args, base)
             try:
                 arguments, measured = cluster.train(output, files)
             finally:
                 cluster.delete()
         else:
-            arguments, measured = train_local(args, output)
+            arguments, measured = train_local(args, output, base)
             if frozen_files(args.dataset) != files:
                 raise TrainingError('the dataset changed during training; the manifest would not describe it')
+        if base:
+            freeze_backbone(output / 'checkpoint', base[1])
         weights = output / 'checkpoint/model.safetensors'
         if not weights.is_file():
             raise TrainingError('the checkpoint has no model.safetensors')
         artifact = artifact_digest(output / 'checkpoint')
-        loaded = None if args.skip_load_check else load_check(Path(args.python).expanduser(), output / 'checkpoint')
+        loaded = None if args.skip_load_check else load_check(
+            Path(args.python).expanduser(), output / 'checkpoint', output / 'checkpoint/vlm' if base else None)
         peak = measured.get('peak_gpu_memory_mib')
         manifest = {
             'schema': 1, 'kind': 'lekiwi_skill_training', 'created_utc': started.isoformat(timespec='seconds'),
             'trainer': TRAINER, 'dataset': {'root': str(args.dataset), 'files': files, **summary},
             'provenance': revision(REPOSITORY),
             'training': {'policy': args.policy, 'steps': args.steps, 'batch_size': args.batch_size, 'seed': args.seed,
-                         'lerobot_arguments': arguments, 'package': LEROBOT},
+                         'lerobot_arguments': arguments, 'package': package(args.policy),
+                         'base_model': base_model_record(base)},
             'compute': {
                 'backend': 'cluster' if args.cluster else 'local',
                 'device': args.cluster_device if args.cluster else args.device,

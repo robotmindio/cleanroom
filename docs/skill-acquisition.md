@@ -4,7 +4,8 @@ A skill is learned, never hand-written: record demonstrations, export, train,
 register as experimental, evaluate against independent evidence, then promote.
 `config/robot_skills.yaml` is the only place a skill is named; the runner
 (`lekiwi_rmf/skill_runner.py`, `/robot/skills/run`) executes registered entries
-through the guarded arm trajectory path.
+through the guarded arm trajectory path and, when the skill declares base
+commands, through the mux's manual channel.
 
 | Step | Command | Result |
 | --- | --- | --- |
@@ -49,17 +50,22 @@ The repository moves the physical arm with `scripts/arm-teleop.sh`: `1`-`6` sele
 joint, the left and right arrows step it, `9`/`0` change the step, and every step is one
 short goal on `/arm_controller/follow_joint_trajectory` (the guarded path, so
 `/hardware/applied_command` records what was applied). `scripts/arm_jog.py` steps one
-joint once, and `scripts/teleop.py` drives the base. Keep the base still: the export
-refuses an episode whose base command was ever nonzero.
+joint once, and `scripts/teleop.py` drives the base. An arm-only demonstration keeps
+the base still; the export refuses an episode whose base command was ever nonzero
+unless `--base-actions` exports a skill that drives the base too.
 
 ## Action space, cameras and task text
 
 - **Action**: the six arm joints of `/hardware/applied_command`, in URDF radians.
   The driver also reports the three base commands; an episode in which any of them
-  is not zero is refused by the export. `--base-actions` exports all nine, the
-  registry entry then lists the base commands (`resources` includes `base`), and
-  the runner rejects every request for that skill: it has no guarded base path and
-  never executes the arm half of an arm-and-base action.
+  is not zero is refused by the export unless `--base-actions` exports all nine.
+  The registry entry then lists the base commands, `resources` includes `base`,
+  and the runner streams them on `/cmd_vel_manual` while the matching arm chunk
+  runs: the mux, the base-motion lease and the collision monitor apply unchanged,
+  and the driver still clamps to the tracked speed limits. The runner publishes
+  zero and holds it past the mux's manual timeout whenever the chunk ends, is
+  canceled or fails, and reports `base_stopped` beside `arm_stopped`. An
+  arm-only skill never touches the base.
 - **Cameras**: `--cameras a,b` on the recorder and the export name identities of
   `config/object_cameras.yaml` (`front`, `wrist`, `astra_color`); each becomes
   `observation.images.<identity>`, and the runner subscribes to the same
@@ -82,12 +88,36 @@ dataset digest and, at the end, the termination reason (`completed`, `failed`,
 Only a completed run writes `manifest.json`, so nothing incomplete can be registered.
 Both trainers use the same cluster Job (`lekiwi_rmf/training.py`).
 
-`lerobot_policy` admits the policy type `act`, which does not read the task text,
-and is not resumable: a run saves its checkpoint once, at the last step, so an
-interrupted run is started again from the frozen dataset. LeRobot 0.4.1's
-task-conditioned types (`smolvla`, `pi0`, `pi05`, `groot`) are not admitted; they
-need extras, base-model weights and a tokenizer that the pinned environment does
-not install and the artifact digest does not pin.
+`lerobot_policy` admits `act`, which does not read the task text, and `smolvla`,
+which does and therefore can carry parameters. A `smolvla` run starts from the
+policy checkpoint and VLM pinned in `config/base_models.yaml`
+(`lerobot/smolvla_base` and `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`, both
+Apache-2.0). Fetch them first, in the LeRobot environment:
+
+```bash
+scripts/fetch-base-models.sh
+```
+
+The fetch writes `~/.ros/lekiwi/base-models/<name>/record.json` with the SHA-256
+of every file; a run refuses a directory that no longer matches it, and executes
+offline (`HF_HUB_OFFLINE=1`). The fine-tuned VLM weights are in
+`checkpoint/model.safetensors`; training copies the backbone's configuration and
+tokenizer into `checkpoint/vlm/`, so nothing is fetched at run time and the
+artifact digest pins them with the weights. The base checkpoint was trained on
+another body, so the run writes this dataset's feature keys, image shapes and
+action width onto a per-run copy of its configuration: the pinned checkpoint is
+never modified, and the artifact the runner loads speaks the export's own keys. `pi0`, `pi05` and `groot` remain
+unadmitted: they need hardware this body does not have. No policy type is
+resumable: a run saves its checkpoint once, at the last step, so an interrupted
+run is started again from the frozen dataset.
+
+Training a `smolvla` run needs a CUDA host: the CPU compute host loads the
+checkpoint in about 30 s. Running one needs it too. On the 16-core CPU host a
+50-step chunk takes about 12 s against `max_observation_age_sec` 0.5, so the
+runner stops the run after three late chunks instead of acting on a stale
+observation. That is a compute limit, not a configuration to relax: a
+task-conditioned policy can be trained, evaluated and registered, but executing
+it on this body waits for a GPU on the host that runs `skill_runner`.
 
 ## Training
 
@@ -123,9 +153,10 @@ action chunk; `--skip-load-check` turns that off.
 
 Registration copies the checkpoint to `~/.ros/lekiwi/skills/ID/N` and writes the
 entry with `artifact_sha256` and `status: experimental`. The artifact digest is the
-SHA-256 of the sorted `<sha256>  <name>` manifest of every file the runner loads:
-weights, policy configuration, processor configurations and their normalization
-tensors. Only the provenance records `training-manifest.json` and
+SHA-256 of the sorted `<sha256>  <relative name>` manifest of every file the runner
+loads: weights, policy configuration, processor configurations and their
+normalization tensors, and a task-conditioned policy's backbone configuration and
+tokenizer under `vlm/`. Only the provenance records `training-manifest.json` and
 `evaluation-report.json` are outside it; LeRobot never opens them. A registry entry
 with the older `weights_sha256` field is refused. Action names, cameras,
 rate and the demonstrated task text come from the training manifest, so a dataset
@@ -178,8 +209,10 @@ The runner reports `finished`, `failed` or `canceled` only after the arm control
 reported the last chunk terminal. A cancel or a chunk that overruns cancels the
 arm goal and waits for that status; when the controller does not give it within
 5 s the run is `failed` with `arm_stopped: false` in `result_json`, meaning the
-arm may still be moving. A chunk is cut to the steps that fit in what remains of
-`max_duration_sec`.
+arm may still be moving. A skill that commands the base reports `base_stopped`
+the same way: it is false when zero could not be published and held past the
+mux's manual timeout. The gateway treats either false as an unconfirmed stop. A
+chunk is cut to the steps that fit in what remains of `max_duration_sec`.
 
 `evaluate-skill.py` runs N trials through `/robot/skills/run`. The runner's
 outcome is recorded but never decides success. Success is a predicate over object

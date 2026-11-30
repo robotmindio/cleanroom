@@ -95,6 +95,19 @@ intrusion stop are in the acceptance record. Tracked in
   has passed: planning, collision model, payload, recovery and the wrist stream
   are unverified on this body. Revert is the three switches.
 
+- **Base-driving skills enabled (2026-11-30).** The operator authorised a learned
+  skill to command the base, attended or unattended, in every zone and at the
+  tracked speed limits, and authorised the `smolvla` base checkpoints. The runner
+  streams predictions on `/cmd_vel_manual`, so the mux, the base-motion lease,
+  the collision monitor and the driver's speed limits apply unchanged. Open: the
+  collision monitor stops the base but a learned policy has no obstacle
+  reasoning and keeps predicting from a stale observation; when the obstacle
+  clears it would resume. No test yet shows that interaction, and no policy has
+  been trained or evaluated on this body. `smolvla` CPU inference measured
+  2026-11-30: 31 s to load `lerobot/smolvla_base` and 12 s per 50-step chunk
+  against `max_observation_age_sec` 0.5, so the runner refuses the run; a
+  task-conditioned skill needs a GPU on the compute host before it can execute.
+
 - The real joint-zero calibration and folded `travel_stow` are tracked. Confirm
   the assembled arm rests on its contacts within the production 0.08 rad `stow_tolerance`
   using fresh joint states before any torque cut. Qualify the physical arm/cable

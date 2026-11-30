@@ -19,6 +19,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -82,6 +83,93 @@ def frozen_files(root):
 def files_digest(files):
     """One digest over a frozen file listing: the dataset identity a resume must match."""
     return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+# Fetched pretrained checkpoints, by the policy type that starts from them (config/base_models.yaml).
+BASE_MODELS = Path.home() / '.ros/lekiwi/base-models'
+
+
+def load_base_models(path=None):
+    """Pretrained starting points per policy type; one malformed entry rejects the file."""
+    document = yaml.safe_load(Path(path or config_directory() / 'base_models.yaml').read_text())
+    if not isinstance(document, dict) or set(document) != {'models'} or not isinstance(document['models'], dict):
+        raise ValueError('base models must be a mapping with only `models`')
+    models = {}
+    for name, value in document['models'].items():
+        if not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,31}', name) or not isinstance(value, dict):
+            raise ValueError(f'invalid base model {name!r}')
+        if set(value) != {'policy', 'backbone'}:
+            raise ValueError(f'{name}: needs exactly the policy and backbone checkpoints')
+        for part, spec in value.items():
+            if (not isinstance(spec, dict) or set(spec) - {'repo_id', 'revision', 'files'}
+                    or not isinstance(spec.get('repo_id'), str)
+                    or not re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+', spec['repo_id'])
+                    or not isinstance(spec.get('revision'), str) or not re.fullmatch(r'[0-9a-f]{40}', spec['revision'])):
+                raise ValueError(f'{name}.{part}: needs a Hub repo_id and a pinned 40-character revision')
+            files = spec.get('files')
+            if files is not None and (not isinstance(files, list) or not files or len(set(files)) != len(files)
+                                      or not all(isinstance(item, str) and '/' not in item and item for item in files)):
+                raise ValueError(f'{name}.{part}.files: Hub allow-patterns without a directory')
+        models[name] = value
+    return models
+
+
+def verified_base_model(name, root=None):
+    """The fetched base model, verified against the digests recorded when it was downloaded."""
+    root = Path(root) if root else BASE_MODELS
+    directory = root / name
+    try:
+        record = json.loads((directory / 'record.json').read_text())
+        spec = load_base_models()[name]
+        for part in ('policy', 'backbone'):
+            if (record[part].get('repo_id'), record[part].get('revision')) != (
+                    spec[part]['repo_id'], spec[part]['revision']):
+                raise TrainingError(f'{directory / part} is not the pinned {spec[part]["repo_id"]}@'
+                                    f'{spec[part]["revision"]}; fetch it again', 'invalid_input')
+            if frozen_files(directory / part) != record[part].get('files'):
+                raise TrainingError(f'{directory / part} changed after it was fetched; fetch it again',
+                                    'invalid_input')
+    except TrainingError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise TrainingError(f'{directory}: run scripts/fetch-base-models.sh {name} first ({error})',
+                            'invalid_input') from error
+    return directory / 'policy', directory / 'backbone', record
+
+
+def base_model_record(base):
+    """What the training manifest states about the pretrained checkpoints a run started from."""
+    if base is None:
+        return None
+    _, _, record = base
+    return {part: {'repo_id': record[part]['repo_id'], 'revision': record[part]['revision'],
+                   'files_sha256': files_digest(record[part]['files'])} for part in ('policy', 'backbone')}
+
+
+def freeze_backbone(checkpoint, backbone):
+    """Copy the VLM configuration and tokenizer the policy loads beside its weights, under a relative name.
+
+    The runner starts the policy with `vlm_model_name` pointing at this directory and never fetches
+    weights: the fine-tuned VLM is in model.safetensors, and what remains here is pinned by the
+    checkpoint's artifact digest with the rest of the files the runner loads.
+    """
+    target = Path(checkpoint) / 'vlm'
+    shutil.copytree(backbone, target)
+    config_path = Path(checkpoint) / 'config.json'
+    config = json.loads(config_path.read_text())
+    if 'vlm_model_name' not in config:
+        raise TrainingError(f'{checkpoint}: config.json has no vlm_model_name; not a task-conditioned policy')
+    config['vlm_model_name'] = 'vlm'
+    config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + '\n')
+    # The saved preprocessor names the tokenizer it was trained with; keep the checkpoint free of
+    # the training host's paths. The runner resolves `vlm` beside the checkpoint before loading it.
+    processor_path = Path(checkpoint) / 'policy_preprocessor.json'
+    if processor_path.is_file():
+        document = json.loads(processor_path.read_text())
+        for step in document.get('steps', []):
+            if step.get('registry_name') == 'tokenizer_processor':
+                step.setdefault('config', {})['tokenizer_name'] = 'vlm'
+        write_json(processor_path, document)
 
 
 def revision(repository):

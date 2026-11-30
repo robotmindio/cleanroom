@@ -7,6 +7,7 @@ import threading
 import time
 
 from control_msgs.action import FollowJointTrajectory
+from geometry_msgs.msg import Twist
 import numpy as np
 import pytest
 import rclpy
@@ -21,8 +22,8 @@ import yaml
 from lekiwi_rmf.action import RunSkill
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
 from lekiwi_rmf.skills import (
-    CAMERAS, arm_targets, artifact_digest, camera_sources, catalog, conditioning, load_registry, skill_parameters,
-    verify_artifact)
+    CAMERAS, arm_targets, artifact_digest, base_targets, camera_sources, catalog, conditioning, load_registry,
+    skill_parameters, verify_artifact)
 from lekiwi_rmf.task_gateway import task_goal
 from ros_test_utils import release_graph
 
@@ -104,10 +105,18 @@ def test_arm_targets_are_rate_limited_and_kept_in_limits(tmp_path):
         arm_targets(skill, measured, np.zeros((1, 3)))
 
 
-def test_base_actions_are_refused_never_dropped(tmp_path):
+def test_base_commands_are_kept_out_of_joint_targets_and_returned_per_step(tmp_path):
     skill = registry(tmp_path, {'drive': entry(action_names=WITH_BASE)})['drive']
-    with pytest.raises(ValueError, match='commands the base'):
-        arm_targets(skill, dict.fromkeys(ARM_JOINTS, 0.0), np.zeros((1, len(WITH_BASE))))
+    measured = dict.fromkeys(ARM_JOINTS, 0.0)
+    chunk = np.zeros((2, len(WITH_BASE)))
+    chunk[:, 0] = 1.0  # arm target
+    chunk[:, len(ACTIONS)] = .2  # base x velocity
+    rows = arm_targets(skill, measured, chunk)
+    assert all(set(row) == set(ARM_JOINTS) for row in rows) and rows[0]['arm_shoulder_pan'] == pytest.approx(.1)
+    assert base_targets(skill, chunk) == [(.2, 0.0, 0.0), (.2, 0.0, 0.0)]
+    assert base_targets(registry(tmp_path, {'push': entry()})['push'], np.zeros((1, len(ACTIONS)))) == []
+    with pytest.raises(ValueError, match='non-finite'):
+        base_targets(skill, np.full((1, len(WITH_BASE)), math.nan))
 
 
 def test_cameras_are_the_tracked_perception_identities():
@@ -179,11 +188,11 @@ def test_a_lerobot_checkpoint_of_safetensors_and_registered_processors_loads(tmp
 
 
 @pytest.mark.parametrize('name', ['pytorch_model.bin', 'model.pt', 'optimizer.pth', 'stats.pkl', 'last.ckpt',
-                                  'modeling_act.py', 'notes.txt'])
+                                  'modeling_act.py', 'notes.md'])
 def test_pickle_weights_and_code_files_are_refused(tmp_path, name):
     skill = lerobot_checkpoint(tmp_path)
     (skill.checkpoint / name).write_bytes(b'\x80\x04.')
-    with pytest.raises(ValueError, match='safetensors or JSON'):
+    with pytest.raises(ValueError, match='not a safetensors, JSON or text file'):
         verify_artifact(skill)
 
 
@@ -198,14 +207,45 @@ def test_configurations_that_name_code_to_import_are_refused(tmp_path, document)
         verify_artifact(skill)
 
 
+def test_a_tokenizer_vocabulary_is_data_and_not_a_code_reference(tmp_path):
+    skill = lerobot_checkpoint(tmp_path)
+    (skill.checkpoint / 'vlm').mkdir()
+    vocabulary = {'version': '1.0', 'model': {'type': 'BPE', 'vocab': {'class': 1, 'import': 2, 'auto_map': 3}}}
+    (skill.checkpoint / 'vlm/tokenizer.json').write_text(json.dumps(vocabulary))
+    skill = registry(tmp_path, {'push': entry(artifact_sha256=artifact_digest(skill.checkpoint))})['push']
+    assert verify_artifact(skill) == skill.checkpoint
+    vocabulary['model']['vocab']['auto_map'] = 'os.system'
+    (skill.checkpoint / 'vlm/tokenizer.json').write_text(json.dumps(vocabulary))
+    with pytest.raises(ValueError, match='names code to import'):
+        verify_artifact(skill)
+
+
+def test_a_task_conditioned_backbone_directory_is_pinned_with_the_checkpoint(tmp_path):
+    skill = lerobot_checkpoint(tmp_path)
+    (skill.checkpoint / 'vlm').mkdir()
+    (skill.checkpoint / 'vlm/config.json').write_text('{"model_type": "smolvlm"}')
+    (skill.checkpoint / 'vlm/tokenizer.json').write_text('{}')
+    (skill.checkpoint / 'vlm/merges.txt').write_text('a b\n')
+    skill = registry(tmp_path, {'push': entry(artifact_sha256=artifact_digest(skill.checkpoint))})['push']
+    assert verify_artifact(skill) == skill.checkpoint
+    (skill.checkpoint / 'vlm/merges.txt').write_text('tampered')
+    with pytest.raises(ValueError, match='artifact digest'):
+        verify_artifact(skill)
+
+
 def test_links_subdirectories_writable_and_malformed_checkpoints_are_refused(tmp_path):
     skill = lerobot_checkpoint(tmp_path)
     (skill.checkpoint / 'extra.json').symlink_to(skill.checkpoint / 'config.json')
-    with pytest.raises(ValueError, match='safetensors or JSON'):
+    with pytest.raises(ValueError, match='symbolic links'):
         verify_artifact(skill)
     (skill.checkpoint / 'extra.json').unlink()
     (skill.checkpoint / 'nested').mkdir()
-    with pytest.raises(ValueError, match='safetensors or JSON'):
+    (skill.checkpoint / 'nested/model.bin').write_bytes(b'\x80\x04.')
+    with pytest.raises(ValueError, match='not a safetensors, JSON or text file'):
+        verify_artifact(skill)
+    (skill.checkpoint / 'nested/model.bin').unlink()
+    (skill.checkpoint / 'nested').chmod(0o777)
+    with pytest.raises(ValueError, match='world-writable'):
         verify_artifact(skill)
     (skill.checkpoint / 'nested').rmdir()
     (skill.checkpoint / 'config.json').chmod(0o666)
@@ -231,6 +271,9 @@ class FakePolicy:
 
     def __init__(self, path):
         self.path, self.calls, self.tasks = path, 0, []
+        # The drive checkpoint was trained on arm-and-base actions; push only on the arm.
+        self.base = path.parent.name == 'drive'
+        self.width = len(WITH_BASE) if self.base else len(ACTIONS)
 
     def reset(self):
         self.calls = 0
@@ -239,8 +282,11 @@ class FakePolicy:
         self.calls += 1
         self.tasks.append(task)
         time.sleep(self.delay)
-        actions = np.zeros((self.steps, len(ACTIONS)))
+        actions = np.zeros((self.steps, self.width))
         actions[:, 0] = state[0] + .05
+        if self.base:
+            actions[:, len(ACTIONS)] = .2  # base_x_vel
+            actions[:, len(ACTIONS) + 2] = .1  # base_yaw_rate
         return actions
 
 
@@ -250,6 +296,10 @@ class FakeArm(Node):
         self.goals, self.accept, self.hold = [], accept, threading.Event()
         # stop_delay: how long a canceled goal keeps moving; obey_cancel False: it never reports terminal.
         self.stop_delay, self.obey_cancel, self.stopped_at, self.cancels = 0., True, None, 0
+        self.base = []
+        self.create_subscription(Twist, '/cmd_vel_manual',
+                                 lambda message: self.base.append((message.linear.x, message.linear.y,
+                                                                  message.angular.z)), 10)
         self.hold.set()
         ActionServer(self, FollowJointTrajectory, '/arm_controller/follow_joint_trajectory', self.execute,
                      goal_callback=lambda _goal: GoalResponse.ACCEPT if self.accept else GoalResponse.REJECT,
@@ -275,9 +325,13 @@ def ros_runner(tmp_path):
     (tmp_path / 'push/1').mkdir(parents=True)
     (tmp_path / 'push/1/model.safetensors').write_bytes(b'weights')
     artifact = artifact_digest(tmp_path / 'push/1')
+    (tmp_path / 'drive/1').mkdir(parents=True)
+    (tmp_path / 'drive/1/model.safetensors').write_bytes(b'weights')
+    drive_artifact = artifact_digest(tmp_path / 'drive/1')
     skills = {'push': entry(artifact_sha256=artifact, cameras=[], max_duration_sec=.6, task='push the block'),
               'trial': entry(status='experimental', artifact_sha256=artifact, cameras=[]),
-              'drive': entry(artifact_sha256=artifact, cameras=[], action_names=WITH_BASE)}
+              'drive': entry(artifact_sha256=drive_artifact, cameras=[], action_names=WITH_BASE,
+                             checkpoint='drive/1', max_duration_sec=.6)}
     (tmp_path / 'skills.yaml').write_text(yaml.safe_dump({'skills': skills}))
     context = Context()
     rclpy.init(context=context)
@@ -343,7 +397,39 @@ def test_runner_executes_rate_limited_chunks_through_the_arm_controller(ros_runn
     assert run(client, 'missing') is None
     assert run(client, 'trial') is None  # experimental needs an acquisition protocol
     assert run(client, 'push', '{"force": 9}') is None
-    assert run(client, 'drive') is None  # no guarded base path: never run as an arm-only skill
+
+
+def test_a_skill_that_commands_the_base_publishes_it_and_stops_it(ros_runner):
+    runner, arm, client, _ = ros_runner
+    result = run(client, 'drive')
+    assert result.outcome == 'finished', result.detail
+    report = json.loads(result.result_json)
+    assert report['base_stopped'] is True
+    # The base follows the arm chunk through the mux's manual channel, then zero is held.
+    assert (.2, 0.0, .1) in arm.base and arm.base[-1] == (0.0, 0.0, 0.0)
+    # Joint targets still carry only the six arm joints; the base never becomes a trajectory point.
+    assert len(arm.goals[0].trajectory.points[0].positions) == len(ARM_JOINTS)
+
+
+def test_a_canceled_base_skill_publishes_zero_before_reporting(ros_runner):
+    runner, arm, client, _ = ros_runner
+    arm.hold.clear()  # the chunk keeps running until it is canceled
+    result = run(client, 'drive', cancel_after=.3)
+    assert result.outcome == 'canceled' and json.loads(result.result_json)['base_stopped'] is True
+    # Whatever the policy published, the last command the mux saw is zero.
+    assert (.2, 0.0, .1) in arm.base and arm.base[-1] == (0.0, 0.0, 0.0)
+
+
+def test_a_base_command_that_cannot_be_published_is_an_unconfirmed_stop(ros_runner):
+    runner, arm, client, _ = ros_runner
+
+    class BrokenPublisher:
+        def publish(self, _message):
+            raise RuntimeError('publisher is invalid')
+
+    runner._base = BrokenPublisher()
+    result = run(client, 'drive', cancel_after=.3)
+    assert json.loads(result.result_json)['base_stopped'] is False
 
 
 def test_runner_fails_on_stale_state_and_reports_controller_rejection(ros_runner):

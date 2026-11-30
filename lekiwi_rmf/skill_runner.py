@@ -3,10 +3,13 @@
 
 Receding horizon: observe, ask the implementation for one action chunk, send it as
 one FollowJointTrajectory goal that the driver validates and the host executes,
-wait for its result, then observe again. Nothing here bypasses arming, permissions,
-calibration or joint limits, and a finished run never claims the goal succeeded.
-A run reports a terminal outcome only after the arm controller reported the last
-chunk terminal; when it does not, the result says the arm stop is unconfirmed.
+wait for its result, then observe again. A skill that also predicts base velocity
+publishes it on the mux's manual channel while that arm chunk runs, so the mux,
+the base-motion lease and the collision monitor apply unchanged. Nothing here
+bypasses arming, permissions, calibration or joint limits, and a finished run never
+claims the goal succeeded. A run reports a terminal outcome only after the arm
+controller reported the last chunk terminal; when it does not, the result says the
+arm stop is unconfirmed.
 """
 
 import json
@@ -19,6 +22,7 @@ import time
 from action_msgs.msg import GoalStatus
 from control_msgs.action import FollowJointTrajectory
 from diagnostic_msgs.msg import DiagnosticArray
+from geometry_msgs.msg import Twist
 import numpy as np
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
@@ -34,19 +38,32 @@ from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from lekiwi_rmf.latency_budget import LatencyBudget
 from lekiwi_rmf.object_recognition import reject_parameter_changes
 from lekiwi_rmf.skills import (
-    BASE_COMMANDS, TASK_CONDITIONED_POLICIES, arm_targets, camera_sources, catalog, conditioning, load_registry,
-    skill_parameters, verify_artifact)
+    TASK_CONDITIONED_POLICIES, arm_targets, base_targets, camera_sources, catalog, conditioning,
+    load_registry, skill_parameters, verify_artifact)
 
 # The LeRobot environment (scripts/install-lerobot-export.sh); ROS stays importable through PYTHONPATH.
 POLICY_RUNTIME = Path.home() / '.ros/lekiwi/lerobot-venv/bin/python'
 
 CPU_PROCESSORS = {'device_processor': {'device': 'cpu'}}
 
+
+def processor_overrides(path, post=False):
+    """CPU device, plus the checkpoint's own backbone tokenizer so loading it fetches nothing."""
+    overrides = dict(CPU_PROCESSORS)
+    backbone = Path(path) / 'vlm'
+    if not post and backbone.is_dir():
+        overrides['tokenizer_processor'] = {'tokenizer_name': str(backbone)}
+    return overrides
+
 # Chunks in a row that may miss the control age limit before the run fails.
 MAX_CONSECUTIVE_LATE = 3
 
 # How long the arm controller has to answer a chunk, and to report a canceled chunk terminal.
 ARM_ANSWER_SEC = 5.0
+
+# Base re-publishes per second while a chunk runs: the mux drops a manual command after its
+# 0.25 s timeout, so a skill recorded below 4 Hz still has to be republished.
+BASE_PUBLISH_HZ = 10.0
 
 
 class ArmStopUnconfirmed(RuntimeError):
@@ -78,6 +95,12 @@ class LeRobotPolicy:
         # Checkpoints record the training device (cuda on the cluster); the compute host runs on CPU.
         config = PreTrainedConfig.from_pretrained(path)
         config.device = 'cpu'
+        # A task-conditioned checkpoint carries the backbone's configuration and tokenizer beside its
+        # weights; the fine-tuned VLM is in model.safetensors, so nothing is fetched while loading it.
+        backbone = Path(path) / 'vlm'
+        if backbone.is_dir():
+            config.vlm_model_name = str(backbone)
+            config.load_vlm_weights = False
         if getattr(config, 'pretrained_backbone_weights', None):
             # The checkpoint's state dict replaces the backbone, so torchvision's download would only fetch
             # unpinned weights from the network before they are overwritten.
@@ -86,8 +109,8 @@ class LeRobotPolicy:
         self.task_conditioned = config.type in TASK_CONDITIONED_POLICIES
         self.policy = get_policy_class(config.type).from_pretrained(path, config=config).eval()
         self.pre, self.post = make_pre_post_processors(
-            self.policy.config, pretrained_path=str(path), preprocessor_overrides=CPU_PROCESSORS,
-            postprocessor_overrides=CPU_PROCESSORS)
+            self.policy.config, pretrained_path=str(path), preprocessor_overrides=processor_overrides(path),
+            postprocessor_overrides=processor_overrides(path, post=True))
         self.image_shapes = {name: tuple(feature.shape) for name, feature in self.policy.config.input_features.items()
                              if name.startswith('observation.images.')}
 
@@ -114,14 +137,19 @@ class SkillRunner(Node):
         self.declare_parameter('artifact_directory', '')
         self.declare_parameter('allow_experimental', False)
         self.declare_parameter('max_observation_age_sec', .5)
+        self.declare_parameter('base_command_topic', '/cmd_vel_manual')
+        self.declare_parameter('base_stop_sec', .5)
         reject_parameter_changes(self, ['registry_file', 'artifact_directory', 'allow_experimental',
-                                        'max_observation_age_sec'])
+                                        'max_observation_age_sec', 'base_command_topic', 'base_stop_sec'])
         self._registry = load_registry(self.get_parameter('registry_file').value or None,
                                        self.get_parameter('artifact_directory').value or None)
         self._experimental = self.get_parameter('allow_experimental').value
         self._max_age = self.get_parameter('max_observation_age_sec').value
         if not 0 < self._max_age <= 2:
             raise ValueError('max_observation_age_sec must be in (0, 2]')
+        self._base_stop_sec = self.get_parameter('base_stop_sec').value
+        if not 0 < self._base_stop_sec <= 5:
+            raise ValueError('base_stop_sec must be in (0, 5]')
         self._policy_factory, self._policies = policy_factory, {}
         # A chunk computed from an observation older than max_observation_age_sec never moves the arm.
         self._budget = LatencyBudget('skill_control', self._max_age)
@@ -136,6 +164,9 @@ class SkillRunner(Node):
                                      qos_profile_sensor_data, callback_group=group)
         self._arm = ActionClient(self, FollowJointTrajectory, '/arm_controller/follow_joint_trajectory',
                                  callback_group=group)
+        # A skill that declares base commands drives them through the same manual channel teleop uses,
+        # so the mux, the base-motion lease and the collision monitor apply unchanged.
+        self._base = self.create_publisher(Twist, self.get_parameter('base_command_topic').value, 10)
         self._server = ActionServer(self, RunSkill, '/robot/skills/run', self._execute, goal_callback=self._accept,
                                     cancel_callback=lambda _goal: CancelResponse.ACCEPT, callback_group=group)
         self._diagnostics = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
@@ -169,9 +200,6 @@ class SkillRunner(Node):
             raise ValueError('unknown skill')
         if skill.status != 'qualified' and not self._experimental:
             raise ValueError('skill is experimental; only an acquisition protocol may run it')
-        if set(skill.action_names) & set(BASE_COMMANDS):
-            # Running only the arm half of a learned arm-and-base action would not be the learned skill.
-            raise ValueError('skill commands the base and the runner has no guarded base path')
         return skill, skill_parameters(skill, request.parameters_json)
 
     def _accept(self, request):
@@ -241,7 +269,34 @@ class SkillRunner(Node):
         if sending.exception() is None and sending.result().accepted:
             sending.result().cancel_goal_async()
 
-    def _send_chunk(self, skill, rows, goal_handle):
+    def _publish_base(self, row):
+        message = Twist()
+        message.linear.x, message.linear.y, message.angular.z = row
+        try:
+            self._base.publish(message)
+            return True
+        except RuntimeError:
+            # ROS invalidates publishers before a spinning executor observes SIGINT.
+            return False
+
+    def _stream_base(self, skill, rows, stop):
+        """Publish one chunk's base rows at the mux's freshness rate until the arm chunk ends."""
+        started, deadline = time.monotonic(), time.monotonic() + len(rows) / skill.fps
+        period = min(1. / skill.fps, 1. / BASE_PUBLISH_HZ)
+        while not stop.is_set() and time.monotonic() < deadline:
+            index = min(int((time.monotonic() - started) * skill.fps), len(rows) - 1)
+            if not self._publish_base(rows[index]):
+                return
+            stop.wait(min(period, max(0., deadline - time.monotonic())))
+        self._publish_base((0., 0., 0.))
+
+    def _settle_base(self):
+        """Publish zero and hold it past the mux's manual timeout, so no manual command stays fresh."""
+        published = self._publish_base((0., 0., 0.))
+        time.sleep(self._base_stop_sec)
+        return self._publish_base((0., 0., 0.)) and published
+
+    def _send_chunk(self, skill, rows, goal_handle, on_started=None):
         """Execute one chunk to its terminal status; False when the run was canceled and the arm stopped."""
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = list(ARM_JOINTS)
@@ -259,6 +314,9 @@ class SkillRunner(Node):
             raise ArmStopUnconfirmed('the arm controller did not answer the chunk; it may still execute it') from error
         if not handle.accepted:
             raise RuntimeError('arm controller rejected the chunk (disarmed, no permission or invalid targets)')
+        if on_started is not None:
+            # The base follows an accepted arm chunk: never move it for a chunk that did not start.
+            on_started()
         outcome = handle.get_result_async()
         try:
             result = self._wait(outcome, len(rows) / skill.fps + ARM_ANSWER_SEC, goal_handle)
@@ -275,7 +333,7 @@ class SkillRunner(Node):
 
     def _execute(self, goal_handle):
         request, started, chunks, late, consecutive = goal_handle.request, time.monotonic(), 0, 0, 0
-        result, detail, last, stopped = RunSkill.Result(), '', None, True
+        result, detail, last, stopped, base_ok = RunSkill.Result(), '', None, True, True
         try:
             skill, parameters = self._admitted(request)
             policy = self._policies.get(skill.skill_id)
@@ -307,8 +365,24 @@ class SkillRunner(Node):
                 rows = arm_targets(skill, measured, chunk)[:max(0, int(remaining * skill.fps))]
                 if not rows:
                     break
-                if not self._send_chunk(skill, rows, goal_handle):
-                    raise InterruptedError
+                base_rows = base_targets(skill, chunk)[:len(rows)]
+                stop, stream = threading.Event(), None
+
+                def start_base(base_rows=base_rows, stop=stop):
+                    nonlocal stream
+                    if base_rows:
+                        stream = threading.Thread(target=self._stream_base, args=(skill, base_rows, stop),
+                                                  daemon=True)
+                        stream.start()
+                try:
+                    if not self._send_chunk(skill, rows, goal_handle, start_base):
+                        raise InterruptedError
+                finally:
+                    if base_rows:
+                        stop.set()
+                        if stream is not None:
+                            stream.join(ARM_ANSWER_SEC)
+                        base_ok = (stream is None or not stream.is_alive()) and self._settle_base() and base_ok
                 chunks, last = chunks + 1, rows[-1]
                 goal_handle.publish_feedback(RunSkill.Feedback(
                     stage='executing', chunks_executed=chunks, elapsed_sec=time.monotonic() - started))
@@ -335,6 +409,8 @@ class SkillRunner(Node):
             'elapsed_sec': time.monotonic() - started, 'last_targets': last, 'late_chunks': late,
             # False: the arm controller never reported the last chunk terminal; the arm may still be moving.
             'arm_stopped': stopped,
+            # False: zero could not be published or held past the mux timeout; a manual command may still be fresh.
+            'base_stopped': base_ok,
             'verification': 'not performed by the runner'}, sort_keys=True)
         return result
 

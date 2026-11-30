@@ -51,7 +51,8 @@ RGB-D; unsupported sensor and fleet topologies keep it unavailable. Physical
 qualification remains open. A search `succeeded` only when it found the label
 or reached its target coverage; budget, inaccessible space and missing
 instruments are `failed` with the outcome and an honest coverage report.
-`skill`, `reach` and `gripper` command the arm and are on only while `allow_skills`,
+`skill`, `reach` and `gripper` command the arm, and a `skill` also the base when
+its registry entry declares base commands. They are on only while `allow_skills`,
 `allow_reach` or `allow_gripper` is true in `config/robot_tasks.yaml`, the only
 switch for them. All three are true on the physical robot: the operator enabled
 them without waiting for the arm trials in `DEFERRED.md`, which remain open, so
@@ -192,7 +193,7 @@ the runner executes (`lerobot_policy`), and each advertised skill carries its
 `kind`, `cameras` and the `resources` it uses, derived from its registry entry:
 arm joints give `arm`, base commands `base` and cameras `camera`. These are
 additive schema 1 fields. Admission still holds the capability's `resources`
-(the arm, and the base kept still) for every skill.
+(arm and base) for every skill.
 
 Beside the capabilities the manifest states what the gateway can observe of the
 robot's memory, each with `available` (its service is discovered), `service`,

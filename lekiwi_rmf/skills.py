@@ -21,8 +21,9 @@ SKILL_ID = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
 KINDS = ('lerobot_policy',)
 STATUSES = ('experimental', 'qualified')
 BASE_COMMANDS = ('base_x_vel', 'base_y_vel', 'base_yaw_rate')
-# LeRobot 0.4.1 policy types whose model reads the `task` text. config/trainers.yaml admits none of them
-# yet, so a skill that declares parameters cannot be registered: its policy could not tell them apart.
+# LeRobot 0.4.1 policy types whose model reads the `task` text. config/trainers.yaml admits
+# `smolvla`; a skill that declares parameters is trained from it and its backbone is pinned in
+# config/base_models.yaml and copied into the checkpoint the artifact digest covers.
 TASK_CONDITIONED_POLICIES = frozenset({'smolvla', 'pi0', 'pi05', 'groot'})
 PARAMETER_TYPES = {'number': (int, float), 'boolean': (bool,), 'string': (str,)}
 # reversible: an inverse action restores the prior state. compensable: the state can be
@@ -31,9 +32,10 @@ PARAMETER_TYPES = {'number': (int, float), 'boolean': (bool,), 'string': (str,)}
 REVERSIBILITY = ('reversible', 'compensable', 'irreversible')
 UNDECLARED_EFFECTS = {'reversibility': 'irreversible',
                       'compensation': 'Stop the arm, isolate the object and record its partial state; no automatic undo.'}
-ARTIFACT_SUFFIXES = ('.safetensors', '.json')
+ARTIFACT_SUFFIXES = ('.safetensors', '.json', '.txt')
 MAX_TASK_CHARACTERS = 1000
-MAX_JSON_BYTES = 1024**2
+# A policy configuration is small; a backbone tokenizer.json is a few megabytes of data.
+MAX_JSON_BYTES = 8 * 1024**2
 # Keys through which Hugging Face, LeRobot and Hydra-style configurations name code to import.
 IMPORT_KEYS = frozenset({'class', 'auto_map', '_target_', 'trust_remote_code', 'custom_pipeline'})
 # Provenance records registration adds beside the checkpoint. LeRobot never opens them, and the
@@ -172,63 +174,80 @@ def catalog(registry, allow_experimental=False):
 
 
 def _import_keys(value):
+    """Keys through which a configuration names code to import; a tokenizer's vocabulary maps
+    ordinary tokens (`class`, `import`) to integer ids, so only string, object and list values count."""
     if isinstance(value, dict):
-        return (set(value) & IMPORT_KEYS) | {key for item in value.values() for key in _import_keys(item)}
+        return ({key for key, item in value.items()
+                 if key in IMPORT_KEYS and isinstance(item, (str, dict, list, bool))}
+                | {key for item in value.values() for key in _import_keys(item)})
     if isinstance(value, list):
         return {key for item in value for key in _import_keys(item)}
     return set()
 
 
 def artifact_files(directory):
-    """Every file the runner may load from a checkpoint directory, by name, after the data-only checks."""
+    """Every file the runner may load from a checkpoint directory, by relative name, after the data-only checks.
+
+    A checkpoint may carry the backbone configuration and tokenizer of a task-conditioned policy in a
+    subdirectory (`vlm/`); it is data like the rest, so it is checked and pinned the same way.
+    """
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError(f'{directory}: checkpoint must be a real directory')
     if directory.stat().st_mode & 0o002:
         raise ValueError(f'{directory}: the checkpoint must not be world-writable')
     files = []
-    for path in sorted(directory.iterdir()):
-        if path.is_symlink() or not path.is_file() or path.suffix not in ARTIFACT_SUFFIXES:
-            raise ValueError(f'{path.name} is not a safetensors or JSON file')
+    for path in sorted(directory.rglob('*')):
+        relative = path.relative_to(directory)
+        if path.is_symlink():
+            raise ValueError(f'{relative}: the checkpoint must not contain symbolic links')
+        if path.is_dir():
+            if path.stat().st_mode & 0o002:
+                raise ValueError(f'{relative}: the checkpoint must not be world-writable')
+            continue
+        if not path.is_file() or path.suffix not in ARTIFACT_SUFFIXES:
+            raise ValueError(f'{relative} is not a safetensors, JSON or text file')
         if path.stat().st_mode & 0o002:
-            raise ValueError(f'{path.name}: the checkpoint must not be world-writable')
+            raise ValueError(f'{relative}: the checkpoint must not be world-writable')
         if path.suffix == '.json':
             if path.stat().st_size > MAX_JSON_BYTES:
-                raise ValueError(f'{path.name} exceeds {MAX_JSON_BYTES} bytes')
+                raise ValueError(f'{relative} exceeds {MAX_JSON_BYTES} bytes')
             try:
                 keys = _import_keys(json.loads(path.read_text()))
             except (RecursionError, UnicodeDecodeError, ValueError) as error:
-                raise ValueError(f'{path.name} is not valid JSON') from error
+                raise ValueError(f'{relative} is not valid JSON') from error
             if keys:
-                raise ValueError(f'{path.name} names code to import ({", ".join(sorted(keys))})')
-        if path.name not in PROVENANCE_RECORDS:
-            files.append(path)
-    if 'model.safetensors' not in {path.name for path in files}:
+                raise ValueError(f'{relative} names code to import ({", ".join(sorted(keys))})')
+        if relative.parent != Path('.') or path.name not in PROVENANCE_RECORDS:
+            files.append((relative.as_posix(), path))
+    if not any(name == 'model.safetensors' for name, _ in files):
         raise ValueError('the checkpoint has no model.safetensors')
     return files
 
 
 def artifact_digest(directory):
-    """SHA-256 of the checkpoint manifest: one `<sha256>  <name>` line per loadable file, sorted by name.
+    """SHA-256 of the checkpoint manifest: one `<sha256>  <relative name>` line per loadable file, sorted.
 
     It covers the weights, the policy configuration, the processor configurations and their
-    normalization tensors, so changing, adding or removing any of them changes the digest.
+    normalization tensors, and a task-conditioned policy's backbone configuration and tokenizer,
+    so changing, adding or removing any of them changes the digest.
     """
     lines = []
-    for path in artifact_files(directory):
+    for name, path in artifact_files(directory):
         with path.open('rb') as stream:
-            lines.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {path.name}\n')
+            lines.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {name}\n')
     return hashlib.sha256(''.join(lines).encode()).hexdigest()
 
 
 def verify_artifact(skill):
     """The implementation that runs is exactly the one that was evaluated, and loading it runs no code.
 
-    A checkpoint is data: tensors in safetensors and configuration in JSON. Pickle-based weights
-    (.bin, .pt, .pth, .ckpt, .pkl), Python files, links and subdirectories are refused, and no JSON
-    file may name a class to import: LeRobot imports a processor step's `class` path and instantiates
-    it with the step's config, which would run arbitrary installed code. Registered `registry_name`
-    steps resolve only to LeRobot's own processors.
+    A checkpoint is data: tensors in safetensors, and configuration/tokenizer data in JSON or text.
+    Pickle-based weights (.bin, .pt, .pth, .ckpt, .pkl), Python files and links are refused, and no
+    JSON file may name a class to import: LeRobot imports a processor step's `class` path and
+    instantiates it with the step's config, which would run arbitrary installed code. Registered
+    `registry_name` steps resolve only to LeRobot's own processors. A task-conditioned checkpoint's
+    backbone configuration and tokenizer under `vlm/` are checked and pinned the same way.
     """
     try:
         digest = artifact_digest(skill.checkpoint)
@@ -265,22 +284,41 @@ def skill_parameters(skill, text):
 def arm_targets(skill, measured, chunk):
     """Joint targets for one action chunk, rate-limited per step and kept inside joint limits.
 
-    A skill whose action space includes base commands is refused: the runner has no guarded
-    base path, and executing only the arm half of a learned action is not the learned skill.
-    The rows returned are what the trajectory carries.
+    Base commands carried in the same action are returned by `base_targets`; they never become
+    joint targets. The rows returned are what the trajectory carries.
     """
-    if set(skill.action_names) & set(BASE_COMMANDS):
-        raise ValueError(f'{skill.skill_id} commands the base; learned skills may drive only the arm')
     previous = {name: measured[name] for name in ARM_JOINTS}
+    columns = [index for index, name in enumerate(skill.action_names) if name in ARM_JOINTS]
     rows = []
     for action in chunk:
         if len(action) != len(skill.action_names) or not all(math.isfinite(float(v)) for v in action):
             raise ValueError('policy produced a malformed or non-finite action')
         target = dict(previous)
-        for name, value in zip(skill.action_names, action):
+        for index in columns:
+            name, value = skill.action_names[index], float(action[index])
             lower, upper = JOINT_LIMITS[name]
-            step = max(-skill.max_joint_step_rad, min(skill.max_joint_step_rad, float(value) - previous[name]))
+            step = max(-skill.max_joint_step_rad, min(skill.max_joint_step_rad, value - previous[name]))
             target[name] = max(lower, min(upper, previous[name] + step))
         rows.append(target)
         previous = target
+    return rows
+
+
+def base_targets(skill, chunk):
+    """Base velocity rows (x m/s, y m/s, yaw rad/s) for one action chunk; empty for an arm-only skill.
+
+    Values pass through as demonstrated: the driver clamps them to the tracked speed limits, and the
+    mux applies the base-motion lease and the collision monitor. One row per action step.
+    """
+    columns = [index for index, name in enumerate(skill.action_names) if name in BASE_COMMANDS]
+    if not columns:
+        return []
+    rows = []
+    for action in chunk:
+        if len(action) != len(skill.action_names) or not all(math.isfinite(float(v)) for v in action):
+            raise ValueError('policy produced a malformed or non-finite action')
+        row = dict.fromkeys(BASE_COMMANDS, 0.)
+        for index in columns:
+            row[skill.action_names[index]] = float(action[index])
+        rows.append((row['base_x_vel'], row['base_y_vel'], row['base_yaw_rate']))
     return rows

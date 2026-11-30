@@ -259,12 +259,16 @@ def measured_final_joints(measured, joints, now=None):
 
 
 def arm_stopped(result):
-    """Whether a finished skill's arm controller confirmed its last chunk terminal; older runners omit it."""
+    """Whether a finished skill's arm controller confirmed its last chunk terminal and its base stop.
+
+    Older runners omit `base_stopped`; a skill that never commanded the base reports True.
+    """
     try:
         report = json.loads(result.get('result_json') or '{}')
     except (ValueError, RecursionError):
         return False
-    return isinstance(report, dict) and report.get('arm_stopped', True) is not False
+    return (isinstance(report, dict) and report.get('arm_stopped', True) is not False
+            and report.get('base_stopped', True) is not False)
 
 
 def _navigate_effective(gateway, values):
@@ -472,11 +476,12 @@ CAPABILITIES = {
             'artifact_sha256': {'type': 'string'}}},
         'goal': _skill_goal, 'check': lambda gateway, values: gateway._check_skill(values),
         'effects': None, 'stopped': arm_stopped, 'advertise': _skill_advertisement,
-        'description': 'Run a qualified registered skill implementation on the arm; version and '
-                       'artifact_sha256 pin the entry a plan was made for. Success means the implementation '
-                       'finished, not that the world reached the goal; verify the effect independently. '
-                       'Each skill lists the resources it commands or reads (arm, base, camera); '
-                       'admission holds the capability resources whatever the skill uses.'},
+        'description': 'Run a qualified registered skill implementation on the arm and, when the skill '
+                       'declares base commands, on the base; version and artifact_sha256 pin the entry '
+                       'a plan was made for. Success means the implementation finished, not that the world '
+                       'reached the goal; verify the effect independently. Each skill lists the resources it '
+                       'commands or reads (arm, base, camera); admission holds the capability resources '
+                       'whatever the skill uses.'},
     'reach': {
         'action': ('/move_action', MoveGroup), 'switch': ('allow_reach', False), 'feedback': 'state',
         'schema': {

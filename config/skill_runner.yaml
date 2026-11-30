@@ -5,3 +5,7 @@ skill_runner:
     # (bringup skill_acquisition:=true) to evaluate experimental ones.
     allow_experimental: false
     max_observation_age_sec: 0.5
+    # A skill that declares base commands drives them here while its arm chunk runs. The mux
+    # drops a manual command after 0.25 s without a fresh one; base_stop_sec holds zero longer.
+    base_command_topic: /cmd_vel_manual
+    base_stop_sec: 0.5
