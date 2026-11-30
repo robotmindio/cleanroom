@@ -209,6 +209,11 @@ def _joint_goal(group, joints):
     goal = MoveGroup.Goal()
     goal.request.group_name = group
     goal.request.num_planning_attempts, goal.request.allowed_planning_time = 3, 5.0
+    # The driver rejects any trajectory point whose acceleration exceeds the joint limits. At full
+    # scaling the plan sits exactly on the 3.0 rad/s^2 limit and floating-point overshoot is refused,
+    # so plan at the 0.1 scaling of the qualified HOME cycle.
+    goal.request.max_velocity_scaling_factor = 0.1
+    goal.request.max_acceleration_scaling_factor = 0.1
     goal.request.start_state.is_diff = True
     goal.request.goal_constraints = [Constraints(joint_constraints=[
         JointConstraint(joint_name=name, position=float(position), tolerance_above=0.01, tolerance_below=0.01,

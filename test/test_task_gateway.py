@@ -1114,3 +1114,16 @@ def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
     rmf.states['rmf-1'] = 'succeeded'
     wait(lambda: status().state == 'succeeded')
     assert not rmf.states.get('rmf-1')
+
+
+def test_arm_goals_plan_at_conservative_scaling():
+    from lekiwi_rmf.task_gateway import ARM_STATES, GROUP, REACH_JOINTS, _reach_goal
+
+    goal = _reach_goal({'named': 'home'})
+    assert goal.request.group_name == GROUP
+    # The driver rejects a plan that exceeds the joint acceleration limits; full scaling lands on
+    # the 3.0 rad/s^2 limit and overshoots. Both arm capabilities must request the safe scaling.
+    assert goal.request.max_velocity_scaling_factor == 0.1
+    assert goal.request.max_acceleration_scaling_factor == 0.1
+    planned = {constraint.joint_name: constraint.position for constraint in goal.request.goal_constraints[0].joint_constraints}
+    assert planned == {name: ARM_STATES['home'][name] for name in REACH_JOINTS}
