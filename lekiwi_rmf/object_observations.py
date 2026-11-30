@@ -346,12 +346,19 @@ def _serialized(method):
 class ObservationStore:
     """One SQLite transaction owns metadata and JPEG, including retention."""
 
-    def __init__(self, path, *, max_bytes=2 * 1024**3, max_records=100000, retention_sec=7 * 86400):
+    def __init__(self, path, *, max_bytes=2 * 1024**3, max_records=100000, retention_sec=7 * 86400,
+                 max_age_sec=5.0):
         self._access = threading.RLock()
         if type(max_records) is not int or max_records < 1 or type(max_bytes) is not int or max_bytes < 65536:
             raise ValueError('invalid observation storage limits')
         if not math.isfinite(retention_sec) or retention_sec <= 0:
             raise ValueError('retention must be positive and finite')
+        # How far back a preparation request may reach. Bounded by the widest evidence window the
+        # tracked profiles allow (le=5 in the Fiber profile), never by ingestion freshness: a stored
+        # capture is legitimately older now than it was when the collector admitted it.
+        if not math.isfinite(max_age_sec) or not 0 < max_age_sec <= 5:
+            raise ValueError('preparation window must be within (0, 5] seconds')
+        self._max_age = max_age_sec
         path = Path(path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = Path(f'{path}.lock').open('a')
@@ -474,7 +481,7 @@ class ObservationStore:
             raise ValueError('invalid preparation identity')
         after, age = values['after'], values['max_age_sec']
         if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (after, age))
-                or after < 0 or not 0 < age <= 2):
+                or after < 0 or not 0 < age <= self._max_age):
             raise ValueError('invalid preparation capture window')
         now = time.time() if now is None else now
         admitted = {tuple(r) for r in recognizers}

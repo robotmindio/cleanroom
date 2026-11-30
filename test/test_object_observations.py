@@ -753,8 +753,21 @@ def test_native_hash_receipts_read_and_hash_actual_bytes_without_transferring_th
         assert legacy['request_id'] == result['request_id'] and 'evidence_format' not in legacy
 
 
+def test_preparation_window_follows_the_collector_limit(tmp_path):
+    with closing(ObservationStore(tmp_path / 'observations.db', max_age_sec=5.0)) as store:
+        for stamp in (95, 96):
+            record, jpeg = document(stamp=stamp)
+            record['clock_domain'] = 'ros_system_time'
+            store.put(record, jpeg, now=100)
+        # A capture the collector admitted at 5 s freshness is usable evidence, not a widened request.
+        result = store.prepare(preparation_request(max_age_sec=5.0, after=90.0), now=100)
+        assert [r['stamp']['sec'] for r in result['observations']] == [95, 96]
+        with pytest.raises(ValueError):
+            store.prepare(preparation_request(max_age_sec=5.01, after=90.0), now=100)
+
+
 @pytest.mark.parametrize('changes', [
-    {'max_age_sec': 2.01}, {'max_age_sec': True}, {'max_age_sec': float('nan')},
+    {'max_age_sec': 5.01}, {'max_age_sec': True}, {'max_age_sec': float('nan')},
     {'after': -1}, {'after': float('inf')}, {'request_id': '../bad'},
     {'request_id': 'x' * 64}, {'recognizers': []}, {'recognizers': [['invalid', '']]},
     {'recognizers': [[MODEL_SHA256, 'invalid']]}, {'unknown': True},

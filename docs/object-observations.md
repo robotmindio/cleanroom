@@ -568,7 +568,8 @@ The ordinary perception integration patch continues to require JPEGs by default.
 The strict JSON request contains `request_id` (goal prefix, at most 63 ASCII
 alphanumeric/underscore/hyphen characters), `camera_id`, `recognizers` (up to
 17 `[model_sha256, profile_revision]` pairs), `after` (capture Unix seconds),
-and `max_age_sec` (positive, at most 2). An empty profile revision admits only
+and `max_age_sec` (positive, at most 5, the widest evidence window a tracked profile
+admits). An empty profile revision admits only
 legacy records without a revision. Missing or stale pairs return no evidence
 and create no reservation. Each pair's receipt appends the SHA-256 of its sorted
 JSON ID array to the goal prefix, matching Fiber's immutable per-pair identity.

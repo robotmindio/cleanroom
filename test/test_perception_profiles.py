@@ -60,7 +60,8 @@ def test_fiber_stationary_profile_is_the_enabled_open_vocabulary_observation_poi
     # Observation only: no search, no surveyed views, no motion, no metric claim.
     assert profile['enabled'] and profile['open_vocabulary']
     assert not profile['allow_search'] and not profile['views']
-    assert profile['max_evidence_age_sec'] == profile['confirmation_window_sec'] == 2
+    # A sighting stays usable as evidence for as long as the robot's own freshness gate admits it.
+    assert profile['max_evidence_age_sec'] == 5 and profile['confirmation_window_sec'] == 2
 
 
 def test_local_yolox_canary_keeps_the_wrist_binding_and_existing_safety_bounds():

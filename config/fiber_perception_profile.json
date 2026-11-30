@@ -18,7 +18,7 @@
   "max_duration_sec": 30,
   "max_travel_m": 0.12,
   "minimum_score": 0.5,
-  "max_evidence_age_sec": 2,
+  "max_evidence_age_sec": 5,
   "confirmation_window_sec": 2,
   "labels": ["cup", "green spiky ball"],
   "open_vocabulary": true
