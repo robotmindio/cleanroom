@@ -27,7 +27,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rosidl_runtime_py.convert import message_to_ordereddict
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -67,6 +67,10 @@ from lekiwi_rmf.skills import (
 
 # The arm planning group: a reach moves these joints and holds the gripper where it is.
 REACH_JOINTS = tuple(name for name in ARM_JOINTS if name != GRIPPER_JOINT)
+# MoveIt's simple controller manager leaves `executed_trajectory` empty, so a finished arm task
+# reports the measured pose instead. A sample older than this cannot describe the end state.
+FINAL_JOINT_GROUPS = {'reach': REACH_JOINTS, 'gripper': (GRIPPER_JOINT,)}
+MEASURED_JOINT_MAX_AGE_SEC = 1.0
 # Named targets are MoveIt's own SRDF group states, never a second table.
 SRDF = config_directory() / 'lekiwi.srdf'
 ARM_STATES = {name: joints for name, joints in group_states(SRDF.read_text()).get(GROUP, {}).items()
@@ -241,6 +245,17 @@ def reach_result(result):
     final = dict(zip(names, points[-1]['positions'])) if points else None
     return {'moveit_error_code': code, 'error_code': 0 if code == MoveItErrorCodes.SUCCESS else (code or -1),
             'planning_time_sec': result.get('planning_time'), 'final_joints': final}
+
+
+def measured_final_joints(measured, joints, now=None):
+    """The measured positions of `joints` from a fresh `/joint_states` sample, or None."""
+    if measured is None:
+        return None
+    received, positions = measured
+    if (time.monotonic() if now is None else now) - received > MEASURED_JOINT_MAX_AGE_SEC:
+        return None
+    found = {joint: positions[joint] for joint in joints if joint in positions}
+    return found if len(found) == len(joints) else None
 
 
 def arm_stopped(result):
@@ -655,6 +670,10 @@ class TaskGateway(Node):
         # gateway keeps one image per topic, never a buffer.
         for camera, topic in self._capture_topics.items():
             self.create_subscription(Image, topic, lambda message, camera=camera: self._frame(camera, message), 1)
+        # The measured arm pose backs a finished reach or gripper whose MoveIt result carries no
+        # executed trajectory; the gateway keeps only the newest sample.
+        self._measured = None
+        self.create_subscription(JointState, '/joint_states', self._measured_joints, 10)
         self._exploration_defaults = None
         self.create_subscription(String, '/robot/explore/defaults', self._explore_defaults, latched)
         self._search_defaults = None
@@ -740,6 +759,9 @@ class TaskGateway(Node):
     def _frame(self, camera, message):
         stamp = message.header.stamp.sec + message.header.stamp.nanosec / 10**9
         self._frames[camera] = (time.monotonic(), stamp, message)
+
+    def _measured_joints(self, message):
+        self._measured = (time.monotonic(), dict(zip(message.name, message.position)))
 
     def _fresh_frame(self, camera, max_age_sec):
         frame = self._frames.get(camera)
@@ -1543,6 +1565,10 @@ class TaskGateway(Node):
             return
         if state == 'succeeded' and (result.get('complete') is False or result.get('error_code', 0)):
             state = 'failed'
+        if state == 'succeeded' and result.get('final_joints') is None and capability in FINAL_JOINT_GROUPS:
+            measured = measured_final_joints(self._measured, FINAL_JOINT_GROUPS[capability])
+            if measured is not None:
+                result = {**result, 'final_joints': measured, 'final_joints_source': 'joint_states'}
         detail = result.get('message') or result.get('error_msg') or result.get('detail') or state
         code = reason_code(capability, state, result)
         if self._row(identifier)['cancel_requested'] == 2:

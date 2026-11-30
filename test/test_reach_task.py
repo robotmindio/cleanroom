@@ -16,6 +16,7 @@ from rclpy.context import Context
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from sensor_msgs.msg import JointState
 from std_srvs.srv import Trigger
 from trajectory_msgs.msg import JointTrajectoryPoint
 import yaml
@@ -118,6 +119,7 @@ class FakeMoveGroup(Node):
         super().__init__('fake_move_group', context=context)
         self.code = MoveItErrorCodes.SUCCESS
         self.hold = False
+        self.fill = True  # whether the result carries an executed trajectory
         self.goals = []
         self.server = ActionServer(self, MoveGroup, '/move_action', self.execute,
                                    goal_callback=lambda _: GoalResponse.ACCEPT,
@@ -132,10 +134,11 @@ class FakeMoveGroup(Node):
         self.goals.append(goal.request)
         result = MoveGroup.Result()
         result.error_code.val = self.code
-        result.executed_trajectory.joint_trajectory.joint_names = list(REACH_JOINTS)
-        point = JointTrajectoryPoint(positions=[item.position for item in
-                                                goal.request.request.goal_constraints[0].joint_constraints])
-        result.executed_trajectory.joint_trajectory.points = [point]
+        if self.fill:
+            result.executed_trajectory.joint_trajectory.joint_names = list(REACH_JOINTS)
+            point = JointTrajectoryPoint(positions=[item.position for item in
+                                                    goal.request.request.goal_constraints[0].joint_constraints])
+            result.executed_trajectory.joint_trajectory.points = [point]
         while self.hold:
             goal.publish_feedback(MoveGroup.Feedback(state='MONITOR'))
             time.sleep(0.05)
@@ -154,6 +157,7 @@ def reach(tmp_path):
     solver = Node('fake_motion_solver', context=context)
     solver.create_service(TaskApi, '/robot/motion/solve', lambda _request, response: response)
     client = Node('reach_client', context=context)
+    fake.gateway = gateway  # lets a test reach the gateway's measured-state cache
     executor = MultiThreadedExecutor(num_threads=6, context=context)
     for node in (fake, gateway, solver, client):
         executor.add_node(node)
@@ -357,3 +361,36 @@ def test_the_gripper_uses_the_calibrated_range_moveit_plans_with(tmp_path):
     finally:
         gateway.destroy_node()
         context.try_shutdown()
+
+
+def test_a_finished_reach_reports_the_measured_pose_when_moveit_returns_none(reach):
+    fake, api, _ = reach
+    # The simple controller manager returns an empty executed_trajectory, so the gateway falls
+    # back to the newest measured joints rather than claiming it does not know where the arm is.
+    fake.fill = False
+    publisher = fake.create_publisher(JointState, '/joint_states', 10)
+    stop = threading.Event()
+
+    def publish():
+        message = JointState()
+        message.name = list(ARM_JOINTS)
+        message.position = [TARGET.get(name, 0.0) for name in ARM_JOINTS]
+        while not stop.is_set():
+            publisher.publish(message)
+            time.sleep(0.05)
+
+    thread = threading.Thread(target=publish, daemon=True)
+    thread.start()
+    try:
+        # The fallback only applies to a sample the gateway actually holds.
+        wait(lambda: fake.gateway._measured is not None)
+        ok, error, view = api('submit', {'task_id': 'measured', 'capability': 'reach', 'owner': 'planner',
+                                         'parameters': {'joints': TARGET}})
+        assert ok, (error, view)
+        wait(lambda: api('status', {'task_id': 'measured'})[2]['task']['state'] == 'succeeded')
+        result = api('status', {'task_id': 'measured'})[2]['task']['result']
+    finally:
+        stop.set()
+        thread.join()
+    assert result['final_joints'] == TARGET
+    assert result['final_joints_source'] == 'joint_states'
