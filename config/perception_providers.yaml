@@ -5,5 +5,7 @@
 # WireGuard tunnel encrypts and authenticates the transport; the cluster accepts only tailnet sources.
 robotmind_gpu:
   url: http://robotmind-web-001.tailb78697.ts.net:30610
-  # Covers the measured GPU p95 (~0.9 s) plus tailnet transfer of a lossless 640x480 frame.
-  timeout_sec: 1.5
+  # The provider answers over a DERP relay (no direct tailnet path, ~285 ms RTT), where a JPEG q80
+  # 320x240 frame measures 1.5-2.2 s round trip end to end, so the deadline must exceed that or
+  # every request is refused and the slower CPU fallback serves an already-stale frame.
+  timeout_sec: 3.0

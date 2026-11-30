@@ -100,7 +100,8 @@ and grasp acceptance remain separate.
 `config/object_perception.yaml` selects `grounding_dino_tiny_gpu`: the same pinned
 Grounding DINO weights as `grounding_dino_tiny`, served by
 RobotMind's `perception-provider` on the cluster GTX 1070. The endpoint lives in
-`config/perception_providers.yaml` (Tailscale address, 1.5 s timeout) and is not
+`config/perception_providers.yaml` (Tailscale address, 3 s timeout, because the
+provider is reached over a DERP relay with no direct path) and is not
 part of any identity. The recognizer sends the frame's evidence artifact (the
 quality-80 JPEG that is also stored, byte for byte) plus the frame's query
 phrases and proposal profile, and accepts a response only when it echoes the pinned

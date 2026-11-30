@@ -881,7 +881,7 @@ def test_launch_binds_both_nodes_to_the_selected_mode(mode, models, monkeypatch)
     parameters = yaml.safe_load(config.read_text())
     assert object_recognition.selected_models(parameters['/**']['ros__parameters']) == models
     for name in ('object_detector', 'object_observations'):
-        assert parameters[name]['ros__parameters']['max_source_age_sec'] == 2.0
+        assert parameters[name]['ros__parameters']['max_source_age_sec'] == 5.0
     assert all(node['additional_env'] == {'PYTHONNOUSERSITE': '1'} for node in nodes)
 
 

@@ -9,17 +9,20 @@
 #   navigation     the explorer's service and navigation timeouts (config/exploration.yaml)
 #   task           the gateway's navigation_timeout_sec and each capability's own duration limits
 #
-# Budgets derive from those tracked limits and the measured GPU provider p95 (~0.9 s, see
-# perception_providers.yaml); replace them with measured p95 plus margin once the deployed diagnostics
-# have recorded normal load and controlled saturation. A budget never widens an age gate.
+# Budgets derive from those tracked limits and a measured provider round trip (1.5-2.2 s on the
+# deployed revision, see perception_providers.yaml); replace them with measured p95 plus margin once
+# the deployed diagnostics have recorded normal load and controlled saturation. A budget never widens
+# an age gate.
 operations:
-  # Camera stamp to detection publication, against max_source_age_sec = 2.0. The stages sum to 2.0, so
-  # a frame that is at budget in every stage is still fresh.
+  # Camera stamp to detection publication, against max_source_age_sec = 5.0. The stages sum to 4.0, so
+  # a frame that is at budget in every stage is still fresh. Measured on the deployed revision: the
+  # provider round trip is 1.5-2.2 s over the DERP relay and three cameras at max_rate_hz 2 make the
+  # newest-frame slot 1.5 s, not the 0.5 s of a single camera.
   perception:
     sensor_age: 0.3   # capture stamp to receipt by the detector
-    queue: 0.5        # receipt to inference start: one newest-frame slot per camera at max_rate_hz 2
-    inference: 0.9    # model time: the provider's reported compute, or local inference
-    network: 0.3      # remote round trip minus the provider's reported compute
+    queue: 1.5        # receipt to inference start: one newest-frame slot per camera at max_rate_hz 2
+    inference: 1.8    # model time: the provider's reported compute, or local inference
+    network: 0.4      # remote round trip minus the provider's reported compute
   # One action chunk, against max_observation_age_sec = 0.5: the observation plus the policy's inference
   # must stay within that age before the chunk may move the arm.
   skill_control:
