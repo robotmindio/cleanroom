@@ -225,7 +225,8 @@ capability: its entry carries
   given, each `{required, optional}`; `schema.excludes`: parameters that cannot
   be combined with a non-default value of another.
 - `schema.resources`, `schema.preconditions` (`capability_enabled` with its
-  `switch`, `action_server_ready` with its `action`, each with `satisfied`;
+  `switch`, `action_server_ready` with its `action`, and for `skill`
+  `skill_registry`, each with `satisfied`;
   `available` is their conjunction) and `schema.reason_codes`, the stable reasons
   a task of this capability can end with.
 

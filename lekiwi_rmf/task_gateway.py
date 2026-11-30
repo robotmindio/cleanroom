@@ -1364,6 +1364,10 @@ class TaskGateway(Node):
         else:
             preconditions.append({'condition': 'action_server_ready', 'action': spec['action'][0],
                                   'satisfied': self._action_clients[name].server_is_ready()})
+        if name == 'skill':
+            # A ready runner with no qualified entry cannot run anything, so it is not available.
+            preconditions.append({'condition': 'skill_registry', 'satisfied': any(
+                skill.status == 'qualified' for skill in self._registry.values())})
         return {
             'name': name, 'available': all(item['satisfied'] for item in preconditions),
             'parameters': list(properties),

@@ -24,6 +24,7 @@ import yaml
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
 from lekiwi_rmf.motion_constraints import PLANNING_FRAME, TOOL_LINK
 from lekiwi_rmf.srv import TaskApi
+from lekiwi_rmf.skills import Skill
 from lekiwi_rmf.task_gateway import CAPABILITIES, REACH_JOINTS, TaskGateway, reach_result, task_goal
 from lekiwi_rmf.task_journal import Refused
 from ros_test_utils import release_graph
@@ -394,3 +395,27 @@ def test_a_finished_reach_reports_the_measured_pose_when_moveit_returns_none(rea
         thread.join()
     assert result['final_joints'] == TARGET
     assert result['final_joints_source'] == 'joint_states'
+
+
+def test_the_skill_capability_is_unavailable_until_a_qualified_skill_is_registered(tmp_path):
+    context = Context()
+    rclpy.init(context=context)
+    gateway = TaskGateway(context=context, parameter_overrides=[
+        Parameter('database_path', value=str(tmp_path / 'tasks.sqlite3')),
+        Parameter('allow_skills', value=True)])
+    try:
+        def registry_state():
+            document = json.loads(gateway._capabilities(None, Trigger.Response()).message)
+            entry = next(item for item in document['capabilities'] if item['name'] == 'skill')
+            return entry, {item['condition']: item['satisfied'] for item in entry['schema']['preconditions']}
+
+        entry, conditions = registry_state()
+        assert conditions['skill_registry'] is False and not entry['available']
+        gateway._registry = {'wave': Skill(
+            'wave', 1, 'wave the claw', 'qualified', 'lerobot_policy', tmp_path / 'checkpoint', 'a' * 64,
+            ARM_JOINTS, (), 10, 5.0, 0.1, {}, {'reversibility': 'reversible', 'compensation': 'lower it'}, 'wave')}
+        entry, conditions = registry_state()
+        assert conditions['skill_registry'] is True
+    finally:
+        gateway.destroy_node()
+        context.try_shutdown()
