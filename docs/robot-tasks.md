@@ -270,7 +270,7 @@ the runner directly.
 | `submit` | `task_id`, `capability`, `parameters`, `owner`; optional `goal {id, revision}`, `body_profile`, `frame`, `units`, `resources`, `authority`, `compensates {task_id, generation}` | task view with its `generation` |
 | `status` | `task_id`, optional `generation` | task view |
 | `events` | `cursor`, optional `task_id`, `limit` (≤100), `generation` | journal events after the cursor |
-| `cancel` | `task_id` (empty selects the active task), optional `generation`, `requester` | durable cancel receipt and stop state |
+| `cancel` | `task_id` (empty selects the active task), optional `generation`, `requester` | acceptance, any recorded cancel receipt, and stop state |
 | `transfer` | `task_id`, `generation`, `owner`, `new_owner`, `checkpoint` | successor generation |
 | `compensate` | `task_id`, `generation`, `owner`, `plan {intent, steps, note}` | recorded compensation plan |
 
@@ -307,8 +307,12 @@ different digest is `identity_conflict`. Refusal codes include
 
 The task view reports `state` and separate dimensions:
 `execution.phase` (`admitted`, `running`, `paused`, `uncertain`,
-`execution_finished`, `stopped`, `not_started`) with `outcome`; `cancel` (the
-receipt); `stop` (`not_requested`, `stopping`, `uncertain`, `confirmed`);
+`execution_finished`, `stopped`, `not_started`) with `outcome`, `cancel` (the
+first durable receipt or null), `cancel_reason` (the current intent, `requested`
+or `deadline`, or null), and `stop` (`not_requested`, `stopping`,
+`uncertain`, `confirmed`). A restored journal can carry a cancellation intent
+from before receipts were recorded. The task retains its `cancel_reason` and
+reports null for `cancel` until a receipt is recorded. It also reports
 `effect` evidence (a search's detected label, Nav2's reached pose; a skill has
 none); and `goal`, which the robot never verifies (`verified: null`,
 `verifier: recuriant`). It also carries owner, generation, resources, effects,

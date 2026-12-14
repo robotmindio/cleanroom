@@ -18,6 +18,7 @@ import uuid
 TERMINAL = {'succeeded', 'canceled', 'failed'}
 SCHEMA = 5
 TASK_API_SCHEMA = 2
+CANCEL_REASONS = {1: 'requested', 2: 'deadline'}
 # Exclusive physical resources. Fixed cameras are read concurrently and are not
 # reserved; the wrist camera is aimed by the arm and so follows the arm.
 RESOURCES = ('base', 'arm', 'perception_query')
@@ -293,7 +294,7 @@ class TaskJournal:
         with self._db:
             if receipt is None:
                 receipt = {'receipt_id': uuid.uuid4().hex, 'task_id': identifier, 'requested_at': time.time(),
-                           'reason': 'deadline' if reason == 2 else 'requested', 'requester': requester,
+                           'reason': CANCEL_REASONS[reason], 'requester': requester,
                            'generation': row['generation']}
                 self._db.execute('UPDATE tasks SET cancel_receipt=? WHERE id=?', (_json(receipt), identifier))
                 self._event(row, 'cancel_requested', receipt)

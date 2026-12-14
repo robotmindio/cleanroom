@@ -44,7 +44,9 @@ from lekiwi_rmf.srv import (
     ApplyPerceptionProfile, QuerySpatial, SetPerceptionQuery, TaskApi,
 )
 from lekiwi_rmf.perception_query import limits as query_limits
-from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, REFUSALS, TASK_API_SCHEMA, TERMINAL, Refused, TaskJournal
+from lekiwi_rmf.task_journal import (
+    CANCEL_REASONS, CAPABILITY_RESOURCES, REFUSALS, TASK_API_SCHEMA, TERMINAL, Refused, TaskJournal,
+)
 from lekiwi_rmf.navigation_pause import CODES as NAVIGATION_PAUSE_CODES, NavigationPause
 from lekiwi_rmf.navigation_targets import (
     DEFAULT_STANDOFF_M, MAX_STANDOFF_M, MIN_STANDOFF_M, NoStandoff, approach_pose,
@@ -1237,10 +1239,6 @@ class TaskGateway(Node):
         effects = self._effects(row['capability'], json.loads(row['parameters']))
         compensation = json.loads(row['compensation'] or 'null')
         request = metadata.get('request', {})
-        receipt = json.loads(row['cancel_receipt'] or 'null')
-        if receipt is None and row['cancel_requested']:
-            receipt = {'receipt_id': None, 'task_id': identifier,
-                       'reason': 'deadline' if row['cancel_requested'] == 2 else 'requested'}
         return {
             'task_id': identifier, 'capability': row['capability'], 'state': state, 'detail': row['detail'],
             # The stable reason of a pause, an unconfirmed state or a terminal result; `detail` is for people.
@@ -1249,7 +1247,8 @@ class TaskGateway(Node):
             'reconciled': row['reconciled_generation'] == row['generation'],
             'resources': json.loads(row['resources']), 'holding_resources': not terminal,
             'execution': {'phase': phase, 'dispatched': bool(row['dispatched']), 'outcome': outcome},
-            'cancel': receipt, 'stop': stop, 'effect': effect,
+            'cancel': json.loads(row['cancel_receipt'] or 'null'),
+            'cancel_reason': CANCEL_REASONS.get(row['cancel_requested']), 'stop': stop, 'effect': effect,
             # Only the authorized verifier can credit the goal; the robot never does.
             'goal': {**(request.get('goal') or {}), 'verified': None, 'verifier': 'recuriant'},
             'effects': effects, 'compensation': compensation,

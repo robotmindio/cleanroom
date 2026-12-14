@@ -144,7 +144,7 @@ timer runs once a day, and `stage-release.sh` refuses to start under 1 GB
 
 | Contract | Producer | Consumers | Compatibility |
 | --- | --- | --- | --- |
-| Task journal (`user_version` 4) | `robot_tasks` | itself; restored backups | Opens versions 0–4 and migrates them; never replays rows that may have been sent |
+| Task journal (`user_version` 5) | `robot_tasks` | itself; restored backups | Opens versions 0–5 and migrates older stores. Preserves cancellation intent and reconciles rows that may have been sent |
 | `/robot/tasks/v2/*`, `/robot/capabilities` | `robot_tasks` | Fiber robot connector | Schema 2 task requests and original task IDs for status and cancellation |
 | Observation store (`user_version` 1), documents and `/robot/observations/*` (`schema` 1) | `object_observations` | Fiber sighting importer, search evidence | IDs are content digests; a reused ID with other content is refused |
 | `robotmind.spacetime/1` | `spatial_memory` | Knowledge spacetime memory, search | Shared conventions in [spatial memory](spatial-memory.md) |
@@ -159,7 +159,7 @@ produces nor reads it. Its migration into Knowledge sightings and the
 retirement condition of its compatibility window are in robotmind's
 `fiber-core/docs/ROBOT-GOALS.md` and `retirement-gates.md`.
 
-The task journal's v0–v3 migrations stay while any kept backup or deployed
+The task journal's v0–v4 migrations stay while any kept backup or deployed
 robot can hold those versions; `scripts/robot-data.py verify` reports a
 store's `schema_version`. Retire a migration step only when no retained backup
 reports that version.

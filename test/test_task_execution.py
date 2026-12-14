@@ -43,6 +43,7 @@ from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, Refused, TaskJournal
 from ros_test_utils import release_graph
 from test_spatial_memory_ros import graph, rtabmap_database
 from test_task_gateway import Peers, wait as gateway_wait
+from test_task_journal import SCHEMA_5_COLUMNS
 
 
 def wait(predicate, timeout=20):
@@ -433,6 +434,63 @@ def test_restored_task_from_opening_gateway_remains_readable_and_stoppable(robot
     assert robot.journal_rows() == ['opening']
 
 
+@pytest.fixture
+def restored_before_cancel_receipts(robot):
+    deadline = robot.submit('deadline', 'navigate', {'x': 1, 'y': 0, 'deadline_unix_sec': time.time() + 2})
+    assert deadline.ok, deadline.detail
+    wait(lambda: len(robot.peers.completed) == 1 and robot.status('deadline')['stop'] == 'confirmed')
+    assert robot.status('deadline')['reason_code'] == 'budget_exhausted'
+
+    robot.peers.hold_cancel = True
+    assert robot.submit().ok
+    running(robot)
+    wait(lambda: len(robot.peers.received) == 2)
+    original_goals = robot.peers.received.copy()
+
+    robot.stop_gateway()
+    try:
+        with sqlite3.connect(robot.path) as database:
+            for column in SCHEMA_5_COLUMNS:
+                database.execute(f'ALTER TABLE tasks DROP COLUMN {column}')
+            database.execute('DROP TABLE events')
+            database.execute('DROP TABLE meta')
+            database.execute('PRAGMA user_version=4')
+            database.execute("UPDATE tasks SET cancel_requested=1, state='canceling' WHERE id='task-1'")
+    finally:
+        robot.start_gateway()
+
+    return robot, original_goals
+
+
+def test_restore_before_receipts_preserves_cancel_intent_and_stop_proof(restored_before_cancel_receipts):
+    robot, original_goals = restored_before_cancel_receipts
+
+    # The restored intent can request a stop, but the journal has no old receipt to report.
+    current = robot.status()
+    assert (current['api_schema'], current['generation']) == (1, 0)
+    assert current['cancel'] is None and current['cancel_reason'] == 'requested'
+    assert current['stop'] in ('uncertain', 'stopping') and current['holding_resources']
+    terminal = robot.api('cancel', task_id='deadline')
+    assert terminal.ok and not terminal.data['accepted'] and terminal.data['receipt'] is None
+    assert terminal.data['task']['cancel_reason'] == 'deadline'
+    assert terminal.data['task']['reason_code'] == 'budget_exhausted'
+    assert terminal.data['stop'] == 'confirmed'
+
+    cancel = robot.api('cancel', task_id='task-1', generation=current['generation'], requester='operator')
+    receipt = cancel.data['receipt']
+    assert cancel.ok and cancel.data['accepted']
+    assert receipt['receipt_id'] and receipt['task_id'] == 'task-1'
+    assert receipt['generation'] == current['generation'] and receipt['requester'] == 'operator'
+    assert robot.api('cancel', task_id='task-1').data['receipt'] == receipt
+    assert robot.status()['cancel'] == receipt
+
+    robot.peers.hold_cancel = False
+    wait(lambda: robot.status()['stop'] == 'confirmed')
+    assert robot.status()['state'] == 'canceled'
+    assert robot.status()['cancel'] == receipt
+    assert robot.peers.received == original_goals
+
+
 @pytest.mark.parametrize('capability,parameters', [('explore', {}), ('skill', SKILL)])
 def test_t48_restart_between_journal_and_dispatch_never_invents_an_outcome(robot, capability, parameters):
     for timer in robot.gateway.timers:
@@ -495,6 +553,7 @@ def test_t51_cancel_receipt_is_queryable_and_the_stop_is_confirmed_separately(ro
     view = robot.status()
     # Requested is not stopped: the executor has not confirmed termination yet.
     assert view['stop'] == 'stopping' and view['state'] == 'canceling' and view['cancel'] == receipt
+    assert view['cancel_reason'] == 'requested'
     robot.peers.hold_cancel = False
     wait(lambda: robot.status()['stop'] == 'confirmed')
     view = robot.status()
