@@ -21,14 +21,15 @@ from tempfile import NamedTemporaryFile
 import yaml
 
 from lekiwi_rmf.object_cameras import config_directory
+from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES
 from lekiwi_rmf.task_journal import SCHEMA as JOURNAL_SCHEMA
-from lekiwi_rmf.task_journal import current_journal_id
+from lekiwi_rmf.task_journal import current_journal_id, empty_journal, initialize_journal, seal_journal_layout
 
 SCHEMA = 'lekiwi.robot_data_backup/1'
 CLASSES = ('transient_buffer', 'pinned_evidence', 'training_samples', 'model_artifacts')
 KINDS = ('sqlite', 'file')
 # Schema versions the owners open (TaskJournal, ObservationStore); test_robot_data ties these to them.
-SUPPORTED_VERSIONS = {'task_journal': tuple(range(JOURNAL_SCHEMA + 1)), 'observations': (0, 1)}
+SUPPORTED_VERSIONS = {'task_journal': (JOURNAL_SCHEMA,), 'observations': (0, 1)}
 
 
 def _relative(text):
@@ -174,14 +175,49 @@ def _verify_backup_file(name, entry, path):
         raise ValueError(f'{name} in the backup is missing or corrupt')
 
 
-def _verify_task_journal_snapshot(path):
+def _upgrade_task_journal(database: sqlite3.Connection, version: int) -> None:
+    # DEBT: docs/operations.md#versioned-contracts-and-compatibility
+    with database:
+        database.execute('BEGIN')
+        if version < 2:
+            # Old rows may already have been sent. Retain that uncertainty.
+            database.execute('ALTER TABLE tasks ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 1')
+        if version < 3:
+            database.execute("ALTER TABLE tasks ADD COLUMN server_id TEXT NOT NULL DEFAULT ''")
+            database.execute('ALTER TABLE tasks ADD COLUMN remaining_sec REAL')
+            database.execute('ALTER TABLE tasks ADD COLUMN navigation_stopped INTEGER NOT NULL DEFAULT 0')
+        if version < 4:
+            database.execute('ALTER TABLE tasks ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0')
+            if version == 3:
+                database.execute("""UPDATE tasks SET pause_requested=1
+                    WHERE capability='navigate' AND dispatched=1 AND state='paused'""")
+        for column in ("owner TEXT NOT NULL DEFAULT ''", 'generation INTEGER NOT NULL DEFAULT 0',
+                       'reconciled_generation INTEGER NOT NULL DEFAULT 0',
+                       "resources TEXT NOT NULL DEFAULT '[]'", 'api_schema INTEGER NOT NULL DEFAULT 1',
+                       "digest TEXT NOT NULL DEFAULT ''", "cancel_receipt TEXT NOT NULL DEFAULT ''",
+                       "checkpoint TEXT NOT NULL DEFAULT ''", "compensation TEXT NOT NULL DEFAULT ''",
+                       "compensates TEXT NOT NULL DEFAULT ''"):
+            database.execute(f'ALTER TABLE tasks ADD COLUMN {column}')
+        for capability, names in CAPABILITY_RESOURCES.items():
+            database.execute("""UPDATE tasks SET resources=? WHERE capability=?
+                AND state NOT IN ('succeeded','canceled','failed')""", (json.dumps(list(names)), capability))
+        seal_journal_layout(database)
+
+
+def _prepare_task_journal_snapshot(path):
+    """Qualify the staged file before replacing any installed store."""
     try:
-        with closing(sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro&immutable=1', uri=True)) as database:
+        with closing(sqlite3.connect(path)) as database:
             version = database.execute('PRAGMA user_version').fetchone()[0]
-            if version not in SUPPORTED_VERSIONS['task_journal']:
+            if version not in range(JOURNAL_SCHEMA + 1):
                 raise ValueError('unsupported task journal version in backup')
-            if version == JOURNAL_SCHEMA:
-                current_journal_id(database)
+            if version == 0 and empty_journal(database):
+                initialize_journal(database)
+            elif version < JOURNAL_SCHEMA:
+                _upgrade_task_journal(database, version)
+            current_journal_id(database)
+            if database.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                raise ValueError('corrupt task journal in backup')
     except sqlite3.DatabaseError as error:
         raise ValueError('unreadable task journal in backup') from error
 
@@ -229,7 +265,7 @@ def restore(directory, home, *, policy=None, stamp=None):
             staging.chmod(0o600)
             _verify_backup_file(name, entry, staging)
             if name == 'task_journal':
-                _verify_task_journal_snapshot(staging)
+                _prepare_task_journal_snapshot(staging)
             staged[name] = staging
         kept = {}
         for name, staging in staged.items():
@@ -279,10 +315,13 @@ def verify(home, *, policy=None, domain=0, sim=False):
             try:
                 entry['integrity'] = database.execute('PRAGMA integrity_check').fetchone()[0]
                 entry['schema_version'] = database.execute('PRAGMA user_version').fetchone()[0]
-                if name == 'task_journal' and entry['schema_version'] == JOURNAL_SCHEMA:
-                    current_journal_id(database)
-                database.execute('REINDEX')
-                entry['indexes_rebuilt'] = True
+                if name == 'task_journal' and entry['schema_version'] != JOURNAL_SCHEMA:
+                    entry['indexes_rebuilt'] = False
+                else:
+                    if name == 'task_journal':
+                        current_journal_id(database)
+                    database.execute('REINDEX')
+                    entry['indexes_rebuilt'] = True
                 if name == 'observations':
                     entry['evidence'] = _evidence(database)
             except (sqlite3.DatabaseError, RuntimeError) as error:

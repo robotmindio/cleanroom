@@ -1,6 +1,7 @@
 """Robot-local data classes, and backup, restore and index rebuild reconciling records with evidence (T-32)."""
 
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -83,6 +84,11 @@ def test_malformed_policies_are_rejected(tmp_path, change):
 def test_backup_restore_round_trip_rebuilds_indexes_and_reconciles_evidence(tmp_path, domain, sim):
     home, target = tmp_path / 'robot', tmp_path / 'replacement'
     paths, documents = populated(home, domain, sim)
+    with closing(TaskJournal(paths['task_journal'])) as journal:
+        receipt = journal.request_cancel('task-1', reason=2, requester='fixture')
+        journal.update('task-1', 'canceled', 'confirmed stop', {'stopped': True})
+        original_task = dict(journal.row('task-1'))
+        original_events = journal.events_since(0)
     manifest = backup(home, tmp_path / 'backup', domain=domain, sim=sim)
     assert set(manifest['stores']) == {'task_journal', 'observations', 'spatial_memory', 'arm_calibration'}
     assert manifest['absent'] == [] and manifest['artifacts']['models']['yolox/weights.onnx']['size'] == 7
@@ -99,9 +105,10 @@ def test_backup_restore_round_trip_rebuilds_indexes_and_reconciles_evidence(tmp_
                for name in ('task_journal', 'observations', 'spatial_memory'))
     # The owners reopen what was restored, with the same records and identities.
     restored = store_paths(load_policy(), target, domain, sim)
-    journal = TaskJournal(restored['task_journal'])
-    assert journal.row('task-1')['capability'] == 'explore'
-    journal.close()
+    with closing(TaskJournal(restored['task_journal'])) as journal:
+        assert dict(journal.row('task-1')) == original_task
+        assert journal.events_since(0) == original_events
+        assert journal.request_cancel('task-1') == receipt
     store = ObservationStore(restored['observations'])
     try:
         ids = {item['id'] for item in store.query('{"limit": 10}')['observations']}
@@ -143,21 +150,29 @@ def test_restore_keeps_replaced_files_and_refuses_corrupt_backups_or_running_nod
         read_backup(tmp_path / 'backup')
 
 
-def test_restore_refuses_an_incomplete_current_journal_before_replacement(tmp_path):
+@pytest.mark.parametrize('version,error,message', (
+    (5, RuntimeError, 'incomplete task journal'),
+    (3, ValueError, 'unreadable task journal in backup'),
+))
+def test_restore_refuses_incomplete_journals_before_replacement(tmp_path, version, error, message):
     policy = load_policy()
     source, target, archive = tmp_path / 'source', tmp_path / 'target', tmp_path / 'backup'
     source_path = store_paths(policy, source, 0, False)['task_journal']
     target_path = store_paths(policy, target, 0, False)['task_journal']
     TaskJournal(source_path).close()
     with sqlite3.connect(source_path) as database:
-        database.execute('DELETE FROM meta')
+        if version == 5:
+            database.execute('DELETE FROM meta')
+        else:
+            database.execute('DROP TABLE tasks')
+            database.execute(f'PRAGMA user_version={version}')
     backup(source, archive, policy=policy)
 
     journal = TaskJournal(target_path)
     journal.admit('live', 'explore', '{}', bytes(16), resources=('base',))
     journal.close()
     contents = target_path.read_bytes()
-    with pytest.raises(RuntimeError, match='incomplete task journal'):
+    with pytest.raises(error, match=message):
         restore(archive, target, policy=policy)
     assert target_path.read_bytes() == contents
     assert not verify(source, policy=policy)['healthy']

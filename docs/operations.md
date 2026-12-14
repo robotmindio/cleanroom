@@ -103,13 +103,21 @@ Restore and verify:
 1. Stop the robot services (`scripts/ros-stop.sh`); restore refuses a store
    whose node holds its lock, and spatial memory has no lock of its own.
 2. `scripts/robot-data.py restore <backup>` checks every file against the
-   backup manifest, keeps each replaced file as `<name>.pre-restore-<UTC>`,
-   restores, and verifies.
+   backup manifest and prepares older task journals on the staging copy.
+   It verifies the journal's current layout and integrity before replacing
+   stores, then keeps each replaced file as `<name>.pre-restore-<UTC>`.
 3. Verification runs `integrity_check`, checks each schema version against what
    its owner opens, rebuilds the indexes (`REINDEX`) and recomputes every
    observation's evidence digest. `visual_evidence` is `verified` only when
    every record matched its image; records restored without matching images
    recover history but report `unverified`. Exit status 1 on any failure.
+
+Before starting a release against an older installed task journal, take a
+private backup with `scripts/robot-data.py backup <backup>` and restore it
+through the steps above while admission is held. Keep the opening backup for
+rollback. The gateway opens the current schema and rejects an unprepared
+journal. Existing task IDs, pending cancellations and resource reservations
+carry through the staged restore.
 
 ## Disk budget and automatic cleanup
 
@@ -144,7 +152,7 @@ timer runs once a day, and `stage-release.sh` refuses to start under 1 GB
 
 | Contract | Producer | Consumers | Compatibility |
 | --- | --- | --- | --- |
-| Task journal (`user_version` 5) | `robot_tasks` | itself; restored backups | Opens versions 0–5 and migrates older stores. Preserves cancellation intent and reconciles rows that may have been sent |
+| Task journal (`user_version` 5) | `robot_tasks` | itself; restored backups | The gateway opens schema 5. Offline restore prepares older stores and preserves cancellation intent and uncertain delivery |
 | `/robot/tasks/v2/*`, `/robot/capabilities` | `robot_tasks` | Fiber robot connector | Schema 2 task requests and original task IDs for status and cancellation |
 | Observation store (`user_version` 1), documents and `/robot/observations/*` (`schema` 1) | `object_observations` | Fiber sighting importer, search evidence | IDs are content digests; a reused ID with other content is refused |
 | `robotmind.spacetime/1` | `spatial_memory` | Knowledge spacetime memory, search | Shared conventions in [spatial memory](spatial-memory.md) |
@@ -159,7 +167,7 @@ produces nor reads it. Its migration into Knowledge sightings and the
 retirement condition of its compatibility window are in robotmind's
 `fiber-core/docs/ROBOT-GOALS.md` and `retirement-gates.md`.
 
-The task journal's v0–v4 migrations stay while any kept backup or deployed
-robot can hold those versions; `scripts/robot-data.py verify` reports a
-store's `schema_version`. Retire a migration step only when no retained backup
-reports that version.
+The task journal's v0–v4 migrations belong to `scripts/robot-data.py restore`
+while retained backups contain those versions. `scripts/robot-data.py verify`
+reports the installed schema and qualifies it for gateway startup. Retire an
+offline migration after the oldest supported backup passes without it.
