@@ -17,6 +17,7 @@ import uuid
 
 TERMINAL = {'succeeded', 'canceled', 'failed'}
 SCHEMA = 5
+TASK_API_SCHEMA = 2
 # Exclusive physical resources. Fixed cameras are read concurrently and are not
 # reserved; the wrist camera is aimed by the arm and so follows the arm.
 RESOURCES = ('base', 'arm', 'perception_query')
@@ -199,7 +200,7 @@ class TaskJournal:
         return index
 
     def admit(self, identifier, capability, parameters, goal_id, result=None, *, resources=(),
-              owner='', api_schema=1, digest='', compensates=''):
+              owner='', digest='', compensates=''):
         with self._db:
             self._db.execute('BEGIN IMMEDIATE')
             self.require_free(resources)
@@ -210,7 +211,7 @@ class TaskJournal:
                  reconciled_generation,resources,api_schema,digest,compensates) VALUES (?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)''',
                 (identifier, capability, parameters, goal_id, 'starting', 'durably admitted; awaiting action acceptance',
                  json.dumps(result or {}, allow_nan=False), owner, generation, generation, _json(list(resources)),
-                 api_schema, digest, compensates))
+                 TASK_API_SCHEMA, digest, compensates))
             row = self.row(identifier)
             self._event(row, 'admitted', {'capability': capability, 'owner': owner, 'resources': list(resources),
                                           'state': row['state'], 'detail': row['detail']})

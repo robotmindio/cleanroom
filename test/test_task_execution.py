@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import TransformStamped
@@ -36,9 +37,9 @@ from lekiwi_rmf import object_map
 from lekiwi_rmf.object_detector import ObjectDetector
 from lekiwi_rmf.perception_query import make_query
 from lekiwi_rmf.spatial_memory_node import SpatialMemory
-from lekiwi_rmf.srv import GetTask, QuerySpatial, SetPerceptionQuery, SubmitTask, TaskApi
+from lekiwi_rmf.srv import QuerySpatial, SetPerceptionQuery, TaskApi
 from lekiwi_rmf.task_gateway import BODY_PROFILE, OBJECT_MAP_SCHEMA, TASK_API, TaskGateway
-from lekiwi_rmf.task_journal import Refused
+from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, Refused, TaskJournal
 from ros_test_utils import release_graph
 from test_spatial_memory_ros import graph, rtabmap_database
 from test_task_gateway import Peers, wait as gateway_wait
@@ -103,8 +104,6 @@ class Robot:
         self.thread = threading.Thread(target=self.executor.spin, daemon=True)
         self.thread.start()
         self.api_clients = {name: self.client.create_client(TaskApi, service) for name, service in TASK_API.items()}
-        self.submit_v1 = self.client.create_client(SubmitTask, '/robot/tasks/submit')
-        self.get_v1 = self.client.create_client(GetTask, '/robot/tasks/get')
         self.capabilities = self.client.create_client(Trigger, '/robot/capabilities')
         self.gateway = None
         self.start_gateway()
@@ -156,10 +155,6 @@ class Robot:
         assert reply.ok, reply.detail
         return reply.data['task']
 
-    def legacy_submit(self, task_id, capability, parameters):
-        return self.call(self.submit_v1, SubmitTask.Request(task_id=task_id, capability=capability,
-                                                            parameters_json=json.dumps(parameters)))
-
     def journal_rows(self):
         with sqlite3.connect(self.path) as database:
             return [row[0] for row in database.execute('SELECT id FROM tasks')]
@@ -180,9 +175,13 @@ def running(robot, task_id='task-1'):
     wait(lambda: robot.status(task_id)['state'] == 'running')
 
 
-def test_capabilities_declare_resources_effects_and_the_negotiated_schema(robot):
+def test_capabilities_declare_resources_effects_and_the_task_schema(robot):
     catalog = robot.capability_catalog()
-    assert catalog['schema'] == 1 and catalog['task_api']['schemas'] == [1, 2]
+    assert catalog['schema'] == 1 and catalog['task_api']['schemas'] == [2]
+    assert catalog['task_api']['services'] == TASK_API
+    exposed = {name for name, _ in robot.client.get_service_names_and_types()}
+    assert set(TASK_API.values()) <= exposed
+    assert not exposed.intersection({'/robot/tasks/submit', '/robot/tasks/get', '/robot/tasks/cancel'})
     assert catalog['task_api']['body_profile']['id'] == BODY_PROFILE
     entries = {entry['name']: entry for entry in catalog['capabilities']}
     assert entries['search']['resources'] == ['base', 'perception_query']
@@ -304,21 +303,20 @@ def test_t40_validate_does_not_admit_and_schema_is_negotiated(robot):
     # A client speaking another schema is told so; the payload is never guessed at.
     for schema in (0, 1, 3):
         refused = robot.api('submit', schema=schema, task_id='probe', capability='explore', owner='agent-a')
-        assert not refused.ok and refused.error == 'schema_incompatible' and refused.data['supported'] == [1, 2]
+        assert not refused.ok and refused.error == 'schema_incompatible' and refused.data['supported'] == [2]
     assert robot.journal_rows() == []
 
 
 def test_t41_t49_contending_capabilities_are_serialized_by_resource(robot):
     assert robot.submit(owner='agent-a').ok
     running(robot)
-    for task_id, capability, parameters in (('skill', 'skill', SKILL), ('search', 'search', {'query': 'cup'})):
+    for task_id, capability, parameters in (('skill', 'skill', SKILL), ('search', 'search', {'query': 'cup'}),
+                                           ('navigation', 'navigate', {'x': 0, 'y': 0})):
         for operation in ('validate', 'submit'):
             refused = robot.api(operation, task_id=task_id, capability=capability, parameters=parameters, owner='agent-b')
             assert refused.error == 'resource_busy', refused.detail
             assert refused.data['holders'][0] == {'resource': 'base', 'task_id': 'task-1', 'owner': 'agent-a',
                                                   'generation': 1, 'state': 'running'}
-    legacy = robot.legacy_submit('legacy', 'navigate', {'x': 0, 'y': 0})
-    assert not legacy.accepted and 'base by task task-1' in legacy.detail
     wait(lambda: any(state['resources']['base'] for state in robot.resources))
     robot.peers.finish = True
     wait(lambda: robot.status()['state'] == 'succeeded')
@@ -385,20 +383,54 @@ def test_t49_two_agents_racing_for_overlapping_resources_get_one_grant(robot):
     assert len(robot.peers.received) == 1
 
 
-def test_t47_lost_reply_after_admission_reconciles_without_a_second_command(robot):
-    first = robot.submit(goal={'id': 'goal-7', 'revision': 2})
+@pytest.mark.parametrize('goal', [None, {'id': 'goal-7', 'revision': 2}])
+def test_t47_lost_reply_after_admission_reconciles_without_a_second_command(robot, goal):
+    first = robot.submit(goal=goal)
     assert first.ok and first.data['admitted']
+    assert first.data['task']['api_schema'] == 2
     running(robot)
     # The client never saw the reply; it retries with the same identity.
-    retry = robot.submit(goal={'id': 'goal-7', 'revision': 2}, owner='agent-a')
+    retry = robot.submit(goal=goal, owner='agent-a')
     assert retry.ok and retry.data['existing'] and retry.data['task']['generation'] == first.data['task']['generation']
-    assert robot.legacy_submit('task-1', 'explore', {}).accepted
     conflict = robot.submit(goal={'id': 'goal-7', 'revision': 3})
     assert not conflict.ok and conflict.error == 'identity_conflict'
     events = robot.api('events', task_id='task-1').data['events']
     assert [event['kind'] for event in events].count('dispatched') == 1
     time.sleep(0.5)
     assert len(robot.peers.received) == 1
+
+
+def restore_opening_task(robot, task_id, goal_id):
+    robot.stop_gateway()
+    try:
+        journal = TaskJournal(robot.path)
+        try:
+            row = journal.admit(task_id, 'explore', '{}', goal_id, resources=CAPABILITY_RESOURCES['explore'])
+        finally:
+            journal.close()
+        with sqlite3.connect(robot.path) as database:
+            # Reproduce the original row and receipt format on disk.
+            database.execute('UPDATE tasks SET api_schema=1 WHERE id=?', (task_id,))
+    finally:
+        robot.start_gateway()
+    return row['generation']
+
+
+def test_restored_task_from_opening_gateway_remains_readable_and_stoppable(robot):
+    original_goal = uuid4().bytes
+    generation = restore_opening_task(robot, 'opening', original_goal)
+    running(robot, 'opening')
+    current = robot.status('opening')
+    assert (current['task_id'], current['generation'], current['api_schema']) == ('opening', generation, 1)
+    assert robot.submit('opening').error == 'identity_conflict'
+    cancel = robot.api('cancel', task_id='opening', generation=generation, requester='operator')
+    assert cancel.ok and cancel.data['accepted']
+    assert cancel.data['receipt']['task_id'] == 'opening'
+    assert cancel.data['receipt']['generation'] == generation
+    wait(lambda: robot.status('opening')['state'] == 'canceled')
+    assert robot.status('opening')['stop'] == 'confirmed'
+    assert robot.peers.received == [original_goal]
+    assert robot.journal_rows() == ['opening']
 
 
 @pytest.mark.parametrize('capability,parameters', [('explore', {}), ('skill', SKILL)])
@@ -468,14 +500,11 @@ def test_t51_cancel_receipt_is_queryable_and_the_stop_is_confirmed_separately(ro
     view = robot.status()
     assert view['execution']['phase'] == 'stopped' and view['cancel'] == receipt and not view['holding_resources']
     assert view['times']['finished_at'] >= receipt['requested_at']
-    assert robot.call(robot.get_v1, GetTask.Request(task_id='task-1')).state == 'canceled'
     kinds = [event['kind'] for event in robot.api('events', task_id='task-1').data['events']]
     assert kinds.count('cancel_requested') == 1 and len(robot.peers.received) == 1
 
 
 def test_t42_t52_handoff_reconciles_then_compensation_does_not_hide_failure(robot):
-    legacy = robot.legacy_submit('weld', 'skill', SKILL)
-    assert not legacy.accepted and 'schema 2' in legacy.detail
     first = robot.submit('weld', 'skill', SKILL, owner='agent-a', goal={'id': 'join-parts', 'revision': 1}).data['task']
     assert first['effects']['reversibility'] == 'irreversible'
     running(robot, 'weld')
@@ -538,7 +567,6 @@ def test_t42_t52_handoff_reconciles_then_compensation_does_not_hide_failure(robo
     assert view['state'] == 'failed' and view['execution']['outcome'] == 'failed'
     assert view['goal'] == {'id': 'join-parts', 'revision': 1, 'verified': None, 'verifier': 'recuriant'}
     assert view['compensation']['counts_as_goal_success'] is False and not view['compensation_required']
-    assert robot.call(robot.get_v1, GetTask.Request(task_id='weld')).state == 'failed'
 
 
 def test_reserved_perception_query_refuses_direct_changes():
@@ -651,7 +679,8 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
         # Nothing can run here, so a request the schema accepts ends at
         # `capability_unavailable`; capture first has to find a fresh frame.
         with pytest.raises(Refused) as caught:
-            gateway._admit('probe', capability, json.dumps(values), request={'owner': 'agent-a'}, dry_run=True)
+            gateway._admit({'task_id': 'probe', 'capability': capability, 'parameters': values, 'owner': 'agent-a'},
+                           dry_run=True)
         return caught.value
 
     def accepted(code, capability):

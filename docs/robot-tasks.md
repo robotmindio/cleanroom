@@ -7,10 +7,7 @@ ROS owns physical execution, collision checking and the local motion guards.
 | Service | Request | Meaning of success |
 | --- | --- | --- |
 | `/robot/capabilities` (`std_srvs/srv/Trigger`) | empty | JSON capability catalog read |
-| `/robot/tasks/submit` (`lekiwi_rmf/srv/SubmitTask`) | caller task ID, capability, JSON parameters | task durably admitted, **not completed** |
-| `/robot/tasks/get` (`lekiwi_rmf/srv/GetTask`) | task ID | persisted state/result found |
-| `/robot/tasks/cancel` (`lekiwi_rmf/srv/CancelTask`) | task ID; empty selects the managed active task | cancellation requested, **not a confirmed stop** |
-| `/robot/tasks/v2/*` (`lekiwi_rmf/srv/TaskApi`) | schema 2 and a JSON request | see [negotiated task API](#negotiated-task-api-schema-2) |
+| `/robot/tasks/v2/*` (`lekiwi_rmf/srv/TaskApi`) | schema 2 and a JSON request | see [task API](#task-api-schema-2) |
 
 `navigate` accepts finite map-frame `x`, `y` and optional `yaw` (radians), or one
 [`target`](#navigation-targets) instead of them, and
@@ -176,24 +173,20 @@ navigation task on its original server and legacy rows without a recorded
 server instance remain blocked until native terminal evidence becomes
 available. A canceled request alone is never proof that motion stopped.
 
-## Negotiated task API (schema 2)
+## Task API (schema 2)
 
-`/robot/capabilities` stays schema 1 and adds `task_api`: the supported schemas
-`[1, 2]`, the `TaskApi` services, the body profile, the journal ID and the
-current resource holders. Each capability declares its `resources`, SI `units`,
+The `/robot/capabilities` catalog uses schema 1. Its `task_api` advertises
+schema 2, the `TaskApi` services, the body profile, the journal ID and current
+resource holders. Each capability declares its `resources`, SI `units`,
 `frame`, `effects` (`reversible`, `compensable` or `irreversible`, with a
-compensation description), `requires_schema` and its
-[`schema`](#self-describing-capabilities). A `TaskApi` request with any
-schema other than 2 is refused with `schema_incompatible`, never reinterpreted.
-A capability whose effects are not reversible is refused through `SubmitTask`,
-because schema 1 reports an implementation that ran to its end as `succeeded`.
+compensation description) and its [`schema`](#self-describing-capabilities).
+`TaskApi` accepts schema 2 and refuses other schemas with `schema_incompatible`.
 Learned skills declare `effects` in `config/robot_skills.yaml`; an undeclared
 skill is irreversible. The `skill` entry also lists the `implementation_kinds`
 the runner executes (`lerobot_policy`), and each advertised skill carries its
 `kind`, `cameras` and the `resources` it uses, derived from its registry entry:
-arm joints give `arm`, base commands `base` and cameras `camera`. These are
-additive schema 1 fields. Admission still holds the capability's `resources`
-(arm and base) for every skill.
+arm joints give `arm`, base commands `base` and cameras `camera`.
+Admission holds the capability's arm and base resources for every skill.
 
 Beside the capabilities the manifest states what the gateway can observe of the
 robot's memory, each with `available` (its service is discovered), `service`,
@@ -312,7 +305,7 @@ different digest is `identity_conflict`. Refusal codes include
 `precondition_failed`, `stale_generation`, `authority_denied`, `identity_conflict`,
 `irreversible_effect`, `not_found` and `schema_incompatible`.
 
-The task view keeps the legacy `state` and adds separate dimensions:
+The task view reports `state` and separate dimensions:
 `execution.phase` (`admitted`, `running`, `paused`, `uncertain`,
 `execution_finished`, `stopped`, `not_started`) with `outcome`; `cancel` (the
 receipt); `stop` (`not_requested`, `stopping`, `uncertain`, `confirmed`);
@@ -438,9 +431,11 @@ ROS frames. Read/status are read-only; cancellation is low-impact; starting a
 physical task retains its high-impact metadata but the managed submission
 operation is L1: authorized callers execute with an audit record and no human
 approval wait. Role scopes, exact service allow-lists and local safety still apply.
-The connector's exact service allow-list must include the four services above;
-add the `/robot/tasks/v2/*` services for schema 2. Without them, or on a robot
-that does not advertise schema 2, the connector uses schema 1.
+The connector's exact service allow-list must include `/robot/capabilities`
+and the schema 2 task services in `config/fiber_perception_integration.json`.
+Restored tasks from the opening gateway retain their original IDs. Read or stop
+them through `/robot/tasks/v2/status` and `/robot/tasks/v2/cancel`.
+Use a new ID for a new admission.
 Apply `config/fiber_perception_integration.json` to the owning tenant's
 integration, preserving its full existing configuration and credentials. Agent
 Organization integrations and the historical `default` integration are separate;
@@ -463,7 +458,7 @@ Fiber UI session. Its workflows are declared in the integrations plugin's
 `routes.d/robot.yaml` and deployed through GitOps. For a separate DB tenant,
 install the tracked single-rule `config/fiber_robot_tasks.yaml` with Fiber's
 `append_workflow` operation; this does not install a default-tenant file route. Invoke `robot-task-submit` with no vars for default exploration. Optional
-`task_id`, `capability` and `parameters_json` retain the legacy calling contract. Its governed execution admits the local task
+`task_id`, `capability` and `parameters_json` are forwarded through task schema 2. Its governed execution admits the local task
 automatically under L1. A tenant can explicitly require L2; that creates a durable
 approval wait before admission. Approval notifications use the configured channel
 (e.g. Matrix); declaring a channel does not provision its connection. A human

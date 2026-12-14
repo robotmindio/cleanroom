@@ -145,7 +145,7 @@ timer runs once a day, and `stage-release.sh` refuses to start under 1 GB
 | Contract | Producer | Consumers | Compatibility |
 | --- | --- | --- | --- |
 | Task journal (`user_version` 4) | `robot_tasks` | itself; restored backups | Opens versions 0–4 and migrates them; never replays rows that may have been sent |
-| `/robot/tasks/*`, `/robot/capabilities` (`schema` 1) | `robot_tasks` | Fiber robot connector | Additive fields only; request IDs, defaults and budgets of navigate/explore are unchanged |
+| `/robot/tasks/v2/*`, `/robot/capabilities` | `robot_tasks` | Fiber robot connector | Schema 2 task requests and original task IDs for status and cancellation |
 | Observation store (`user_version` 1), documents and `/robot/observations/*` (`schema` 1) | `object_observations` | Fiber sighting importer, search evidence | IDs are content digests; a reused ID with other content is refused |
 | `robotmind.spacetime/1` | `spatial_memory` | Knowledge spacetime memory, search | Shared conventions in [spatial memory](spatial-memory.md) |
 | `lekiwi.object_map/1` (`/robot/objects/query`; tables of spatial database version 2) | `spatial_memory` | `robot_tasks` object targets; allow-listed for Fiber | `robot_tasks` refuses an answer under another schema; a version 1 database gains the tables on opening |

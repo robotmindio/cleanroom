@@ -41,10 +41,10 @@ from lekiwi_rmf.exploration import load_navigation_footprint, map_geometry, regi
 from lekiwi_rmf.exploration_owner_guard import owned_goal_id
 from lekiwi_rmf.latency_budget import LatencyBudget
 from lekiwi_rmf.srv import (
-    ApplyPerceptionProfile, CancelTask, GetTask, QuerySpatial, SetPerceptionQuery, SubmitTask, TaskApi,
+    ApplyPerceptionProfile, QuerySpatial, SetPerceptionQuery, TaskApi,
 )
 from lekiwi_rmf.perception_query import limits as query_limits
-from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, REFUSALS, TERMINAL, Refused, TaskJournal
+from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, REFUSALS, TASK_API_SCHEMA, TERMINAL, Refused, TaskJournal
 from lekiwi_rmf.navigation_pause import CODES as NAVIGATION_PAUSE_CODES, NavigationPause
 from lekiwi_rmf.navigation_targets import (
     DEFAULT_STANDOFF_M, MAX_STANDOFF_M, MIN_STANDOFF_M, NoStandoff, approach_pose,
@@ -88,8 +88,7 @@ SEARCH_LIMITS = ('max_duration_sec', 'max_travel_m')
 # it: the accepted stopping distance (config/safety_acceptance.yaml, 0.45 m) rounded up. A budget
 # no larger than this could only be canceled at once, so it is refused instead.
 TRAVEL_STOP_RESERVE_M = 0.5
-# Schema 1 is SubmitTask/GetTask/CancelTask; schema 2 is the TaskApi services below.
-API_SCHEMAS = (1, 2)
+TASK_PARAMETER_BYTES = 4096
 TASK_API = {name: f'/robot/tasks/v2/{name}'
             for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')}
 # The joint and base-command mapping a plan was made for; a different body is refused, never guessed.
@@ -335,11 +334,10 @@ def _search_effect(state, result):
 
 def _skill_advertisement(gateway):
     return {'effective_defaults': {'parameters': {}},
-            'skills': [{**skill, 'requires_schema': 1 if skill['effects']['reversibility'] == 'reversible' else 2}
-                       for skill in gateway._skills],
+            'skills': gateway._skills,
             # The implementation kinds the runner executes, so a client acquires only runnable skills.
             'implementation_kinds': list(KINDS),
-            'effects': {'per_skill': True, 'undeclared': UNDECLARED_EFFECTS}, 'requires_schema': 'per_skill'}
+            'effects': {'per_skill': True, 'undeclared': UNDECLARED_EFFECTS}}
 
 
 _NUMBER, _METRES = {'type': 'number'}, {'type': 'number', 'unit': 'm'}
@@ -545,8 +543,8 @@ def task_values(capability, text):
     """Keep untrusted commands finite, small and limited to what the capability's descriptor states."""
     if capability not in CAPABILITIES:
         raise Refused('invalid_request', 'unsupported capability', field='capability')
-    if len(text.encode()) > 4096:
-        raise Refused('invalid_request', 'parameters exceed 4096 bytes')
+    if len(text.encode()) > TASK_PARAMETER_BYTES:
+        raise Refused('invalid_request', f'parameters exceed {TASK_PARAMETER_BYTES} bytes')
     try:
         values = json.loads(text)
     except RecursionError as error:
@@ -707,9 +705,6 @@ class TaskGateway(Node):
                                          lambda message, users=users: self._status(message, users), latched)
             (self._action_clients[capability], self._result_clients[capability],
              self._cancel_clients[capability]) = clients[name]
-        self.create_service(SubmitTask, '/robot/tasks/submit', self._submit)
-        self.create_service(GetTask, '/robot/tasks/get', self._get)
-        self.create_service(CancelTask, '/robot/tasks/cancel', self._cancel)
         self.create_service(Trigger, '/robot/capabilities', self._capabilities)
         for name, handler in (('validate', self._api_validate), ('submit', self._api_submit),
                               ('status', self._api_status), ('events', self._api_events),
@@ -929,52 +924,43 @@ class TaskGateway(Node):
         return {**spec['schema'], 'properties': {name: {**item, **bounds.get(name, {})}
                                                  for name, item in spec['schema']['properties'].items()}}
 
-    def _admit(self, task_id, capability, parameters_json, request=None, dry_run=False):
-        """Every admission check for SubmitTask (no request) and the negotiated API, before any dispatch.
+    def _admit(self, request, *, dry_run=False):
+        """Validate a task before dispatch.
 
         Returns (row, summary): an existing row with no summary for an idempotent retry,
         no row for a dry run, or the newly admitted row.
         """
+        task_id, capability, values = self._envelope(request)
         if not isinstance(task_id, str) or not TASK_ID.match(task_id):
             raise Refused('invalid_request', 'task_id requires 1..128 ASCII letters, numbers, dots, hyphens or underscores')
-        try:
-            values = task_values(capability, parameters_json)
-        except Refused:
-            raise
-        except (ValueError, TypeError, OverflowError) as error:
-            raise Refused('invalid_request', str(error)) from error
-        parameters = json.dumps(values, sort_keys=True, allow_nan=False)
         spec = CAPABILITIES[capability]
+        check_object(spec['schema'], values)
+        parameters = json.dumps(values, sort_keys=True, allow_nan=False)
+        if len(parameters.encode()) > TASK_PARAMETER_BYTES:
+            raise Refused('invalid_request', f'parameters exceed {TASK_PARAMETER_BYTES} bytes')
         effects = self._effects(capability, values)
-        if request is None and effects['reversibility'] != 'reversible':
-            # Schema 1 reports an implementation that finished as succeeded; with effects
-            # that cannot be undone a client must see execution and effect separately.
-            raise Refused('schema_incompatible', f'{capability} has {effects["reversibility"]} effects; '
-                          'submit it through the task API schema 2')
-        compensates = (request or {}).get('compensates') or {}
+        compensates = request.get('compensates') or {}
         digest = hashlib.sha256(json.dumps(
             {'capability': capability, 'parameters': values, 'goal': request.get('goal'),
-             'compensates': compensates.get('task_id', '')}, sort_keys=True).encode()).hexdigest() if request else ''
+             'compensates': compensates.get('task_id', '')}, sort_keys=True).encode()).hexdigest()
         row = self._row(task_id)
         if row is not None:
-            same = (row['digest'] == digest if row['digest'] and digest
-                    else (row['capability'], row['parameters']) == (capability, parameters))
-            if not same:
-                raise Refused('identity_conflict', 'task_id already has different parameters', task_id=task_id)
+            if row['digest'] != digest:
+                raise Refused('identity_conflict',
+                              'task_id already has a different or unproven admission. Fetch its status.', task_id=task_id)
             # A retry after a lost reply returns what was admitted; it never sends a second goal.
             return row, None
         # The tracked limits and deadlines of this moment, exactly as the manifest states them.
         check_object(self._schema(capability), values, now=time.time())
         if not self._enabled[capability]:
             raise Refused('capability_unavailable', 'capability disabled by this deployment profile')
-        if request is not None and not self._authority.allows(request.get('owner', ''), capability):
-            raise Refused('authority_denied', f'{request.get("owner", "")} may not submit {capability}',
+        if not self._authority.allows(request['owner'], capability):
+            raise Refused('authority_denied', f'{request["owner"]} may not submit {capability}',
                           next_condition='use_owner')
         if 'check' in spec:
             spec['check'](self, values)
         resources = CAPABILITY_RESOURCES[capability]
-        if request is not None:
-            self._check_request(capability, request, resources, values)
+        self._check_request(capability, request, resources, values)
         self._journal.require_free(resources)
         if any(self._observed.values()) or self._children.busy():
             raise Refused('resource_busy', 'another ROS client has an active navigation, exploration, search, skill or arm goal',
@@ -992,17 +978,15 @@ class TaskGateway(Node):
                 raise Refused('precondition_failed', 'bounded navigation requires fresh odometry',
                               retryable=True, next_condition='wait_odometry')
             metadata['odometry_origin'] = {'epoch': meter['epoch'], 'meters': meter['meters']}
-        if request is not None:
-            metadata['request'] = {key: request[key] for key in
-                                   ('goal', 'body_profile', 'frame', 'units', 'authority') if key in request}
+        metadata['request'] = {key: request[key] for key in
+                               ('goal', 'body_profile', 'frame', 'units', 'authority') if key in request}
         summary = {'capability': capability, 'parameters': values, 'effective_parameters': effective,
                    'resources': list(resources), 'effects': effects, 'body_profile': BODY_PROFILE, 'digest': digest}
         if dry_run:
             return None, summary
         goal_id = bytes(owned_goal_id().uuid) if capability == 'navigate' else uuid.uuid4().bytes
         row = self._journal.admit(task_id, capability, parameters, goal_id, result={'_task': metadata},
-                                  resources=resources, owner=(request or {}).get('owner', ''),
-                                  api_schema=2 if request is not None else 1, digest=digest,
+                                  resources=resources, owner=request['owner'], digest=digest,
                                   compensates=compensates.get('task_id', ''))
         self._admitted_at[task_id] = time.monotonic()
         self._publish_resources()
@@ -1044,22 +1028,14 @@ class TaskGateway(Node):
             self._journal.fence(compensates['task_id'], compensates['generation'], request['owner'], reconciled=True)
             self._journal.compensation_step(compensates['task_id'], capability, values)
 
-    def _submit(self, request, response):
-        try:
-            row, _ = self._admit(request.task_id, request.capability, request.parameters_json)
-            response.accepted, response.state, response.detail = True, row['state'], row['detail']
-        except (ValueError, TypeError, OverflowError) as error:
-            response.accepted, response.state, response.detail = False, 'rejected', str(error)
-        return response
-
     def _api(self, handler):
-        """One negotiated wrapper: an unsupported schema or payload is refused, never reinterpreted."""
+        """Decode and validate one task API request."""
         def call(request, response):
-            response.schema = 2
+            response.schema = TASK_API_SCHEMA
             try:
-                if request.schema != 2:
-                    raise Refused('schema_incompatible', f'this service speaks schema 2; the gateway supports {list(API_SCHEMAS)}',
-                                  supported=list(API_SCHEMAS))
+                if request.schema != TASK_API_SCHEMA:
+                    raise Refused('schema_incompatible', f'this service requires schema {TASK_API_SCHEMA}',
+                                  supported=[TASK_API_SCHEMA])
                 if len(request.request_json.encode()) > 32768:
                     raise Refused('invalid_request', 'request exceeds 32768 bytes')
                 values = json.loads(request.request_json or '{}')
@@ -1108,14 +1084,14 @@ class TaskGateway(Node):
         resources = values.get('resources')
         if resources is not None and (not isinstance(resources, list) or not all(isinstance(r, str) for r in resources)):
             raise Refused('invalid_request', 'resources is a list of resource names')
-        return values.get('task_id'), values['capability'], json.dumps(parameters, allow_nan=False), values
+        return values.get('task_id'), values['capability'], parameters
 
     def _api_validate(self, values):
-        row, summary = self._admit(*self._envelope(values), dry_run=True)
+        row, summary = self._admit(values, dry_run=True)
         return {'valid': True, 'existing': self._view(row) if row is not None else None, 'request': summary}
 
     def _api_submit(self, values):
-        row, summary = self._admit(*self._envelope(values))
+        row, summary = self._admit(values)
         return {'admitted': summary is not None, 'existing': summary is None, 'task': self._view(row)}
 
     def _task_row(self, values):
@@ -1275,7 +1251,7 @@ class TaskGateway(Node):
             'execution': {'phase': phase, 'dispatched': bool(row['dispatched']), 'outcome': outcome},
             'cancel': receipt, 'stop': stop, 'effect': effect,
             # Only the authorized verifier can credit the goal; the robot never does.
-            'goal': {**request.get('goal', {}), 'verified': None, 'verifier': 'recuriant'},
+            'goal': {**(request.get('goal') or {}), 'verified': None, 'verifier': 'recuriant'},
             'effects': effects, 'compensation': compensation,
             'compensation_required': (terminal and bool(row['dispatched']) and state != 'succeeded'
                                       and not result.get('goal_rejected')
@@ -1304,27 +1280,6 @@ class TaskGateway(Node):
         if snapshot != self._resource_snapshot:
             self._resource_snapshot = snapshot
             self._resources.publish(String(data=json.dumps(snapshot, sort_keys=True)))
-
-    def _get(self, request, response):
-        row = self._row(request.task_id)
-        response.found = row is not None
-        if row is not None:
-            response.capability, response.state, response.detail, response.result_json = row['capability'], row['state'], row['detail'], row['result']
-        return response
-
-    def _cancel(self, request, response):
-        active = self._active()
-        identifier = request.task_id or (active[0]['id'] if active else '')
-        row = self._row(identifier)
-        if row is None:
-            response.detail = 'task not found'
-            return response
-        if row['state'] not in TERMINAL:
-            self._journal.request_cancel(identifier, requester='CancelTask')
-            self._update(identifier, 'canceling', 'cancellation requested; awaiting terminal ROS result')
-        row = self._row(identifier)
-        response.accepted, response.state, response.detail = True, row['state'], row['detail']
-        return response
 
     def _explore_defaults(self, message):
         try:
@@ -1382,7 +1337,6 @@ class TaskGateway(Node):
             'description': spec['description'], 'resources': list(CAPABILITY_RESOURCES[name]),
             'units': {key: item['unit'] for key, item in properties.items() if 'unit' in item},
             'frame': spec.get('frame'), 'effects': effects,
-            'requires_schema': 1 if effects and effects['reversibility'] == 'reversible' else 2,
             # What validation enforces, what the capability holds and needs, and how it can end.
             'schema': {**schema, 'resources': list(CAPABILITY_RESOURCES[name]), 'preconditions': preconditions,
                        'reason_codes': [*TERMINAL_CODES, *spec.get('reasons', ())]},
@@ -1407,14 +1361,13 @@ class TaskGateway(Node):
                              'paused': list(PAUSE_CODES), 'unknown': list(UNKNOWN_CODES)},
             'refusals': {code: {'retryable': retryable, 'next_condition': condition}
                          for code, (retryable, condition) in REFUSALS.items()},
-            'task_api': {'schemas': list(API_SCHEMAS), 'type': 'lekiwi_rmf/srv/TaskApi', 'services': TASK_API,
+            'task_api': {'schemas': [TASK_API_SCHEMA], 'type': 'lekiwi_rmf/srv/TaskApi', 'services': TASK_API,
                          'body_profile': self._body_profile(), 'journal_id': self._journal.journal_id,
                          'resources': self._journal.resource_state(), 'resource_topic': '/robot/resources',
                          'description': ('Schema 2 separates admission, execution, stop and effect evidence; '
                                          'grants a generation (fencing token) per owner; serializes tasks whose '
                                          'resources overlap; returns cancel receipts; and replays journal events '
-                                         'from a cursor. Capabilities with requires_schema 2 are refused through '
-                                         'SubmitTask.')},
+                                         'from a cursor.')},
             # Each observation record states its own `grounding` and `position`; the gateway sees neither.
             'observations': {'available': self._observation_status.service_is_ready(),
                              'schema': 1, 'grounding': 'per_observation',
@@ -1474,7 +1427,6 @@ class TaskGateway(Node):
                                        'only for the scene they were computed in.')},
             'examples': [{'capability': 'explore', 'parameters': {}},
                          {'capability': 'explore', 'parameters': {'revisit_known': True}}],
-            'services': {'submit': '/robot/tasks/submit', 'get': '/robot/tasks/get', 'cancel': '/robot/tasks/cancel'},
             'events': '/robot/tasks/events'})
         return response
 
