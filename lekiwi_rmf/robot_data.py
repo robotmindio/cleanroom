@@ -8,7 +8,7 @@ recovers its history but is reported as visual evidence unverified, never as int
 """
 
 import datetime
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 import hashlib
 import json
@@ -22,6 +22,7 @@ import yaml
 
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.task_journal import SCHEMA as JOURNAL_SCHEMA
+from lekiwi_rmf.task_journal import current_journal_id
 
 SCHEMA = 'lekiwi.robot_data_backup/1'
 CLASSES = ('transient_buffer', 'pinned_evidence', 'training_samples', 'model_artifacts')
@@ -164,9 +165,25 @@ def read_backup(directory):
                 or entry['size'] < 0 or not isinstance(entry.get('sha256'), str)):
             raise ValueError(f'{name} has an invalid backup file entry')
         path = directory / Path(entry['file']).name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != entry['size'] or digest(path) != entry['sha256']:
-            raise ValueError(f'{name} in the backup is missing or corrupt')
+        _verify_backup_file(name, entry, path)
     return manifest
+
+
+def _verify_backup_file(name, entry, path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != entry['size'] or digest(path) != entry['sha256']:
+        raise ValueError(f'{name} in the backup is missing or corrupt')
+
+
+def _verify_task_journal_snapshot(path):
+    try:
+        with closing(sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro&immutable=1', uri=True)) as database:
+            version = database.execute('PRAGMA user_version').fetchone()[0]
+            if version not in SUPPORTED_VERSIONS['task_journal']:
+                raise ValueError('unsupported task journal version in backup')
+            if version == JOURNAL_SCHEMA:
+                current_journal_id(database)
+    except sqlite3.DatabaseError as error:
+        raise ValueError('unreadable task journal in backup') from error
 
 
 def _restore_lock(path, cleanup):
@@ -201,15 +218,22 @@ def restore(directory, home, *, policy=None, stamp=None):
             for suffix in ('', '-wal', '-shm'):
                 if target.with_name(f'{target.name}.pre-restore-{stamp}{suffix}').exists():
                     raise ValueError(f'{name} pre-restore copy already exists')
-        kept = {}
+        staged = {}
         for name, entry in manifest['stores'].items():
             target = paths[name]
             target.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=target.parent, prefix=f'.{target.name}.restoring-', delete=False) as temporary:
                 staging = Path(temporary.name)
             cleanup.callback(staging.unlink, missing_ok=True)
-            shutil.copyfile(directory / Path(entry['file']).name, staging)
+            shutil.copyfile(directory / Path(entry['file']).name, staging, follow_symlinks=False)
             staging.chmod(0o600)
+            _verify_backup_file(name, entry, staging)
+            if name == 'task_journal':
+                _verify_task_journal_snapshot(staging)
+            staged[name] = staging
+        kept = {}
+        for name, staging in staged.items():
+            target = paths[name]
             if target.exists():
                 previous = target.with_name(f'{target.name}.pre-restore-{stamp}')
                 os.link(target, previous)
@@ -255,11 +279,13 @@ def verify(home, *, policy=None, domain=0, sim=False):
             try:
                 entry['integrity'] = database.execute('PRAGMA integrity_check').fetchone()[0]
                 entry['schema_version'] = database.execute('PRAGMA user_version').fetchone()[0]
+                if name == 'task_journal' and entry['schema_version'] == JOURNAL_SCHEMA:
+                    current_journal_id(database)
                 database.execute('REINDEX')
                 entry['indexes_rebuilt'] = True
                 if name == 'observations':
                     entry['evidence'] = _evidence(database)
-            except sqlite3.DatabaseError as error:
+            except (sqlite3.DatabaseError, RuntimeError) as error:
                 entry['integrity'] = f'unreadable: {error}'
             finally:
                 database.close()

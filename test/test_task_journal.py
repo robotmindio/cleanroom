@@ -17,13 +17,37 @@ def test_dispatch_proof_survives_restart(tmp_path):
     journal.admit('unsent', 'explore', '{}', bytes(16))
     journal.admit('attempted', 'explore', '{}', bytes(range(16)))
     journal.mark_dispatched('attempted')
+    events = journal.events_since(0)
     journal.close()
+    contents = path.read_bytes()
     recovered = TaskJournal(path)
     try:
         assert not recovered.row('unsent')['dispatched']
         assert recovered.row('attempted')['dispatched']
+        assert recovered.events_since(0) == events
     finally:
         recovered.close()
+    assert path.read_bytes() == contents
+
+
+@pytest.mark.parametrize('damage', (
+    "DELETE FROM meta WHERE key='journal_id'", 'DROP TABLE events', 'DROP TABLE tasks',
+    'DROP INDEX events_task', 'DROP INDEX tasks_goal_id', 'DROP INDEX tasks_active',
+    'ALTER TABLE tasks DROP COLUMN generation', 'ALTER TABLE events DROP COLUMN data',
+    'ALTER TABLE meta DROP COLUMN value',
+))
+def test_current_journal_refuses_incomplete_restore_without_repair(tmp_path, damage):
+    path = tmp_path / 'tasks.db'
+    journal = TaskJournal(path)
+    journal.admit('live', 'explore', '{}', bytes(16), resources=('base',))
+    journal.mark_dispatched('live')
+    journal.close()
+    with sqlite3.connect(path) as database:
+        database.execute(damage)
+    contents = path.read_bytes()
+    with pytest.raises(RuntimeError, match='incomplete task journal'):
+        TaskJournal(path).close()
+    assert path.read_bytes() == contents
 
 
 def test_migration_never_replays_old_rows(tmp_path):

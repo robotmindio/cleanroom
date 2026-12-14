@@ -144,7 +144,9 @@ The private SQLite journal defaults to `~/.ros/lekiwi_tasks.sqlite3`. Other ROS
 domains and simulated-time deployments use distinct journals. A process lock
 prevents competing gateways from owning one journal. A reconnect can query
 historical results. `task_journal.py` owns persistence and schema migration;
-`task_gateway.py` owns ROS admission, transport and observation. A dispatch
+`task_gateway.py` owns ROS admission, transport and observation. A schema-5
+journal opens with its existing layout and journal identity. Restore validates
+the staged journal before replacing installed stores. A dispatch
 marker commits before sending an action. After restart, proven-unsent tasks
 can be sent once or canceled without sending; attempted deliveries are observed
 without resubmission. Existing version-1 rows migrate conservatively as attempted

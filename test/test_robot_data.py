@@ -9,6 +9,7 @@ import sys
 import pytest
 import yaml
 
+from lekiwi_rmf import robot_data
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.object_observations import ObservationStore, observation
 from lekiwi_rmf.robot_data import CLASSES, SUPPORTED_VERSIONS, audit, backup, load_policy, read_backup, restore, store_paths, verify
@@ -142,6 +143,52 @@ def test_restore_keeps_replaced_files_and_refuses_corrupt_backups_or_running_nod
         read_backup(tmp_path / 'backup')
 
 
+def test_restore_refuses_an_incomplete_current_journal_before_replacement(tmp_path):
+    policy = load_policy()
+    source, target, archive = tmp_path / 'source', tmp_path / 'target', tmp_path / 'backup'
+    source_path = store_paths(policy, source, 0, False)['task_journal']
+    target_path = store_paths(policy, target, 0, False)['task_journal']
+    TaskJournal(source_path).close()
+    with sqlite3.connect(source_path) as database:
+        database.execute('DELETE FROM meta')
+    backup(source, archive, policy=policy)
+
+    journal = TaskJournal(target_path)
+    journal.admit('live', 'explore', '{}', bytes(16), resources=('base',))
+    journal.close()
+    contents = target_path.read_bytes()
+    with pytest.raises(RuntimeError, match='incomplete task journal'):
+        restore(archive, target, policy=policy)
+    assert target_path.read_bytes() == contents
+    assert not verify(source, policy=policy)['healthy']
+
+
+def test_restore_refuses_a_changed_snapshot_before_replacing_other_stores(tmp_path, monkeypatch):
+    policy = load_policy()
+    source, target, archive = tmp_path / 'source', tmp_path / 'target', tmp_path / 'backup'
+    for home, calibration in ((source, '{"arm": {"fixture": "source"}}'),
+                              (target, '{"arm": {"fixture": "target"}}')):
+        paths = store_paths(policy, home)
+        TaskJournal(paths['task_journal']).close()
+        paths['arm_calibration'].write_text(calibration)
+    manifest = backup(source, archive, policy=policy)
+    snapshot = archive / manifest['stores']['task_journal']['file']
+    installed = store_paths(policy, target)
+    before = {name: installed[name].read_bytes() for name in manifest['stores']}
+    copyfile = robot_data.shutil.copyfile
+
+    def change_source_before_copy(source_path, destination, **kwargs):
+        if source_path == snapshot:
+            with sqlite3.connect(source_path) as database:
+                database.execute('DELETE FROM meta')
+        return copyfile(source_path, destination, **kwargs)
+
+    monkeypatch.setattr(robot_data.shutil, 'copyfile', change_source_before_copy)
+    with pytest.raises(ValueError, match='task_journal in the backup is missing or corrupt'):
+        restore(archive, target, policy=policy)
+    assert {name: installed[name].read_bytes() for name in before} == before
+
+
 def test_audit_reports_class_data_beyond_its_mode(tmp_path):
     home = tmp_path / 'robot'
     paths, _ = populated(home)
@@ -241,13 +288,14 @@ def test_cli_backs_up_and_verifies_a_home(tmp_path):
 
 @pytest.mark.parametrize('name, owner', [('task_journal', TaskJournal), ('observations', ObservationStore)])
 def test_restored_schema_versions_are_judged_as_their_owner_would(tmp_path, name, owner):
-    """T-61: an older restored schema is opened and migrated by its owner; a newer one is refused, not guessed."""
+    """T-61: verify and open the current owner schema and refuse a future version."""
     home = tmp_path / 'robot'
     path = store_paths(load_policy(), home)[name]
     path.parent.mkdir(parents=True)
     newest = max(SUPPORTED_VERSIONS[name])
     for version, supported in ((newest, True), (newest + 1, False)):
         path.unlink(missing_ok=True)
+        owner(path).close()
         database = sqlite3.connect(path)
         database.execute(f'PRAGMA user_version={version}')
         database.close()
