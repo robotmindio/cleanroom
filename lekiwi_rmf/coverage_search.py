@@ -292,19 +292,22 @@ class QueryCoverage:
         self.resolution, self.origin = resolution, origin
         return not aligned
 
+    def producer_rejection(self, capture):
+        """A frame can answer only for its admitted recognizer, profile and query."""
+        if capture.model_sha256 not in self.models:
+            return 'other_model'
+        if capture.profile_revision != self.models[capture.model_sha256]:
+            return 'other_profile'
+        if capture.query_labels is not None and self.label not in capture.query_labels:
+            return 'other_query'
+        return None
+
     def add(self, capture, grid, geometry=None):
         """Integrate one capture; return its detections of this label."""
         self.counts['captures'] += 1
-        if capture.model_sha256 not in self.models:
-            # A frame from a recognizer whose catalogue lacks the label is silent about it, not negative.
-            self.counts['other_model'] += 1
-            return []
-        if capture.profile_revision != self.models[capture.model_sha256]:
-            self.counts['other_profile'] += 1
-            return []
-        if capture.query_labels is not None and self.label not in capture.query_labels:
-            # An open inference that was not asked for this label is equally silent about it.
-            self.counts['other_query'] += 1
+        reason = self.producer_rejection(capture)
+        if reason is not None:
+            self.counts[reason] += 1
             return []
         if geometry is None:
             self.counts['no_geometry'] += 1

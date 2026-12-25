@@ -218,15 +218,12 @@ def run(client, goal, timeout=60, feedback=None):
 
 
 def test_search_observes_outside_the_initial_view_and_reports_evidence(search_graph):
-    """A visible same-label decoy does not end the search for a blue target behind the base."""
+    """The label behind the robot is found by choosing new viewpoints."""
     peers, perception, explorer, client = search_graph
     peers.nav_mode = 'success'
-    perception.decoy = ('book', (0.7, 0.0))
     perception.target = ('book', (-1.2, 0.3))
-    wait(lambda: any(d.get('blue_fraction') == 0.1 for r in perception.records for d in r['detections']))
     stages = []
-    _, outcome = run(client, Search.Goal(query='Book', region_radius_m=1.8,
-                                         minimum_score=0.5, minimum_blue_fraction=0.35),
+    _, outcome = run(client, Search.Goal(query='Book', region_radius_m=1.8),
                      timeout=100, feedback=lambda message: stages.append(message.feedback.stage))
     result = outcome.result
     assert outcome.status == GoalStatus.STATUS_SUCCEEDED, result.message
@@ -234,8 +231,6 @@ def test_search_observes_outside_the_initial_view_and_reports_evidence(search_gr
     assert result.evidence_ids and peers.nav_count >= 1
     report = json.loads(result.report_json)
     assert report['found']['evidence_ids'] == list(result.evidence_ids)
-    assert report['query']['minimum_blue_fraction'] == 0.35
-    assert report['found']['observations'][0]['detections'][0]['blue_fraction'] == 0.8
     assert report['perception']['label_supported']
     assert report['negative_evidence']['model_sha256s'] == [MODEL]
     assert report['negative_evidence']['observation_count'] > 0
@@ -246,6 +241,26 @@ def test_search_observes_outside_the_initial_view_and_reports_evidence(search_gr
     stages = explorer._budget.summary()['stages']
     # A drive interrupted by evidence has no completed execution sample.
     assert stages['planning']['count'] >= 1 and stages['execution']['count'] <= peers.nav_count
+
+
+def test_search_passes_a_same_label_decoy_before_a_blue_candidate(search_graph):
+    peers, perception, _, client = search_graph
+    peers.nav_mode = 'success'
+    perception.decoy = ('cup', (0.7, 0.0))
+    wait(lambda: perception.records and any(d.get('blue_fraction') == 0.1 for d in
+                                             perception.records[-1]['detections']))
+    handle = response(client.send_goal_async(Search.Goal(query='cup', region_radius_m=1.8,
+                                           minimum_score=0.5, minimum_blue_fraction=0.35)))
+    assert handle.accepted
+    wait(lambda: peers.nav_count and not peers.nav_active, timeout=45)
+    # Supply a visible blue cup at the native viewpoint the robot just chose.
+    x, y = peers.position
+    perception.target = ('cup', (x + 0.7 * math.cos(peers.yaw), y + 0.7 * math.sin(peers.yaw)))
+    result = response(handle.get_result_async(), timeout=40).result
+    assert result.complete and result.found
+    report = json.loads(result.report_json)
+    assert report['query']['minimum_blue_fraction'] == 0.35
+    assert report['found']['observations'][0]['detections'][0]['blue_fraction'] == 0.8
 
 
 def test_absent_label_ends_at_stated_coverage_without_claiming_absence(search_graph):

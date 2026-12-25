@@ -1024,19 +1024,20 @@ class RobotExplorer(Node):
 
         def serving():
             """Stand still until a new frame can speak for the label; otherwise return why none could."""
-            coverage = before = None
+            counts = dict.fromkeys(session.coverage.counts, 0)
             until = time.monotonic() + config["search_dwell_sec"]
             while time.monotonic() < until:
                 waiting()
-                integrate()
-                if session.coverage is not coverage:
-                    # Also after a reprojection, which rebuilds the counts from the whole log.
-                    coverage, before = session.coverage, dict(session.coverage.counts)
-                new = {name: value - before[name] for name, value in coverage.counts.items()}
-                if new["captures"] > new["other_model"] + new["other_profile"] + new["other_query"]:
-                    return None
+                for _, capture in integrate():
+                    if capture.stamp < session.started:
+                        continue  # A buffered frame can inform coverage, but cannot prove current service.
+                    reason = session.coverage.producer_rejection(capture)
+                    if reason is None:
+                        return None
+                    counts['captures'] += 1
+                    counts[reason] += 1
                 time.sleep(0.05)
-            return unproductive_cause(new)
+            return unproductive_cause(counts)
 
         def check():
             current = self._checkpoint(goal, deadline, center, radius, mapping_quota=False)
@@ -1100,9 +1101,9 @@ class RobotExplorer(Node):
                 raise SearchEnded("incapable", "no fresh perception observations; the instrument is not observing")
             integrate()  # Retained captures: recent evidence of absence and prior sightings shape the first plan.
             cause = serving()
-            if cause in NO_INSTRUMENT:
-                # For example only the closed-vocabulary fallback serves; no viewpoint changes that.
-                raise SearchEnded("incapable", f"{NO_INSTRUMENT[cause]} while the robot stood still; it did not move",
+            if cause is not None:
+                detail = NO_INSTRUMENT.get(cause, "no fresh observation arrived for the search")
+                raise SearchEnded("incapable", f"{detail} while the robot stood still; it did not move",
                                   INCAPABLE_CODES.get(cause))
             while True:
                 try:

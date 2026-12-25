@@ -48,9 +48,10 @@ client sets the detector's query first or restores it afterwards.
   the label again while the reservation is still held, and restores the default.
 - The search stands still until the published profile confirms the label
   (`searching: awaiting the perception query`, at most `service_timeout_sec`), and
-  then until a new frame that can speak for the label arrives (at most
-  `search_dwell_sec`). Frames from before the change ran under another query and
-  count as `ignored_other_query`; they are never evidence for this label.
+  then until a frame captured after the search began can speak for the label
+  (at most `search_dwell_sec`). Buffered views can contribute to coverage when
+  they match the admitted query, profile and model. Starting motion requires a
+  fresh frame from a recognizer that can answer the current query.
 
 A search that cannot get an instrument ends `incapable` before any motion, with
 the cause in `report_json.cause` and as the task's `reason_code`:
