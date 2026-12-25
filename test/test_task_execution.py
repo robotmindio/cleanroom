@@ -33,7 +33,7 @@ import yaml
 
 from lekiwi_rmf.action import Explore, RunSkill
 from lekiwi_rmf.exploration_owner_guard import ExplorationOwnerGuard
-from lekiwi_rmf import object_map
+from lekiwi_rmf import object_map, robot_data
 from lekiwi_rmf.object_detector import ObjectDetector
 from lekiwi_rmf.perception_query import make_query
 from lekiwi_rmf.spatial_memory_node import SpatialMemory
@@ -121,7 +121,8 @@ class Robot:
         wait(lambda: all(client.service_is_ready() for client in self.api_clients.values()))
 
     def stop_gateway(self):
-        release_graph(executor=self.gateway_executor, thread=self.gateway_thread, nodes=(self.gateway,))
+        gateway, self.gateway = self.gateway, None
+        release_graph(executor=self.gateway_executor, thread=self.gateway_thread, nodes=(gateway,))
 
     def restart(self):
         self.stop_gateway()
@@ -133,9 +134,10 @@ class Robot:
         try:
             release_graph(executor=self.gateway_executor, thread=self.gateway_thread)
         finally:
-            release_graph(executor=self.executor, thread=self.thread,
-                          nodes=(self.gateway, self.client, self.peers, self.guard, *self.extra_nodes),
-                          context=self.context)
+            nodes = (self.client, self.peers, self.guard, *self.extra_nodes)
+            if self.gateway is not None:
+                nodes = (self.gateway, *nodes)
+            release_graph(executor=self.executor, thread=self.thread, nodes=nodes, context=self.context)
 
     def call(self, client, request):
         future = client.call_async(request)
@@ -435,7 +437,7 @@ def test_restored_task_from_opening_gateway_remains_readable_and_stoppable(robot
 
 
 @pytest.fixture
-def restored_before_cancel_receipts(robot):
+def restored_before_cancel_receipts(robot, tmp_path):
     deadline = robot.submit('deadline', 'navigate', {'x': 1, 'y': 0, 'deadline_unix_sec': time.time() + 2})
     assert deadline.ok, deadline.detail
     wait(lambda: len(robot.peers.completed) == 1 and robot.status('deadline')['stop'] == 'confirmed')
@@ -448,16 +450,19 @@ def restored_before_cancel_receipts(robot):
     original_goals = robot.peers.received.copy()
 
     robot.stop_gateway()
-    try:
-        with sqlite3.connect(robot.path) as database:
-            for column in SCHEMA_5_COLUMNS:
-                database.execute(f'ALTER TABLE tasks DROP COLUMN {column}')
-            database.execute('DROP TABLE events')
-            database.execute('DROP TABLE meta')
-            database.execute('PRAGMA user_version=4')
-            database.execute("UPDATE tasks SET cancel_requested=1, state='canceling' WHERE id='task-1'")
-    finally:
-        robot.start_gateway()
+    with sqlite3.connect(robot.path) as database:
+        for column in SCHEMA_5_COLUMNS:
+            database.execute(f'ALTER TABLE tasks DROP COLUMN {column}')
+        database.execute('DROP TABLE events')
+        database.execute('DROP TABLE meta')
+        database.execute('PRAGMA user_version=4')
+        database.execute("UPDATE tasks SET cancel_requested=1, state='canceling' WHERE id='task-1'")
+    policy = robot_data.load_policy()
+    policy['stores']['task_journal']['path'] = 'tasks.sqlite3'
+    backup = tmp_path / 'historical-backup'
+    robot_data.backup(tmp_path, backup, policy=policy)
+    assert robot_data.restore(backup, tmp_path, policy=policy)['verification']['healthy']
+    robot.start_gateway()
 
     return robot, original_goals
 

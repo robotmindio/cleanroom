@@ -138,7 +138,6 @@ def test_gateway_denies_explore_to_a_production_owner(tmp_path):
     from rclpy.context import Context
     from rclpy.parameter import Parameter
 
-    from lekiwi_rmf.task_gateway import TaskGateway
 
     context = Context()
     rclpy.init(context=context)

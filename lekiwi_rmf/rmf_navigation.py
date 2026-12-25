@@ -8,13 +8,17 @@ traffic management.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from pathlib import Path
+import re
 import time
 from typing import Any
 
 import yaml
+
+from lekiwi_rmf.task_journal import TERMINAL
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +26,7 @@ EXACT_M = 1e-6
 DEFAULT_SUBMIT = '/submit_task'
 DEFAULT_CANCEL = '/cancel_task'
 DEFAULT_SUMMARY = '/task_summary'
+RMF_EXECUTOR_PREFIX = 'rmf:'
 
 
 def load_waypoints(path: str | Path | None) -> dict[str, tuple[float, float]]:
@@ -108,7 +113,7 @@ class RmfNavigation:
             return None
         return future.result()
 
-    def submit(self, waypoint: str, requester: str) -> tuple[bool, str, str]:
+    def submit(self, waypoint: str, requester: str) -> tuple[bool | None, str, str]:
         if not self.available():
             return False, '', 'RMF dispatcher unavailable'
         from rmf_task_msgs.msg import Station, TaskDescription, TaskType
@@ -117,31 +122,121 @@ class RmfNavigation:
         description.task_type.type = TaskType.TYPE_STATION
         description.station = Station(place_name=waypoint)
         request = self._submit_client.srv_type.Request(requester=requester, description=description)
-        response = self._call(self._submit_client, request)
+        try:
+            response = self._call(self._submit_client, request)
+        except RuntimeError as error:
+            logger.warning(f'RMF submission unconfirmed: {error}')
+            return None, '', 'RMF dispatcher transport failed'
         if response is None:
-            return False, '', 'RMF dispatcher did not answer'
+            return None, '', 'RMF dispatcher did not answer; execution may still be active'
         if not response.success:
             return False, '', response.message or 'RMF refused the task'
-        self._states[response.task_id] = self._TaskSummary.STATE_QUEUED
         return True, response.task_id, response.message or ''
 
     def cancel(self, task_id: str, requester: str) -> bool:
         if self._cancel_client is None or not self._cancel_client.service_is_ready():
             return False
         request = self._cancel_client.srv_type.Request(requester=requester, task_id=task_id)
-        response = self._call(self._cancel_client, request)
+        try:
+            response = self._call(self._cancel_client, request)
+        except RuntimeError as error:
+            logger.warning(f'RMF cancel request unconfirmed for task {task_id}: {error}')
+            return False
         return bool(response is not None and response.success)
 
     def state(self, task_id: str) -> str | None:
-        return self._terminal.get(self._states.get(task_id))
+        state = self._states.get(task_id)
+        if state is None:
+            return None
+        if state in self._terminal:
+            return self._terminal[state]
+        if state == self._TaskSummary.STATE_ACTIVE:
+            return 'running'
+        if state in (self._TaskSummary.STATE_PENDING, self._TaskSummary.STATE_QUEUED):
+            return 'queued'
+        return None
 
     def drop(self, task_id: str) -> None:
         self._states.pop(task_id, None)
 
     def _summary(self, message: Any) -> None:
-        task_id = message.task_profile.task_id
-        if task_id:
+        task_id = message.task_profile.task_id or message.task_id
+        if task_id and self._states.get(task_id) not in self._terminal:
             self._states[task_id] = int(message.state)
 
 
-__all__ = ['RmfNavigation', 'load_waypoints', 'name_for_pose']
+class RmfTaskExecutor:
+    """Advance delegated journal entries using RMF receipts, including after a restart."""
+
+    def __init__(self, journal, update, waypoints):
+        self._journal = journal
+        self._update = update
+        self._waypoints = waypoints
+        self._cancel_retry: dict[str, float] = {}
+
+    @staticmethod
+    def owns(row, configured):
+        server = row['server_id']
+        if server.startswith(RMF_EXECUTOR_PREFIX):
+            return True
+        backend = json.loads(row['result']).get('_task', {}).get('navigation_backend')
+        if backend is not None:
+            return backend == 'rmf'
+        if row['dispatched']:
+            # Older releases stored bare RMF task names and hexadecimal DDS server GIDs.
+            return bool(server and not re.fullmatch('[0-9a-f]+', server))
+        return configured
+
+    def _dispatch(self, row, rmf):
+        identifier = row['id']
+        effective = json.loads(row['result']).get('_task', {}).get('effective_parameters') or {}
+        waypoint = effective.get('waypoint')
+        if not waypoint:
+            waypoint = name_for_pose(self._waypoints, effective.get('x', 0.0), effective.get('y', 0.0))
+        if not waypoint or rmf is None or not rmf.available():
+            self._update(identifier, 'failed', 'RMF dispatcher or waypoint unavailable before submission',
+                         code='executor_error')
+            return False
+        # The dispatcher assigns the ID in its reply. A lost response may still have started a task.
+        self._journal.mark_dispatched(identifier, RMF_EXECUTOR_PREFIX)
+        ok, rmf_task, detail = rmf.submit(waypoint, row['owner'] or 'task_api')
+        if ok is False:
+            self._update(identifier, 'failed', detail or 'RMF refused the task', code='executor_error')
+        elif ok is None or not rmf_task:
+            self._update(identifier, 'unknown', detail or 'RMF submission has no confirmed task ID',
+                         code='acceptance_unconfirmed')
+        else:
+            self._journal.record_executor_id(identifier, RMF_EXECUTOR_PREFIX + rmf_task)
+            self._update(identifier, 'running', f'RMF station task {rmf_task}')
+            return True
+        return False
+
+    def advance(self, row, now, rmf, enabled):
+        """Return whether execution was observed, and release resources only on terminal proof."""
+        identifier = row['id']
+        if not row['dispatched']:
+            if row['cancel_requested']:
+                self._update(identifier, 'canceled', 'canceled before RMF submission', code='canceled_before_dispatch')
+            elif not enabled:
+                self._update(identifier, 'failed', 'navigation disabled before RMF submission', code='capability_disabled')
+            else:
+                return self._dispatch(row, rmf)
+            return False
+        rmf_task = row['server_id'].removeprefix(RMF_EXECUTOR_PREFIX)
+        if rmf is None or not rmf_task:
+            detail = ('RMF task ID unknown; execution may still be active' if not rmf_task
+                      else 'RMF dispatcher unavailable; termination unconfirmed')
+            self._update(identifier, 'unknown', detail, code='result_unconfirmed')
+            return False
+        state = rmf.state(rmf_task)
+        if state in TERMINAL:
+            self._update(identifier, state, f'RMF task {rmf_task} {state}', result={'rmf_task_id': rmf_task})
+            rmf.drop(rmf_task)
+            self._cancel_retry.pop(identifier, None)
+        elif row['cancel_requested'] and now >= self._cancel_retry.get(identifier, 0):
+            accepted = rmf.cancel(rmf_task, 'task_api')
+            self._cancel_retry[identifier] = math.inf if accepted else now + 1.0
+        return state is not None and state not in TERMINAL
+
+
+__all__ = ['RmfNavigation', 'RmfTaskExecutor', 'load_waypoints', 'name_for_pose']

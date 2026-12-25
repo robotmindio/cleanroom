@@ -13,7 +13,6 @@ startup, so a typo cannot silently widen authority.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import yaml
 

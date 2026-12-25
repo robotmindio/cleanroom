@@ -290,6 +290,11 @@ class TaskJournal:
             self._db.execute('UPDATE tasks SET dispatched=1,server_id=? WHERE id=?', (server_id, identifier))
             self._event(self.row(identifier), 'dispatched', {'server_id': server_id})
 
+    def record_executor_id(self, identifier, server_id):
+        with self._db:
+            self._db.execute('UPDATE tasks SET server_id=? WHERE id=?', (server_id, identifier))
+            self._event(self.row(identifier), 'executor_identified', {'server_id': server_id})
+
     def navigation_budget(self, identifier, remaining):
         with self._db:
             self._db.execute('UPDATE tasks SET remaining_sec=? WHERE id=?', (max(0.0, remaining), identifier))

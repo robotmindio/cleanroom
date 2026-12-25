@@ -196,12 +196,13 @@ def system(tmp_path):
         assert reply.ok or reply.error == 'not_found'
         return reply.data if reply.ok else None
 
-    def restart(allow_navigation=True):
+    def restart(allow_navigation=True, rmf=None):
         nonlocal gateway, gateway_executor, gateway_thread
         stop_gateway()
         gateway.destroy_node()
         gateway = TaskGateway(context=context, parameter_overrides=[
             Parameter('database_path', value=path), Parameter('allow_navigation', value=allow_navigation)])
+        gateway._rmf = rmf
         peers.gateway = gateway
         gateway_executor = SingleThreadedExecutor(context=context)
         gateway_executor.add_node(gateway)
@@ -1067,7 +1068,7 @@ def test_invalid_search_defaults_are_not_advertised(system, text):
 
 def test_capture_saves_a_fresh_frame_without_moving(system, tmp_path):
     peers, start, status, stop, _ = system
-    peers.gateway._capture_directory = tmp_path / 'captures'
+    peers.gateway._capture.directory = tmp_path / 'captures'
     image = Image()
     image.header.stamp = peers.get_clock().now().to_msg()
     image.header.frame_id = 'camera'
@@ -1077,7 +1078,7 @@ def test_capture_saves_a_fresh_frame_without_moving(system, tmp_path):
     for _ in range(10):
         peers.camera_pub.publish(image)
         time.sleep(0.05)
-    wait(lambda: peers.gateway._frames.get('front') is not None)
+    wait(lambda: peers.gateway._capture.fresh('front', 2) is not None)
 
     assert start(capability='capture', parameters='{}').ok
     wait(lambda: status()['state'] in ('succeeded', 'failed'))
@@ -1090,36 +1091,58 @@ def test_capture_saves_a_fresh_frame_without_moving(system, tmp_path):
     assert not peers.received, 'capture must not send a navigation goal'
 
 
+@pytest.mark.parametrize('offset', [-60, 60])
+def test_capture_refuses_newly_received_frames_with_invalid_source_age(system, tmp_path, offset):
+    peers, start, _, _, _ = system
+    peers.gateway._capture.directory = tmp_path / 'captures'
+    image = Image()
+    image.header.stamp = peers.get_clock().now().to_msg()
+    image.header.stamp.sec += offset
+    image.height, image.width, image.encoding, image.step = 1, 1, 'rgb8', 3
+    image.data = bytes([255, 0, 0])
+    wait(lambda: peers.camera_pub.get_subscription_count() > 0)
+    peers.camera_pub.publish(image)
+    wait(lambda: 'front' in peers.gateway._capture._frames)
+
+    refusal = start(capability='capture', parameters='{"max_age_sec":2}')
+    assert not refusal.ok and refusal.error == 'precondition_failed'
+    assert not peers.gateway._capture.directory.exists()
+
+
+class FakeRmf:
+    def __init__(self):
+        self.submits = []
+        self.states = {}
+        self.cancels = []
+        self.answer = True
+        self.accept_cancel = True
+
+    def available(self):
+        return True
+
+    def submit(self, waypoint, requester):
+        self.submits.append((waypoint, requester))
+        task = f'rmf-{len(self.submits)}'
+        self.states[task] = 'running'
+        if self.answer is None:
+            return None, '', 'reply lost'
+        return True, task, ''
+
+    def cancel(self, task, requester):
+        self.cancels.append((task, requester))
+        return self.accept_cancel
+
+    def state(self, task):
+        return self.states.get(task)
+
+    def drop(self, task):
+        self.states.pop(task, None)
+
+
 def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
-    peers, start, status, stop, _ = system
-
-    class FakeRmf:
-        def __init__(self):
-            self.submits = []
-            self.states = {}
-
-        def available(self):
-            return True
-
-        def submit(self, waypoint, requester):
-            self.submits.append((waypoint, requester))
-            task = f'rmf-{len(self.submits)}'
-            self.states[task] = 'running'
-            return True, task, ''
-
-        def cancel(self, task, requester):
-            self.states[task] = 'canceled'
-            return True
-
-        def state(self, task):
-            return self.states.get(task)
-
-        def drop(self, task):
-            self.states.pop(task, None)
-
+    peers, start, status, _, _ = system
     rmf = FakeRmf()
-    peers.gateway._rmf = rmf
-    peers.gateway._enabled['navigate'] = True
+    peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
 
     # RMF owns the route, so a budget this gateway cannot measure is refused.
     bounded = start(capability='navigate', parameters='{"x":0.0,"y":0.0,"max_travel_m":5}')
@@ -1132,7 +1155,49 @@ def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
 
     rmf.states['rmf-1'] = 'succeeded'
     wait(lambda: status()['state'] == 'succeeded')
+    assert status()['effect']['source'] == 'rmf'
     assert not rmf.states.get('rmf-1')
+
+
+def test_rmf_cancel_retries_and_waits_for_terminal_proof_after_restart(system):
+    peers, start, status, stop, restart = system
+    rmf = FakeRmf()
+    rmf.accept_cancel = False
+    peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
+    assert start(capability='navigate', parameters='{"waypoint":"bench"}').ok
+    wait(lambda: status()['state'] == 'running')
+    assert stop()['stop'] == 'stopping'
+    wait(lambda: len(rmf.cancels) >= 2)
+    assert status()['state'] == 'canceling'
+    assert status()['holding_resources']
+
+    rmf.accept_cancel = True
+    previous = len(rmf.cancels)
+    restart(rmf=rmf)
+    wait(lambda: len(rmf.cancels) > previous)
+    assert status()['stop'] != 'confirmed'
+    assert len(rmf.submits) == 1
+    assert rmf.cancels[-1][0] == 'rmf-1'
+
+    rmf.states['rmf-1'] = 'canceled'
+    wait(lambda: status()['state'] == 'canceled')
+    assert status()['stop'] == 'confirmed'
+    assert not status()['holding_resources']
+
+
+def test_rmf_missing_submit_reply_holds_resources_and_never_resubmits(system):
+    peers, start, status, stop, restart = system
+    rmf = FakeRmf()
+    rmf.answer = None
+    peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
+    assert start(capability='navigate', parameters='{"waypoint":"bench"}').ok
+    wait(lambda: status()['state'] == 'unknown')
+    restart(rmf=rmf)
+    assert stop()['accepted']
+    wait(lambda: status()['stop'] == 'uncertain')
+    assert status()['holding_resources']
+    assert len(rmf.submits) == 1
+    assert not rmf.cancels
 
 
 def test_arm_goals_plan_at_conservative_scaling():

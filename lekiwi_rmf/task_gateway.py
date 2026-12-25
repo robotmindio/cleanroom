@@ -9,7 +9,6 @@ import re
 from queue import Empty, SimpleQueue
 import time
 import uuid
-from typing import Any
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
@@ -27,7 +26,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rosidl_runtime_py.convert import message_to_ordereddict
-from sensor_msgs.msg import Image, JointState
+from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -44,6 +43,7 @@ from lekiwi_rmf.srv import (
     ApplyPerceptionProfile, QuerySpatial, SetPerceptionQuery, TaskApi,
 )
 from lekiwi_rmf.perception_query import limits as query_limits
+from lekiwi_rmf.task_capture import CAMERAS as CAPTURE_CAMERAS, TaskCapture
 from lekiwi_rmf.task_journal import (
     CANCEL_REASONS, CAPABILITY_RESOURCES, REFUSALS, TASK_API_SCHEMA, TERMINAL, Refused, TaskJournal,
 )
@@ -53,7 +53,7 @@ from lekiwi_rmf.navigation_targets import (
 )
 from lekiwi_rmf.navigation_observer import NavigationObserver, server_instance
 from lekiwi_rmf.navigation_distance import NavigationDistance
-from lekiwi_rmf.rmf_navigation import RmfNavigation, load_waypoints, name_for_pose
+from lekiwi_rmf.rmf_navigation import RmfNavigation, RmfTaskExecutor, load_waypoints, name_for_pose
 from lekiwi_rmf.map_bundle import validate_map_bundle
 from lekiwi_rmf.motion_constraints import (
     GRIPPER_GROUP, GRIPPER_JOINT, GROUP, MAX_CONSTRAINTS, MAX_REGION_M, MAX_TIME_SEC as MOTION_MAX_TIME_SEC,
@@ -396,7 +396,8 @@ CAPABILITIES = {
         'goal': _navigate_goal, 'effective': _navigate_effective,
         'check': lambda gateway, values: gateway._check_navigation(values),
         'effects': {'reversibility': 'reversible', 'compensation': 'Navigate back to the starting pose.'},
-        'effect': lambda state, _result: {'kind': 'pose_reached', 'source': 'nav2'} if state == 'succeeded' else None,
+        'effect': lambda state, result: {'kind': 'pose_reached', 'source': 'rmf' if 'rmf_task_id' in result else 'nav2'}
+        if state == 'succeeded' else None,
         'reasons': ('budget_exhausted',),
         'advertise': lambda gateway: {'effective_defaults': {'yaw': 0.0, 'max_duration_sec': gateway._timeout},
                                       'targets': gateway.target_kinds()},
@@ -528,13 +529,13 @@ CAPABILITIES = {
         # the perception query so a production record is never taken mid-manoeuvre.
         'native': True, 'switch': ('allow_capture', True),
         'schema': {'properties': {
-            'camera': {'type': 'string', 'enum': ['front', 'wrist'], 'default': 'front'},
+            'camera': {'type': 'string', 'enum': list(CAPTURE_CAMERAS), 'default': 'front'},
             'label': {'type': 'string', 'pattern': '[A-Za-z0-9._-]{0,64}', 'default': ''},
             'max_age_sec': {'type': 'number', 'unit': 's', 'min': 0.1, 'max': 60.0, 'default': 2.0}}},
         'check': lambda gateway, values: gateway._check_capture(values),
         'effects': {'reversibility': 'reversible', 'compensation': 'Delete the artifact; no robot motion occurred.'},
         'advertise': lambda gateway: {'effective_defaults': {'camera': 'front', 'label': '', 'max_age_sec': 2.0},
-                                      'directory': str(gateway._capture_directory)},
+                                      'directory': str(gateway._capture.directory)},
         'description': 'Save one fresh image from a mounted camera to the capture directory and return its path, '
                        'sha256 and stamp. It never moves the base or arm; a stale frame is refused, never '
                        'returned as a new observation.'},
@@ -592,9 +593,6 @@ class TaskGateway(Node):
         self._base_authority = self.declare_parameter('base_authority', 'gateway').value
         if self._base_authority not in ('rmf', 'gateway'):
             raise ValueError("base_authority must be 'rmf' or 'gateway'")
-        if self._base_authority == 'rmf':
-            # RMF drives Nav2 itself; navigate remains admitted and is delegated.
-            self._enabled['navigate'] = True
         self._authority = AuthorityPolicy.load(
             self.declare_parameter('authority_policy_file',
                                    str(config_directory() / 'authority_policy.yaml')).value)
@@ -602,10 +600,8 @@ class TaskGateway(Node):
         self.declare_parameter('rmf_submit_service', '/submit_task')
         self.declare_parameter('rmf_cancel_service', '/cancel_task')
         self.declare_parameter('rmf_summary_topic', '/task_summary')
-        self._capture_directory = Path(
-            self.declare_parameter('capture_directory', str(Path.home() / '.ros/lekiwi/captures')).value
-        ).expanduser()
-        self._capture_topics = self._camera_topics()
+        self._capture = TaskCapture(self, self.declare_parameter(
+            'capture_directory', str(Path.home() / '.ros/lekiwi/captures')).value)
         # Empty selects config/robot_skills.yaml, as in the skill runner; set both or neither.
         self.declare_parameter('registry_file', '')
         self.declare_parameter('map_bundle', '')
@@ -629,10 +625,8 @@ class TaskGateway(Node):
             raise ValueError('navigation_timeout_sec must be positive and finite')
         self._journal = TaskJournal(self.get_parameter('database_path').value)
         self._waypoints = load_waypoints(self.get_parameter('nav_graph_file').value)
+        self._rmf_tasks = RmfTaskExecutor(self._journal, self._update, self._waypoints)
         self._rmf = None
-        self._rmf_active: dict[str, str] = {}
-        self._rmf_cancel_requested: set[str] = set()
-        self._frames: dict[str, tuple[float, int, Any]] = {}
         self._skill_effects = {skill['skill_id']: skill['effects'] for skill in self._skills}
         # Dispatched tasks observed live by this process; recovered ones stay uncertain until then.
         self._live = set()
@@ -671,10 +665,6 @@ class TaskGateway(Node):
             map_context = {'ready': True, 'map_id': hashlib.sha256(Path(bundle_path).read_bytes()).hexdigest(),
                            'epoch': uuid.uuid4().hex, 'started_at': self.get_clock().now().nanoseconds / 10**9}
         self._map_publisher.publish(String(data=json.dumps(map_context)))
-        # The newest frame per mounted camera backs the `capture` capability; the
-        # gateway keeps one image per topic, never a buffer.
-        for camera, topic in self._capture_topics.items():
-            self.create_subscription(Image, topic, lambda message, camera=camera: self._frame(camera, message), 1)
         # The measured arm pose backs a finished reach or gripper whose MoveIt result carries no
         # executed trajectory; the gateway keeps only the newest sample.
         self._measured = None
@@ -738,44 +728,18 @@ class TaskGateway(Node):
         self._diagnostics = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
         self.create_timer(1.0, self._health, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.create_timer(0.2, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
-        self.create_timer(0.5, self._poll_rmf, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def _health(self):
         message = DiagnosticArray(status=[self._budget.status()])
         message.header.stamp = self.get_clock().now().to_msg()
         self._diagnostics.publish(message)
 
-    def _camera_topics(self):
-        """Camera name -> image topic, from the same profile the detector uses."""
-        try:
-            document = yaml.safe_load((config_directory() / 'object_cameras.yaml').read_text())
-        except (OSError, yaml.YAMLError):
-            document = {}
-        topics = {}
-        for name in ('front', 'wrist'):
-            entry = (document or {}).get(name) or {}
-            topic = entry.get('image_topic')
-            topics[name] = topic if isinstance(topic, str) and topic else f'/camera/{name}/image_raw'
-        return topics
-
-    def _frame(self, camera, message):
-        stamp = message.header.stamp.sec + message.header.stamp.nanosec / 10**9
-        self._frames[camera] = (time.monotonic(), stamp, message)
-
     def _measured_joints(self, message):
         self._measured = (time.monotonic(), dict(zip(message.name, message.position)))
 
-    def _fresh_frame(self, camera, max_age_sec):
-        frame = self._frames.get(camera)
-        if frame is None or time.monotonic() - frame[0] > max_age_sec:
-            return None
-        return frame
-
     def _check_capture(self, values):
         camera = values.get('camera', 'front')
-        if camera not in self._capture_topics:
-            raise Refused('invalid_request', 'unknown camera', field='camera')
-        if self._fresh_frame(camera, values.get('max_age_sec', 2.0)) is None:
+        if self._capture.fresh(camera, values.get('max_age_sec', 2.0)) is None:
             raise Refused('precondition_failed', f'{camera} camera has no fresh frame',
                           retryable=True, next_condition='wait_camera', field='camera')
 
@@ -805,69 +769,19 @@ class TaskGateway(Node):
             raise Refused('capability_unavailable', 'RMF dispatcher unavailable',
                           retryable=True, next_condition='wait_fleet')
 
-    def _dispatch_rmf(self, row, now):
-        identifier = row['id']
-        effective = json.loads(row['result']).get('_task', {}).get('effective_parameters') or {}
-        waypoint = effective.get('waypoint')
-        if not waypoint:
-            waypoint = name_for_pose(self._waypoints, effective.get('x', 0.0), effective.get('y', 0.0))
-        if not waypoint:
-            self._update(identifier, 'failed', 'no RMF waypoint resolves this target', code='executor_error')
-            return
-        ok, rmf_task, detail = self._rmf.submit(waypoint, row['owner'] or 'task_api')
-        if not ok:
-            self._update(identifier, 'failed', detail or 'RMF refused the task', code='executor_error')
-            return
-        self._journal.mark_dispatched(identifier, rmf_task)
-        self._sent.add(identifier)
-        self._started[identifier] = now
-        self._rmf_active[identifier] = rmf_task
-        self._update(identifier, 'running', f'RMF station task {rmf_task}')
-        self._publish_resources()
-
-    def _poll_rmf(self):
-        if self._rmf is None:
-            return
-        for identifier, rmf_task in list(self._rmf_active.items()):
-            row = self._row(identifier)
-            if row is None or row['state'] in TERMINAL:
-                self._rmf_active.pop(identifier, None)
-                self._rmf_cancel_requested.discard(identifier)
-                self._rmf.drop(rmf_task)
-                continue
-            if row['state'] == 'canceling' and identifier not in self._rmf_cancel_requested:
-                self._rmf_cancel_requested.add(identifier)
-                self._rmf.cancel(rmf_task, 'task_api')
-            state = self._rmf.state(rmf_task)
-            if state in TERMINAL:
-                self._update(identifier, state, f'RMF task {rmf_task} {state}')
-                self._rmf_active.pop(identifier, None)
-                self._rmf_cancel_requested.discard(identifier)
-                self._rmf.drop(rmf_task)
-
-    def _execute_capture(self, row, now):
+    def _execute_capture(self, row):
         identifier, values = row['id'], json.loads(row['parameters'])
         camera = values.get('camera', 'front')
-        frame = self._fresh_frame(camera, values.get('max_age_sec', 2.0))
+        frame = self._capture.fresh(camera, values.get('max_age_sec', 2.0))
         if frame is None:
             self._update(identifier, 'failed', 'camera frame went stale before dispatch', code='incomplete')
             return
         try:
-            import cv2
-            from cv_bridge import CvBridge
-
-            image = CvBridge().imgmsg_to_cv2(frame[2], desired_encoding='bgr8')
-            self._capture_directory.mkdir(parents=True, exist_ok=True)
-            suffix = f'-{values["label"]}' if values.get('label') else ''
-            path = self._capture_directory / f'{identifier}{suffix}.jpg'
-            if not cv2.imwrite(str(path), image):
-                raise RuntimeError(f'could not write {path}')
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            result = self._capture.save(identifier, camera, values.get('label', ''), frame)
         except Exception as error:  # noqa: BLE001 - a failed artifact is a failed task
             self._update(identifier, 'failed', f'capture failed: {error}', code='executor_error')
             return
-        self._update(identifier, 'succeeded', f'captured {path.name}',
-                     result={'path': str(path), 'sha256': digest, 'stamp': frame[1], 'camera': camera})
+        self._update(identifier, 'succeeded', f"captured {Path(result['path']).name}", result=result)
 
     def _active(self):
         return self._journal.active()
@@ -974,6 +888,8 @@ class TaskGateway(Node):
                           retryable=True, next_condition='wait_capability_ready')
         effective = spec['effective'](self, values) if 'effective' in spec else None
         metadata = {'parameters': values, 'effective_parameters': effective}
+        if capability == 'navigate':
+            metadata['navigation_backend'] = 'rmf' if delegated else 'nav2'
         if capability == 'navigate' and 'max_travel_m' in values:
             meter = self._distance.status()
             if not meter['ready']:
@@ -1316,11 +1232,9 @@ class TaskGateway(Node):
         properties, effects = schema['properties'], spec['effects']
         preconditions = [
             {'condition': 'capability_enabled', 'switch': spec['switch'][0], 'satisfied': bool(self._enabled[name])}]
-        if spec.get('native'):
-            preconditions.append({'condition': 'camera_topics', 'satisfied': bool(self._capture_topics)})
-        elif name == 'navigate' and self._rmf is not None:
+        if name == 'navigate' and self._rmf is not None:
             preconditions.append({'condition': 'rmf_available', 'satisfied': self._rmf.available()})
-        else:
+        elif not spec.get('native'):
             preconditions.append({'condition': 'action_server_ready', 'action': spec['action'][0],
                                   'satisfied': self._action_clients[name].server_is_ready()})
         if name == 'skill':
@@ -1595,11 +1509,8 @@ class TaskGateway(Node):
             self._update(identifier, 'failed', 'capability disabled by this deployment profile before submission',
                          code='capability_disabled')
             return
-        if capability == 'navigate' and self._rmf is not None:
-            self._dispatch_rmf(row, now)
-            return
         if CAPABILITIES[capability].get('native'):
-            self._execute_capture(row, now)
+            self._execute_capture(row)
             return
         if any(self._observed.values()) or self._children.busy():
             return
@@ -1663,13 +1574,9 @@ class TaskGateway(Node):
         for row in self._active():
             identifier, capability = row['id'], row['capability']
             goal_id = UUID(uuid=list(row['goal_id']))
-            if capability == 'navigate' and self._rmf is not None:
-                # RMF owns this task: submit once, then let _poll_rmf follow the summary.
-                if row['cancel_requested']:
-                    self._update(identifier, 'canceled', 'canceled before RMF submission',
-                                 code='canceled_before_dispatch')
-                elif identifier not in self._sent:
-                    self._dispatch(row, now)
+            if capability == 'navigate' and self._rmf_tasks.owns(row, self._rmf is not None):
+                if self._rmf_tasks.advance(row, now, self._rmf, self._enabled[capability]):
+                    self._live.add(identifier)
                 continue
             if capability == 'navigate' and not row['cancel_requested']:
                 metadata = json.loads(row['result']).get('_task', {})
