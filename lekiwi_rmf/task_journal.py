@@ -17,6 +17,8 @@ import uuid
 
 TERMINAL = {'succeeded', 'canceled', 'failed'}
 SCHEMA = 5
+TASK_API_SCHEMA = 2
+CANCEL_REASONS = {1: 'requested', 2: 'deadline'}
 # Exclusive physical resources. Fixed cameras are read concurrently and are not
 # reserved; the wrist camera is aimed by the arm and so follows the arm.
 RESOURCES = ('base', 'arm', 'perception_query')
@@ -26,6 +28,18 @@ CAPABILITY_RESOURCES = {'navigate': ('base',), 'explore': ('base',),
                         'search': ('base', 'perception_query'), 'skill': ('arm', 'base'), 'reach': ('arm', 'base'),
                         'gripper': ('arm', 'base'), 'capture': ('base', 'perception_query')}
 EVENT_RETENTION = 10000
+_CURRENT_COLUMNS = (
+    ('tasks', ('id', 'capability', 'parameters', 'goal_id', 'state', 'detail', 'result', 'cancel_requested',
+               'dispatched', 'server_id', 'remaining_sec', 'navigation_stopped', 'pause_requested',
+               'owner', 'generation', 'reconciled_generation', 'resources', 'api_schema', 'digest',
+               'cancel_receipt', 'checkpoint', 'compensation', 'compensates')),
+    ('events', ('seq', 'task_id', 'kind', 'generation', 'at', 'data')),
+    ('meta', ('key', 'value')),
+)
+_CURRENT_LAYOUT = frozenset(
+    ('column', table, column) for table, columns in _CURRENT_COLUMNS for column in columns
+) | frozenset({('index', 'events', 'events_task'), ('index', 'tasks', 'tasks_goal_id'),
+               ('index', 'tasks', 'tasks_active')})
 # Per refusal code: whether the unchanged request can succeed later, and what must hold first.
 # A refusal may state a more specific pair; a client decides its recovery from these, never from text.
 REFUSALS = {
@@ -59,6 +73,61 @@ def _json(value):
     return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
+def current_journal_id(database):
+    """Read the identity of a complete current-format journal without repairing it."""
+    layout = {tuple(record) for record in database.execute("""
+        SELECT 'column', relations.name, columns.name
+        FROM sqlite_schema AS relations JOIN pragma_table_info(relations.name) AS columns
+        WHERE relations.type='table' AND relations.name IN ('meta', 'tasks', 'events')
+        UNION ALL
+        SELECT 'index', tbl_name, name FROM sqlite_schema
+        WHERE type='index' AND sql IS NOT NULL AND tbl_name IN ('tasks', 'events')
+    """)}
+    if not _CURRENT_LAYOUT <= layout:
+        raise RuntimeError('incomplete task journal')
+    record = database.execute("SELECT value FROM meta WHERE key='journal_id'").fetchone()
+    journal_id = record[0] if record else None
+    if not isinstance(journal_id, str) or not journal_id:
+        raise RuntimeError('incomplete task journal')
+    return journal_id
+
+
+def empty_journal(database: sqlite3.Connection) -> bool:
+    return database.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone() is None
+
+
+def seal_journal_layout(database: sqlite3.Connection) -> None:
+    """Record the journal identity and current layout inside the caller's transaction."""
+    database.execute('''CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL,
+        generation INTEGER NOT NULL, at REAL NOT NULL, data TEXT NOT NULL)''')
+    database.execute('CREATE INDEX IF NOT EXISTS events_task ON events(task_id, seq)')
+    database.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    database.execute("INSERT OR IGNORE INTO meta VALUES ('journal_id', ?)", (uuid.uuid4().hex,))
+    database.execute('CREATE INDEX IF NOT EXISTS tasks_goal_id ON tasks(goal_id)')
+    database.execute("CREATE INDEX IF NOT EXISTS tasks_active ON tasks(id) WHERE state NOT IN ('succeeded','canceled','failed')")
+    database.execute(f'PRAGMA user_version={SCHEMA}')
+
+
+def initialize_journal(database: sqlite3.Connection) -> None:
+    """Create a fresh journal using the current schema."""
+    with database:
+        database.execute('BEGIN')
+        database.execute(f'''CREATE TABLE tasks (
+            id TEXT PRIMARY KEY, capability TEXT NOT NULL, parameters TEXT NOT NULL,
+            goal_id BLOB NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL,
+            result TEXT NOT NULL DEFAULT '{{}}', cancel_requested INTEGER NOT NULL DEFAULT 0,
+            dispatched INTEGER NOT NULL DEFAULT 1, server_id TEXT NOT NULL DEFAULT '',
+            remaining_sec REAL, navigation_stopped INTEGER NOT NULL DEFAULT 0,
+            pause_requested INTEGER NOT NULL DEFAULT 0, owner TEXT NOT NULL DEFAULT '',
+            generation INTEGER NOT NULL DEFAULT 0, reconciled_generation INTEGER NOT NULL DEFAULT 0,
+            resources TEXT NOT NULL DEFAULT '[]', api_schema INTEGER NOT NULL DEFAULT {TASK_API_SCHEMA},
+            digest TEXT NOT NULL DEFAULT '', cancel_receipt TEXT NOT NULL DEFAULT '',
+            checkpoint TEXT NOT NULL DEFAULT '', compensation TEXT NOT NULL DEFAULT '',
+            compensates TEXT NOT NULL DEFAULT '')''')
+        seal_journal_layout(database)
+
+
 class TaskJournal:
     def __init__(self, path):
         path = Path(path).expanduser()
@@ -68,59 +137,18 @@ class TaskJournal:
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._db = sqlite3.connect(path, check_same_thread=False)
-            path.chmod(0o600)
             self._db.row_factory = sqlite3.Row
             version = self._db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in range(SCHEMA + 1):
-                raise RuntimeError('unsupported task journal version')
-            if 0 < version < SCHEMA:
-                # Earlier releases refuse a newer journal; keep a consistent copy so a rollback can restore it.
-                backup = sqlite3.connect(f'{path}.v{version}.bak')
-                try:
-                    self._db.backup(backup)
-                finally:
-                    backup.close()
-                Path(f'{path}.v{version}.bak').chmod(0o600)
-            with self._db:
-                self._db.execute('BEGIN')
-                self._db.execute('''CREATE TABLE IF NOT EXISTS tasks (
-                    id TEXT PRIMARY KEY, capability TEXT NOT NULL, parameters TEXT NOT NULL,
-                    goal_id BLOB NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL,
-                    result TEXT NOT NULL DEFAULT '{}', cancel_requested INTEGER NOT NULL DEFAULT 0)''')
-                if version < 2:
-                    # Old rows may already have been sent; never replay them after migration.
-                    self._db.execute('ALTER TABLE tasks ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 1')
-                if version < 3:
-                    self._db.execute("ALTER TABLE tasks ADD COLUMN server_id TEXT NOT NULL DEFAULT ''")
-                    self._db.execute('ALTER TABLE tasks ADD COLUMN remaining_sec REAL')
-                    self._db.execute('ALTER TABLE tasks ADD COLUMN navigation_stopped INTEGER NOT NULL DEFAULT 0')
-                if version < 4:
-                    self._db.execute('ALTER TABLE tasks ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0')
-                    if version == 3:
-                        self._db.execute("UPDATE tasks SET pause_requested=1 WHERE capability='navigate' AND dispatched=1 AND state='paused'")
-                if version < 5:
-                    for column in ("owner TEXT NOT NULL DEFAULT ''", 'generation INTEGER NOT NULL DEFAULT 0',
-                                   'reconciled_generation INTEGER NOT NULL DEFAULT 0',
-                                   "resources TEXT NOT NULL DEFAULT '[]'", 'api_schema INTEGER NOT NULL DEFAULT 1',
-                                   "digest TEXT NOT NULL DEFAULT ''", "cancel_receipt TEXT NOT NULL DEFAULT ''",
-                                   "checkpoint TEXT NOT NULL DEFAULT ''", "compensation TEXT NOT NULL DEFAULT ''",
-                                   "compensates TEXT NOT NULL DEFAULT ''"):
-                        self._db.execute(f'ALTER TABLE tasks ADD COLUMN {column}')
-                    # Older gateways admitted one task at a time; it keeps holding what it physically uses.
-                    for capability, names in CAPABILITY_RESOURCES.items():
-                        self._db.execute("""UPDATE tasks SET resources=? WHERE capability=?
-                            AND state NOT IN ('succeeded','canceled','failed')""", (_json(list(names)), capability))
-                self._db.execute('''CREATE TABLE IF NOT EXISTS events (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL,
-                    generation INTEGER NOT NULL, at REAL NOT NULL, data TEXT NOT NULL)''')
-                self._db.execute('CREATE INDEX IF NOT EXISTS events_task ON events(task_id, seq)')
-                self._db.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-                self._db.execute("INSERT OR IGNORE INTO meta VALUES ('journal_id', ?)", (uuid.uuid4().hex,))
-                self._db.execute('CREATE INDEX IF NOT EXISTS tasks_goal_id ON tasks(goal_id)')
-                self._db.execute("CREATE INDEX IF NOT EXISTS tasks_active ON tasks(id) WHERE state NOT IN ('succeeded','canceled','failed')")
-                self._db.execute(f'PRAGMA user_version={SCHEMA}')
-            # Cursors are only comparable within one journal; a replaced file is a new identity.
-            self.journal_id = self._db.execute("SELECT value FROM meta WHERE key='journal_id'").fetchone()[0]
+            fresh = version == 0 and empty_journal(self._db)
+            if not fresh and version != SCHEMA:
+                raise RuntimeError(
+                    f'unsupported task journal version {version}; prepare it through robot-data.py restore'
+                )
+            path.chmod(0o600)
+            if fresh:
+                initialize_journal(self._db)
+            # Retained cursors belong to the journal's persisted identity.
+            self.journal_id = current_journal_id(self._db)
         except BaseException:
             if hasattr(self, '_db'):
                 self._db.close()
@@ -199,7 +227,7 @@ class TaskJournal:
         return index
 
     def admit(self, identifier, capability, parameters, goal_id, result=None, *, resources=(),
-              owner='', api_schema=1, digest='', compensates=''):
+              owner='', digest='', compensates=''):
         with self._db:
             self._db.execute('BEGIN IMMEDIATE')
             self.require_free(resources)
@@ -210,7 +238,7 @@ class TaskJournal:
                  reconciled_generation,resources,api_schema,digest,compensates) VALUES (?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)''',
                 (identifier, capability, parameters, goal_id, 'starting', 'durably admitted; awaiting action acceptance',
                  json.dumps(result or {}, allow_nan=False), owner, generation, generation, _json(list(resources)),
-                 api_schema, digest, compensates))
+                 TASK_API_SCHEMA, digest, compensates))
             row = self.row(identifier)
             self._event(row, 'admitted', {'capability': capability, 'owner': owner, 'resources': list(resources),
                                           'state': row['state'], 'detail': row['detail']})
@@ -262,6 +290,11 @@ class TaskJournal:
             self._db.execute('UPDATE tasks SET dispatched=1,server_id=? WHERE id=?', (server_id, identifier))
             self._event(self.row(identifier), 'dispatched', {'server_id': server_id})
 
+    def record_executor_id(self, identifier, server_id):
+        with self._db:
+            self._db.execute('UPDATE tasks SET server_id=? WHERE id=?', (server_id, identifier))
+            self._event(self.row(identifier), 'executor_identified', {'server_id': server_id})
+
     def navigation_budget(self, identifier, remaining):
         with self._db:
             self._db.execute('UPDATE tasks SET remaining_sec=? WHERE id=?', (max(0.0, remaining), identifier))
@@ -292,7 +325,7 @@ class TaskJournal:
         with self._db:
             if receipt is None:
                 receipt = {'receipt_id': uuid.uuid4().hex, 'task_id': identifier, 'requested_at': time.time(),
-                           'reason': 'deadline' if reason == 2 else 'requested', 'requester': requester,
+                           'reason': CANCEL_REASONS[reason], 'requester': requester,
                            'generation': row['generation']}
                 self._db.execute('UPDATE tasks SET cancel_receipt=? WHERE id=?', (_json(receipt), identifier))
                 self._event(row, 'cancel_requested', receipt)

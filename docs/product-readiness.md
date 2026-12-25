@@ -42,18 +42,18 @@ within its recorded conditions; it does not qualify this changed behavior.
 | --- | --- | --- |
 | Drive autonomously under supervision | Reviewed base stopping record: dry concrete, reported 200 g installed load, folded stow, 0.25 m/s and 0.40 rad/s | Current predictive obstacle-response check and binding reviewed evidence to safety-relevant release inputs |
 | Ask the robot to explore and observe progress | Bounded Explore action, optionally narrowed to a map-frame region; managed task journal; pause, cancel and restart reconciliation | Physical room-scale acceptance and deployed Fiber/UI completion, failure and reconnect trials |
-| Understand task parameters before submitting | Live Explorer defaults and additive capability descriptions on this review branch | External clients must consume the contract; `available` means profile enabled and action server discovered, not physical permission |
+| Understand task parameters before submitting | Live Explorer defaults and capability descriptions from the gateway | External clients must consume the contract; `available` means profile enabled and action server discovered, not physical permission |
 | Recognize a requested object | Pinned remote GPU recognizer with local fallback, latest-frame scheduling, source-age rejection, hashed evidence storage and explicit ambiguity/quality outcomes | Independent site corpus with accuracy, input-quality and latency acceptance; scene-specific canaries do not qualify a category detector |
 | Locate it metrically | RGB-D/TF grounding with map and uncertainty gates; invalid calibration leaves observations image-only | Measured Astra intrinsics, depth scale, registration and extrinsics; independent position error; approved site map |
 | Know objects, rooms and named destinations | Timestamped sightings with provenance, map revisions and capture anchors; a persistent object map of anchored, last-observed landmark estimates (unqualified); geometric occupancy map and fixed RMF graph vertices | Loop-closure, relocalization, map-merge/relink and capture/graph-race acceptance; a class label is not a stable instance identity |
 | Set a durable user objective | Stationary find-object objective through Fiber: observe, resolve, verify with evidence-backed completion | Repeatable acceptance across positive, negative, ambiguous, stale, reconnect, cancellation and policy cases for the deployed tenant, profile and UI |
-| Decide and verify how to achieve an objective | Nav2 plans paths; MoveIt plans arm trajectories; the task gateway advertises navigate (to a pose, an anchored pose, a map point or an object-map entry), explore, search, reach, gripper and skill (reach, gripper and skill off by default), each with a self-describing schema and structured refusals | Multi-step robot skill planning and independent outcome verification |
+| Decide and verify how to achieve an objective | Nav2 plans paths, MoveIt plans arm trajectories, and Fiber can compile a plan from advertised robot capabilities. The task profile enables reach and gripper. Learned skill admission requires a registry entry, and the shipped registry is empty. | Physical arm and skill qualification, plus end-to-end outcome verification on a deployed robot |
 | Search for an object while moving | Search action for any label an open-vocabulary recognizer can be asked for (the task reserves the query, the detector asks for the label and restores its own), with view selection, bounded travel/time, cancellation and coverage bookkeeping; `allow_search: true` permits explicitly requested attended trials | Live moving-search qualification, measured detectability and 3D occlusion/coverage |
 | Execute arm motion reliably | MoveIt and guarded trajectories; stow and torque-hold recovery; skill registry, training and execution infrastructure; one loaded HOME cycle at 0.10 scaling | Measured workspace coverage, intrusion stopping, payload retention/endurance and wrist-camera reliability; `config/robot_skills.yaml` registers no skills, so grasp/carry/place is not delivered |
 | Keep sensors and control connected | Immutable split releases, service hardening, mTLS sensor bridge on three isolated sessions, CURVE motor transport, sleep inhibitor | Sustained transport/endurance, saturation and outage acceptance; service readiness is not uninterrupted sensor freshness |
 | Localize and navigate precisely | Wheel odometry, lidar/RGB-D SLAM, calibration tooling and map validation | Measured Astra calibration, site accuracy and an approved surveyed bundle |
 | Operate unattended | Software checks and independent physical motor-power stop | Near-field/surround coverage, required physical sensing and a separately reviewed unattended scope |
-| Run a fleet or recharge automatically | Free Fleet integration and bundle admission checks | Approved map, ownership architecture, physical battery source and charging interface/workflow |
+| Run a fleet or recharge automatically | Free Fleet integration, map bundle admission and delegation of station tasks when RMF owns base motion | Approved site map, live fleet acceptance, physical battery source and charging workflow |
 | Reproduce a qualified installation | Immutable releases, pinned native fixes, CI and strict qualification runners | Final hosted CI, target service evidence, qualified GPU runtime observations and recovery measurements |
 
 Sources: [task contract](robot-tasks.md), [exploration](exploration.md),
@@ -62,7 +62,7 @@ Sources: [task contract](robot-tasks.md), [exploration](exploration.md),
 [tracked fleet configuration](../config/fleet_config.yaml).
 Software support and tests are evidence of implementation, not physical acceptance.
 
-## Completed in this review branch
+## October 2026 review record
 
 Reused the existing implementation from
 [PR #78](https://github.com/robotmindio/cleanroom/pull/78), rather than creating a

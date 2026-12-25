@@ -1,10 +1,12 @@
 """Recovery distinguishes proven-unsent work from uncertain action delivery."""
 
 import json
+from pathlib import Path
 import sqlite3
 
 import pytest
 
+from lekiwi_rmf.robot_data import backup, load_policy, read_backup, restore, verify
 from lekiwi_rmf.task_journal import REFUSALS, Refused, TaskJournal
 
 SCHEMA_5_COLUMNS = ('owner', 'generation', 'reconciled_generation', 'resources', 'api_schema', 'digest',
@@ -17,24 +19,67 @@ def test_dispatch_proof_survives_restart(tmp_path):
     journal.admit('unsent', 'explore', '{}', bytes(16))
     journal.admit('attempted', 'explore', '{}', bytes(range(16)))
     journal.mark_dispatched('attempted')
+    events = journal.events_since(0)
     journal.close()
+    contents = path.read_bytes()
     recovered = TaskJournal(path)
     try:
         assert not recovered.row('unsent')['dispatched']
         assert recovered.row('attempted')['dispatched']
+        assert recovered.events_since(0) == events
     finally:
         recovered.close()
+    assert path.read_bytes() == contents
 
 
-def test_migration_never_replays_old_rows(tmp_path):
+@pytest.mark.parametrize('damage', (
+    "DELETE FROM meta WHERE key='journal_id'", 'DROP TABLE events', 'DROP TABLE tasks',
+    'DROP INDEX events_task', 'DROP INDEX tasks_goal_id', 'DROP INDEX tasks_active',
+    'ALTER TABLE tasks DROP COLUMN generation', 'ALTER TABLE events DROP COLUMN data',
+    'ALTER TABLE meta DROP COLUMN value',
+))
+def test_current_journal_refuses_incomplete_restore_without_repair(tmp_path, damage):
+    path = tmp_path / 'tasks.db'
+    journal = TaskJournal(path)
+    journal.admit('live', 'explore', '{}', bytes(16), resources=('base',))
+    journal.mark_dispatched('live')
+    journal.close()
+    with sqlite3.connect(path) as database:
+        database.execute(damage)
+    contents = path.read_bytes()
+    with pytest.raises(RuntimeError, match='incomplete task journal'):
+        TaskJournal(path).close()
+    assert path.read_bytes() == contents
+
+
+def open_restored_journal(path):
+    policy = load_policy()
+    policy['stores']['task_journal']['path'] = path.name
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match='prepare it through robot-data.py restore'):
+        TaskJournal(path)
+    assert not verify(path.parent, policy=policy)['task_journal']['schema_supported']
+    assert path.read_bytes() == before
+
+    archive = path.parent / 'backup'
+    manifest = backup(path.parent, archive, policy=policy)
+    result = restore(archive, path.parent, policy=policy)
+    assert result['verification']['healthy']
+    assert Path(result['kept']['task_journal']).read_bytes() == before
+    assert read_backup(archive) == manifest
+    return TaskJournal(path)
+
+
+@pytest.mark.parametrize('version', (0, 1))
+def test_migration_never_replays_old_rows(tmp_path, version):
     path = tmp_path / 'tasks.db'
     with sqlite3.connect(path) as database:
         database.execute('''CREATE TABLE tasks (
             id TEXT PRIMARY KEY, capability TEXT, parameters TEXT, goal_id BLOB,
             state TEXT, detail TEXT, result TEXT DEFAULT '{}', cancel_requested INTEGER DEFAULT 0)''')
         database.execute("INSERT INTO tasks (id,state) VALUES ('old','starting')")
-        database.execute('PRAGMA user_version=1')
-    journal = TaskJournal(path)
+        database.execute(f'PRAGMA user_version={version}')
+    journal = open_restored_journal(path)
     assert journal.row('old')['dispatched']
     journal.close()
     reopened = TaskJournal(path)
@@ -104,7 +149,7 @@ def test_version_two_migration_preserves_unsent_rows(tmp_path):
             dispatched INTEGER NOT NULL DEFAULT 1)''')
         database.execute("INSERT INTO tasks (id,state,dispatched) VALUES ('old','starting',0)")
         database.execute('PRAGMA user_version=2')
-    journal = TaskJournal(path)
+    journal = open_restored_journal(path)
     try:
         row = journal.row('old')
         assert not row['dispatched'] and not row['navigation_stopped'] and not row['pause_requested']
@@ -147,7 +192,7 @@ def test_version_three_migration_recovers_explicit_pending_pause(tmp_path):
         database.execute('DROP TABLE events')
         database.execute('DROP TABLE meta')
         database.execute('PRAGMA user_version=3')
-    journal = TaskJournal(path)
+    journal = open_restored_journal(path)
     try:
         row = journal.row('task')
         assert row['pause_requested'] and not row['navigation_stopped']
@@ -173,7 +218,7 @@ def schema_4(path, rows):
 def test_schema_4_active_task_keeps_its_resources_after_migration(tmp_path):
     path = tmp_path / 'tasks.db'
     schema_4(path, [('live', 'search', 'running'), ('done', 'explore', 'succeeded')])
-    journal = TaskJournal(path)
+    journal = open_restored_journal(path)
     try:
         assert journal.resource_state() == {
             'base': {'task_id': 'live', 'owner': '', 'generation': 0, 'state': 'running'},
@@ -188,26 +233,25 @@ def test_schema_4_active_task_keeps_its_resources_after_migration(tmp_path):
         journal.close()
 
 
-def test_migration_keeps_a_restorable_copy_of_the_older_journal(tmp_path):
-    path = tmp_path / 'tasks.db'
-    schema_4(path, [('live', 'search', 'running')])
-    TaskJournal(path).close()
-    backup = sqlite3.connect(tmp_path / 'tasks.db.v4.bak')
-    try:
-        assert backup.execute('PRAGMA user_version').fetchone()[0] == 4
-        assert backup.execute('SELECT id, state FROM tasks').fetchall() == [('live', 'running')]
-    finally:
-        backup.close()
-    assert (tmp_path / 'tasks.db.v4.bak').stat().st_mode & 0o777 == 0o600
-    # A fresh journal has nothing to roll back to.
-    TaskJournal(tmp_path / 'fresh.db').close()
+def test_empty_journal_opens_in_current_schema(tmp_path):
+    path = tmp_path / 'fresh.db'
+    with sqlite3.connect(path):
+        pass
+    journal = TaskJournal(path)
+    journal_id = journal.journal_id
+    assert journal.active() == []
+    journal.close()
+    reopened = TaskJournal(path)
+    assert reopened.journal_id == journal_id
+    reopened.close()
+    assert path.stat().st_mode & 0o777 == 0o600
     assert not list(tmp_path.glob('fresh.db.v*.bak'))
 
 
 def test_uncertain_holder_is_reported_as_uncertain_not_busy(tmp_path):
     path = tmp_path / 'tasks.db'
     schema_4(path, [('lost', 'navigate', 'unknown')])
-    journal = TaskJournal(path)
+    journal = open_restored_journal(path)
     try:
         with pytest.raises(Refused) as refused:
             journal.require_free(('base',))

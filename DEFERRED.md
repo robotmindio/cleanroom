@@ -88,25 +88,20 @@ matrix review is recorded, and the physical MoveIt trials and arm-workspace
 intrusion stop are in the acceptance record. Tracked in
 [#7](https://github.com/robotmindio/cleanroom/issues/7).
 
-- **Enabled ahead of the trials (2026-11-29).** The operator turned on
-  `allow_reach`, `allow_gripper` and `allow_skills` in `config/robot_tasks.yaml`,
-  so the task gateway admits arm motion. The stow interlock, the arm-workspace
-  gate and the arm permission lease still apply, but none of the trials below
-  has passed: planning, collision model, payload, recovery and the wrist stream
-  are unverified on this body. Revert is the three switches.
+- The tracked task profile enables reach and gripper while planning, collision
+  model, payload and wrist-stream qualification remain open. The stow
+  interlock, arm workspace gate and arm permission lease apply. The skill
+  switch is enabled and the shipped registry is empty.
 
-- **Base-driving skills enabled (2026-11-30).** The operator authorised a learned
-  skill to command the base, attended or unattended, in every zone and at the
-  tracked speed limits, and authorised the `smolvla` base checkpoints. The runner
-  streams predictions on `/cmd_vel_manual`, so the mux, the base-motion lease,
-  the collision monitor and the driver's speed limits apply unchanged. Open: the
-  collision monitor stops the base but a learned policy has no obstacle
-  reasoning and keeps predicting from a stale observation; when the obstacle
-  clears it would resume. No test yet shows that interaction, and no policy has
-  been trained or evaluated on this body. `smolvla` CPU inference measured
-  2026-11-30: 31 s to load `lerobot/smolvla_base` and 12 s per 50-step chunk
-  against `max_observation_age_sec` 0.5, so the runner refuses the run; a
-  task-conditioned skill needs a GPU on the compute host before it can execute.
+- The skill runner can stream base commands through the velocity mux. The
+  base-motion lease, collision monitor and driver limits apply. Physical
+  acceptance remains restricted to the attended scope above. Qualification
+  must cover base behavior during and after a collision-monitor stop. The
+  policy can keep publishing a command while the monitor holds the base
+  stopped, so the trial must check what happens when the obstacle clears.
+  On 2026-11-30, SmolVLA took 31 s to load and 12 s per 50-step chunk on
+  this CPU. The runner discards those chunks because the observation age
+  exceeds its 0.5 s limit. No base-driving policy is registered or qualified.
 
 - The real joint-zero calibration and folded `travel_stow` are tracked. Confirm
   the assembled arm rests on its contacts within the production 0.08 rad `stow_tolerance`

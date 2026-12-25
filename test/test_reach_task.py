@@ -192,7 +192,8 @@ def test_reach_and_the_motion_solver_are_advertised(reach):
     document = catalog()
     entry = next(item for item in document['capabilities'] if item['name'] == 'reach')
     assert entry['available'] and entry['resources'] == ['arm', 'base'] and entry['units'] == {'joints': 'rad'}
-    assert entry['effects']['reversibility'] == 'reversible' and entry['requires_schema'] == 1
+    assert entry['effects']['reversibility'] == 'reversible'
+    assert document['task_api']['schemas'] == [2]
     assert entry['joints'] == list(REACH_JOINTS) and entry['solver'] == '/robot/motion/solve'
     wait(lambda: catalog()['motion']['available'])
     motion = catalog()['motion']
@@ -255,8 +256,8 @@ def test_the_gripper_is_advertised_and_holds_the_arm_like_a_reach(reach):
     entry = next(item for item in catalog()['capabilities'] if item['name'] == 'gripper')
     assert entry['available'] and entry['resources'] == ['arm', 'base'] and entry['units'] == {'position_rad': 'rad'}
     assert entry['parameters'] == ['state', 'position_rad'] and entry['required_parameters'] == ['state']
-    # Opening releases and closing grasps: not undone by moving back, so it needs the schema that says so.
-    assert entry['effects']['reversibility'] == 'compensable' and entry['requires_schema'] == 2
+    # Opening releases and closing grasps. Moving back requires a separate compensating task.
+    assert entry['effects']['reversibility'] == 'compensable'
     assert entry['named_states'] == {name: srdf_state('gripper', name)['arm_gripper']
                                      for name in ('open', 'closed', 'travel_stow')}
     properties = entry['schema']['properties']
@@ -303,13 +304,11 @@ def test_a_failed_gripper_motion_is_moveits_error_and_asks_for_compensation(reac
 
 def test_the_arm_capabilities_follow_the_tracked_deployment_switch(tmp_path):
     tracked = yaml.safe_load((CONFIG / 'robot_tasks.yaml').read_text())['robot_tasks']['ros__parameters']
-    # capture takes one frame from a mounted camera and moves nothing. The three
-    # arm capabilities are enabled by the operator in the tracked file.
-    assert {name: value for name, value in tracked.items() if name.startswith('allow_')} == {
-        'allow_capture': True, 'allow_skills': True, 'allow_reach': True, 'allow_gripper': True}
+    # The tracked deployment opts into the three arm capability switches.
+    assert all(tracked[name] is True for name in ('allow_skills', 'allow_reach', 'allow_gripper'))
     context = Context()
     rclpy.init(context=context)
-    # The code default stays off: without the deployment file nothing moves.
+    # The arm capabilities default to disabled without the deployment file.
     gateway = TaskGateway(context=context, parameter_overrides=[
         Parameter('database_path', value=str(tmp_path / 'tasks.sqlite3'))])
     try:
@@ -319,15 +318,11 @@ def test_the_arm_capabilities_follow_the_tracked_deployment_switch(tmp_path):
             entry = next(item for item in document['capabilities'] if item['name'] == name)
             assert not entry['available'] and not entry['schema']['preconditions'][0]['satisfied']
             with pytest.raises(Refused) as refusal:
-                gateway._admit('probe', name, json.dumps(
-                    {'reach': {'named': 'home'}, 'gripper': {'state': 'open'}, 'skill': {'skill_id': 'any'}}[name]),
-                    request={'owner': 'planner'})
+                parameters = {'reach': {'named': 'home'}, 'gripper': {'state': 'open'},
+                              'skill': {'skill_id': 'any'}}[name]
+                gateway._admit({'task_id': 'probe', 'capability': name, 'parameters': parameters, 'owner': 'planner'})
             assert refusal.value.code == 'capability_unavailable'
             assert refusal.value.data == {'retryable': False, 'next_condition': 'enable_capability'}
-        # The claw's effects are not reversible, so the schema that cannot say so refuses it.
-        with pytest.raises(Refused) as refusal:
-            gateway._admit('legacy', 'gripper', '{"state": "open"}')
-        assert refusal.value.code == 'schema_incompatible'
         assert document['motion']['available'] is False
     finally:
         gateway.destroy_node()
@@ -354,7 +349,8 @@ def test_the_gripper_uses_the_calibrated_range_moveit_plans_with(tmp_path):
         assert (position['min'], position['max']) == (lower, pytest.approx(upper - 0.1))
         assert gateway._schema('gripper')['properties']['position_rad'] == position
         with pytest.raises(Refused) as refusal:
-            gateway._admit('probe', 'gripper', json.dumps({'position_rad': upper}), request={'owner': 'planner'})
+            gateway._admit({'task_id': 'probe', 'capability': 'gripper', 'parameters': {'position_rad': upper},
+                            'owner': 'planner'})
         assert refusal.value.code == 'invalid_request' and refusal.value.data['field'] == 'position_rad'
         effective = CAPABILITIES['gripper']['effective']
         assert effective(gateway, {'state': 'closed'}) == {'position_rad': 0.0}

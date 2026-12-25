@@ -13,6 +13,12 @@ is available and exploration is allowed. It stays idle until an explicit goal
 and needs object perception running (`start_object_perception`). This enables
 attended operation; the physical qualification below remains outstanding.
 
+Fiber submits the same managed `search` task for moving find goals and
+search steps in a plan. Cleanroom chooses viewpoints and reports the area
+it covered. Fiber checks the user's object, color or identity from fresh
+evidence after confirmed motion termination. A coverage result applies to
+the area the robot actually observed.
+
 ## The label and the perception query
 
 A search submitted through the [task API](robot-tasks.md) is self-sufficient: no

@@ -1,12 +1,16 @@
 # Admission only; observe the same task_id with rosbridge.tasks.status.
 # L1 admits automatically; Fiber owns a durable approval wait if policy requires L2.
 name: robot-task-submit
-"on": robot.task.submit
+"on": [robot.task.submit]
 strict: true
+inputs:
+  - task_id: text
+  - capability: text
+  - parameters: text
 returns: task
 do:
   - rosbridge.tasks.submit:
       task_id: "{task_id}"
       capability: "{capability}"
-      parameters_json: "{parameters_json}"
+      parameters: "{parameters}"
     as: task

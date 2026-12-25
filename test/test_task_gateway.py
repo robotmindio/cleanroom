@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
@@ -24,8 +25,9 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 
 from lekiwi_rmf.action import Explore, Search
 from lekiwi_rmf.exploration_owner_guard import ExplorationOwnerGuard
-from lekiwi_rmf.srv import CancelTask, GetTask, SubmitTask
-from lekiwi_rmf.task_gateway import TaskGateway, task_goal
+from lekiwi_rmf.srv import TaskApi
+from lekiwi_rmf.task_gateway import TASK_API, TaskGateway, task_goal
+from lekiwi_rmf.task_journal import TASK_API_SCHEMA
 
 
 def wait(predicate, timeout=5):
@@ -167,38 +169,47 @@ def system(tmp_path):
 
     gateway_thread = threading.Thread(target=spin_gateway, daemon=True)
     gateway_thread.start()
-    submit = client.create_client(SubmitTask, '/robot/tasks/submit')
-    get = client.create_client(GetTask, '/robot/tasks/get')
-    cancel = client.create_client(CancelTask, '/robot/tasks/cancel')
-    wait(lambda: submit.service_is_ready() and gateway._action_clients['explore'].server_is_ready())
+    services = {name: client.create_client(TaskApi, TASK_API[name]) for name in ('submit', 'status', 'cancel')}
+    wait(lambda: all(service.service_is_ready() for service in services.values())
+         and gateway._action_clients['explore'].server_is_ready())
 
-    def call(service, request):
-        future = service.call_async(request)
+    def call(operation, **payload):
+        request = TaskApi.Request(schema=TASK_API_SCHEMA, request_json=json.dumps(payload))
+        future = services[operation].call_async(request)
         wait(future.done)
-        return future.result()
+        reply = future.result()
+        assert reply.schema == TASK_API_SCHEMA
+        return SimpleNamespace(ok=reply.ok, error=reply.error, detail=reply.detail,
+                               data=json.loads(reply.response_json))
 
     def status(identifier='task-1'):
-        return call(get, GetTask.Request(task_id=identifier))
+        reply = call('status', task_id=identifier)
+        assert reply.ok or reply.error == 'not_found'
+        return reply.data.get('task')
 
     def start(capability='explore', parameters='{}', identifier='task-1'):
-        return call(submit, SubmitTask.Request(task_id=identifier, capability=capability, parameters_json=parameters))
+        return call('submit', task_id=identifier, capability=capability, parameters=json.loads(parameters),
+                    owner='test/robot-task-gateway')
 
     def stop(identifier='task-1'):
-        return call(cancel, CancelTask.Request(task_id=identifier))
+        reply = call('cancel', task_id=identifier)
+        assert reply.ok or reply.error == 'not_found'
+        return reply.data if reply.ok else None
 
-    def restart(allow_navigation=True):
+    def restart(allow_navigation=True, rmf=None):
         nonlocal gateway, gateway_executor, gateway_thread
         stop_gateway()
         gateway.destroy_node()
         gateway = TaskGateway(context=context, parameter_overrides=[
             Parameter('database_path', value=path), Parameter('allow_navigation', value=allow_navigation)])
+        gateway._rmf = rmf
         peers.gateway = gateway
         gateway_executor = SingleThreadedExecutor(context=context)
         gateway_executor.add_node(gateway)
         gateway_stopped.clear()
         gateway_thread = threading.Thread(target=spin_gateway, daemon=True)
         gateway_thread.start()
-        wait(submit.service_is_ready)
+        wait(services['submit'].service_is_ready)
 
     def journal_row(identifier):
         with sqlite3.connect(path) as database:
@@ -229,31 +240,31 @@ def system(tmp_path):
 
 def test_admission_deduplicates_and_rejects_conflicting_payload(system):
     peers, start, status, stop, _ = system
-    assert start().accepted
-    wait(lambda: status().state == 'running')
-    assert start().accepted
-    assert not start(parameters='{"revisit_known":true}').accepted
-    assert not start(identifier='task-2').accepted
+    assert start().ok
+    wait(lambda: status()['state'] == 'running')
+    assert start().ok
+    assert not start(parameters='{"revisit_known":true}').ok
+    assert not start(identifier='task-2').ok
     assert len(peers.received) == 1
-    assert stop().state == 'canceling'
-    wait(lambda: status().state == 'canceled')
-    assert start().state == 'canceled'
+    assert stop()['task']['state'] == 'canceling'
+    wait(lambda: status()['state'] == 'canceled')
+    assert start().data['task']['state'] == 'canceled'
     assert len(peers.received) == 1
 
 
 def test_pause_is_observable_and_does_not_finish_task(system):
     peers, start, status, stop, _ = system
-    assert start().accepted
+    assert start().ok
     peers.paused = True
-    wait(lambda: status().state == 'paused')
-    assert 'StopZone' in status().detail
-    assert json.loads(status().result_json)['reason_code'] == 'executor_paused'
+    wait(lambda: status()['state'] == 'paused')
+    assert 'StopZone' in status()['detail']
+    assert status()['result']['reason_code'] == 'executor_paused'
     peers.paused = False
-    wait(lambda: status().state == 'running')
-    assert 'reason_code' not in json.loads(status().result_json)
+    wait(lambda: status()['state'] == 'running')
+    assert 'reason_code' not in status()['result']
     stop('')
-    wait(lambda: status().state == 'canceled')
-    assert json.loads(status().result_json)['reason_code'] == 'canceled'
+    wait(lambda: status()['state'] == 'canceled')
+    assert status()['result']['reason_code'] == 'canceled'
 
 
 @pytest.mark.parametrize('capability', ['navigate', 'explore', 'search'])
@@ -263,13 +274,13 @@ def test_terminal_state_comes_from_ros_result(system, capability, abort):
     peers.abort = abort
     parameters = {'navigate': '{"x":0,"y":0}', 'explore': '{}', 'search': '{"query":"any label"}'}[capability]
     wait(lambda: peers.gateway._action_clients[capability].server_is_ready())
-    assert start(capability, parameters).accepted
+    assert start(capability, parameters).ok
     wait(lambda: len(peers.received) == 1)
     peers.finish = True
-    wait(lambda: status().state in ('succeeded', 'failed'))
-    assert status().state == ('failed' if abort else 'succeeded')
+    wait(lambda: status()['state'] in ('succeeded', 'failed'))
+    assert status()['state'] == ('failed' if abort else 'succeeded')
     # The stable reason beside the text: the executor's own outcome where it declares one.
-    assert json.loads(status().result_json)['reason_code'] == {
+    assert status()['result']['reason_code'] == {
         'navigate': ('succeeded', 'executor_aborted'), 'explore': ('succeeded', 'incomplete'),
         'search': ('found', 'budget_exhausted')}[capability][abort]
     stages = peers.gateway._budget.summary()['stages']
@@ -279,33 +290,33 @@ def test_terminal_state_comes_from_ros_result(system, capability, abort):
 
 def test_restart_recovers_live_exploration_without_resubmitting(system):
     peers, start, status, stop, restart = system
-    assert start().accepted
-    wait(lambda: status().state == 'running')
+    assert start().ok
+    wait(lambda: status()['state'] == 'running')
     restart()
-    assert start().accepted
+    assert start().ok
     assert len(peers.received) == 1
     stop()
-    wait(lambda: status().state == 'canceled')
+    wait(lambda: status()['state'] == 'canceled')
     restart()
-    assert status().state == 'canceled'
+    assert status()['state'] == 'canceled'
 
 
 def test_late_acceptance_still_gets_canceled(system):
     peers, start, status, stop, _ = system
     peers.acceptance_delay = 0.4
-    assert start().accepted
+    assert start().ok
     time.sleep(0.25)
-    assert stop().accepted
-    wait(lambda: status().state == 'canceled')
+    assert stop()['accepted']
+    wait(lambda: status()['state'] == 'canceled')
     assert len(peers.received) <= 1
 
 
 def test_restart_does_not_revive_navigation_lease(system):
     peers, start, status, _, restart = system
-    assert start('navigate', '{"x":0,"y":0}').accepted
-    wait(lambda: status().state == 'running')
+    assert start('navigate', '{"x":0,"y":0}').ok
+    wait(lambda: status()['state'] == 'running')
     restart()
-    wait(lambda: status().state == 'canceled')
+    wait(lambda: status()['state'] == 'canceled')
     assert len(peers.received) == 1
 
 
@@ -320,12 +331,12 @@ def test_other_ros_clients_keep_their_ownership(system):
     assert handle.accepted
     wait(lambda: len(peers.received) == 1)
     wait(lambda: bool(peers.gateway._observed['explore']))
-    assert not start().accepted
-    assert not stop('').accepted
+    assert not start().ok
+    assert not stop('')
     result = handle.get_result_async()
     handle.cancel_goal_async()
     wait(result.done)
-    assert not status().found
+    assert status() is None
     native.destroy()
 
 
@@ -392,22 +403,22 @@ def test_restart_handles_proven_unsent_task(system, cancel_before_restart, allow
     # Hold the dispatch loop while service callbacks still admit and cancel work.
     for timer in peers.gateway.timers:
         timer.cancel()
-    assert start('navigate', '{"x":0,"y":0}').accepted
+    assert start('navigate', '{"x":0,"y":0}').ok
     assert not peers.received
     if cancel_before_restart:
-        assert stop().accepted
+        assert stop()['accepted']
     restart(allow_navigation=allow_navigation)
     if not allow_navigation:
-        wait(lambda: status().state == 'failed')
+        wait(lambda: status()['state'] == 'failed')
         assert not peers.received
     elif cancel_before_restart:
-        wait(lambda: status().state == 'canceled')
+        wait(lambda: status()['state'] == 'canceled')
         assert not peers.received
     else:
-        wait(lambda: status().state == 'running')
+        wait(lambda: status()['state'] == 'running')
         assert len(peers.received) == 1
         stop()
-        wait(lambda: status().state == 'canceled')
+        wait(lambda: status()['state'] == 'canceled')
 
 
 def test_failed_submission_is_durable_and_never_replayed(tmp_path):
@@ -468,9 +479,13 @@ def test_user_cancel_preserves_navigation_deadline_failure(tmp_path):
         journal.admit('task', 'navigate', '{}', bytes(16))
         journal.request_cancel('task', reason=2)
         gateway = SimpleNamespace(_journal=journal, _active=journal.active,
-                                  _row=journal.row, _update=journal.update, _pending={}, _pausing=set())
-        response = TaskGateway._cancel(gateway, CancelTask.Request(task_id='task'), CancelTask.Response())
-        assert response.accepted
+                                  _row=journal.row, _update=journal.update, _pending={}, _pausing=set(),
+                                  _recovering=set(), _live={})
+        gateway._task_row = lambda values: TaskGateway._task_row(gateway, values)
+        gateway._effects = lambda capability, values: TaskGateway._effects(gateway, capability, values)
+        gateway._view = lambda row: TaskGateway._view(gateway, row)
+        response = TaskGateway._api_cancel(gateway, {'task_id': 'task'})
+        assert response['accepted'] and response['receipt']['reason'] == 'deadline'
         future = Future()
         future.set_result(NavigateToPose.Impl.GetResultService.Response(
             status=GoalStatus.STATUS_CANCELED, result=NavigateToPose.Result()))
@@ -584,8 +599,8 @@ def test_late_result_reply_preserves_current_lookup(tmp_path):
 def test_navigation_pause_waits_for_terminal_proof_then_resumes_same_destination(system, fault):
     peers, start, status, stop, _ = system
     peers.hold_cancel = True
-    assert start('navigate', '{"x":1,"y":2,"yaw":0.5}').accepted
-    wait(lambda: len(peers.received) == 1 and status().state == 'running')
+    assert start('navigate', '{"x":1,"y":2,"yaw":0.5}').ok
+    wait(lambda: len(peers.received) == 1 and status()['state'] == 'running')
     original = peers.received[0]
     old_row = peers.journal_row('task-1')
     if fault == 'collision':
@@ -611,25 +626,25 @@ def test_navigation_pause_waits_for_terminal_proof_then_resumes_same_destination
     late.set_result(NavigateToPose.Impl.GetResultService.Response(status=GoalStatus.STATUS_SUCCEEDED))
     peers.gateway._queue_reply('result', old_row, late)
     time.sleep(0.3)
-    assert status().state == 'running'
+    assert status()['state'] == 'running'
     assert peers.journal_row('task-1')['parameters'] == '{"x": 1, "y": 2, "yaw": 0.5}'
-    assert stop().accepted
-    wait(lambda: status().state == 'canceled')
+    assert stop()['accepted']
+    wait(lambda: status()['state'] == 'canceled')
 
 
 @pytest.mark.parametrize('cancel', [False, True])
 def test_cancel_and_restart_while_navigation_is_safely_paused(system, cancel):
     peers, start, status, stop, restart = system
-    assert start('navigate', '{"x":1,"y":2}').accepted
-    wait(lambda: len(peers.received) == 1 and status().state == 'running')
+    assert start('navigate', '{"x":1,"y":2}').ok
+    wait(lambda: len(peers.received) == 1 and status()['state'] == 'running')
     peers.collision_stop = True
     wait(lambda: peers.journal_row('task-1')['navigation_stopped'])
     restart()
     time.sleep(0.3)
     assert len(peers.received) == 1
     if cancel:
-        assert stop().accepted
-        wait(lambda: status().state == 'canceled')
+        assert stop()['accepted']
+        wait(lambda: status()['state'] == 'canceled')
         peers.collision_stop = False
         time.sleep(1.2)
         assert len(peers.received) == 1
@@ -637,7 +652,7 @@ def test_cancel_and_restart_while_navigation_is_safely_paused(system, cancel):
         peers.collision_stop = False
         wait(lambda: len(peers.received) == 2)
         stop()
-        wait(lambda: status().state == 'canceled')
+        wait(lambda: status()['state'] == 'canceled')
 
 
 @pytest.mark.parametrize('capability,child_active,startup_pause', [
@@ -655,11 +670,11 @@ def test_replacement_server_reconciles_forgotten_task_without_replay(system, cap
             return execute(goal, result, feedback)
 
         peers.execute = pause_first_goal
-    assert start(capability, '{"x":1,"y":2}' if capability == 'navigate' else '{}').accepted
+    assert start(capability, '{"x":1,"y":2}' if capability == 'navigate' else '{}').ok
     if startup_pause:
         wait(lambda: peers.journal_row('task-1')['navigation_stopped'])
         peers.permission = True
-    wait(lambda: status().state == 'running' and peers.journal_row('task-1')['goal_id'] in peers.received)
+    wait(lambda: status()['state'] == 'running' and peers.journal_row('task-1')['goal_id'] in peers.received)
     received = list(peers.received)
     assert not startup_pause or len(received) >= 2
     running_goal = peers.journal_row('task-1')['goal_id']
@@ -699,18 +714,19 @@ def test_replacement_server_reconciles_forgotten_task_without_replay(system, cap
     gateway._recovering.add('task-1')
     gateway._lookup_result = lookup
     if child_active:
-        wait(lambda: status().state == 'unknown')
+        wait(lambda: status()['state'] == 'unknown')
         time.sleep(3.5)
-        assert status().state == 'unknown'
-        assert not start(identifier='blocked').accepted
+        assert status()['state'] == 'unknown'
+        assert not start(identifier='blocked').ok
         child.publish(GoalStatusArray())
-    wait(lambda: status().state == 'failed', timeout=10)
-    result = json.loads(status().result_json)
+    wait(lambda: status()['state'] == 'failed', timeout=10)
+    task = status()
+    result = task['result']
     assert result['outcome_known'] is False
     assert result['termination_confirmed'] is True
-    assert '_task' in result
+    assert task['parameters'] == ({'x': 1, 'y': 2} if capability == 'navigate' else {})
     assert peers.received == received
-    assert start(identifier='task-2').accepted
+    assert start(identifier='task-2').ok
 
 
 @pytest.mark.parametrize('original,current,guard,foreign,capability,sent,expected', [
@@ -749,27 +765,27 @@ def test_reconciliation_requires_a_server_that_denies_the_goal_and_clear_owner_g
 def test_navigation_pause_with_unconfirmed_stop_expires_owner_lease(system):
     peers, start, status, _, _ = system
     peers.hold_cancel = True
-    assert start('navigate', '{"x":1,"y":2}').accepted
-    wait(lambda: len(peers.received) == 1 and status().state == 'running')
+    assert start('navigate', '{"x":1,"y":2}').ok
+    wait(lambda: len(peers.received) == 1 and status()['state'] == 'running')
     peers.collision_stop = True
     wait(lambda: 'task-1' in peers.gateway._pausing)
     peers.gateway._pause_started['task-1'] -= 4.0
-    wait(lambda: status().state == 'unknown')
+    wait(lambda: status()['state'] == 'unknown')
     assert 'task-1' in peers.gateway._recovering
     assert len(peers.received) == 1
     peers.hold_cancel = False
     wait(lambda: peers.journal_row('task-1')['navigation_stopped'])
-    assert status().state == 'paused'
+    assert status()['state'] == 'paused'
 
 
 def test_navigation_active_budget_reaches_deadline(system):
     peers, start, status, _, _ = system
-    assert start('navigate', '{"x":1,"y":2}').accepted
-    wait(lambda: len(peers.received) == 1 and status().state == 'running')
+    assert start('navigate', '{"x":1,"y":2}').ok
+    wait(lambda: len(peers.received) == 1 and status()['state'] == 'running')
     peers.on_gateway(peers.gateway._journal.navigation_budget, 'task-1', 0.01)
-    wait(lambda: status().state == 'failed')
-    assert 'navigation deadline reached' in status().detail
-    assert json.loads(status().result_json)['reason_code'] == 'budget_exhausted'
+    wait(lambda: status()['state'] == 'failed')
+    assert 'navigation deadline reached' in status()['detail']
+    assert status()['result']['reason_code'] == 'budget_exhausted'
     assert len(peers.received) == 1
 
 
@@ -792,11 +808,11 @@ def test_owner_guard_terminal_cleanup_releases_pending_requests():
 
 def test_owner_guard_recovers_terminal_proof_when_status_was_lost(system):
     peers, start, status, _, _ = system
-    assert start('navigate', '{"x":1,"y":2}').accepted
-    wait(lambda: peers.guard._active and status().state == 'running')
+    assert start('navigate', '{"x":1,"y":2}').ok
+    wait(lambda: peers.guard._active and status()['state'] == 'running')
     peers.guard._status = lambda *_: None
     peers.finish = True
-    wait(lambda: status().state == 'succeeded')
+    wait(lambda: status()['state'] == 'succeeded')
     wait(lambda: not peers.guard._active)
     assert len(peers.received) == 1
 
@@ -824,14 +840,14 @@ def test_unknown_native_result_stops_lease_without_a_server_identity(tmp_path):
 def test_restart_during_navigation_pause_preserves_intent_until_terminal_proof(system, stop_unconfirmed):
     peers, start, status, stop, restart = system
     peers.hold_cancel = True
-    assert start('navigate', '{"x":1,"y":2}').accepted
-    wait(lambda: len(peers.received) == 1 and status().state == 'running')
+    assert start('navigate', '{"x":1,"y":2}').ok
+    wait(lambda: len(peers.received) == 1 and status()['state'] == 'running')
     peers.collision_stop = True
     wait(lambda: peers.journal_row('task-1')['state'] == 'paused')
     budget = peers.journal_row('task-1')['remaining_sec']
     if stop_unconfirmed:
         peers.gateway._pause_started['task-1'] -= 4.0
-        wait(lambda: status().state == 'unknown')
+        wait(lambda: status()['state'] == 'unknown')
     restart()
     peers.collision_stop = False
     time.sleep(1.2)
@@ -839,8 +855,8 @@ def test_restart_during_navigation_pause_preserves_intent_until_terminal_proof(s
     assert peers.journal_row('task-1')['remaining_sec'] == budget
     peers.hold_cancel = False
     wait(lambda: len(peers.received) == 2)
-    assert stop().accepted
-    wait(lambda: status().state == 'canceled')
+    assert stop()['accepted']
+    wait(lambda: status()['state'] == 'canceled')
 
 
 def test_exploration_defaults_are_valid_without_any_parameters():
@@ -880,19 +896,21 @@ def test_capability_defaults_and_task_metadata_come_from_explorer(system):
     assert explore['effective_defaults']['max_duration_sec'] == 60.0
     assert explore['effective_defaults']['max_radius_m'] == 3.0
     assert catalog['terminal_states'] == ['canceled', 'failed', 'succeeded']
-    assert start(parameters='{"max_radius_m":2,"revisit_known":true}').accepted
-    wait(lambda: status().state == 'running')
-    metadata = json.loads(status().result_json)['_task']
+    assert start(parameters='{"max_radius_m":2,"revisit_known":true}').ok
+    wait(lambda: status()['state'] == 'running')
+    task = status()
+    metadata = {name: task[name] for name in ('parameters', 'effective_parameters')}
     assert metadata['effective_parameters'] == {
         'max_duration_sec': 60.0, 'max_radius_m': 2,
         'revisit_known': True, 'resume_task_id': ''}
     restart()
-    assert json.loads(status().result_json)['_task'] == metadata
+    task = status()
+    assert {name: task[name] for name in metadata} == metadata
     peers.finish = True
-    wait(lambda: status().state == 'succeeded')
-    result = json.loads(status().result_json)
-    assert result['complete'] is True
-    assert result['_task'] == metadata
+    wait(lambda: status()['state'] == 'succeeded')
+    task = status()
+    assert task['result']['complete'] is True
+    assert {name: task[name] for name in metadata} == metadata
 
 
 def test_missing_explorer_defaults_are_explicit_and_do_not_block_submission(system):
@@ -907,8 +925,8 @@ def test_missing_explorer_defaults_are_explicit_and_do_not_block_submission(syst
     assert profile['service'] == '/robot/perception/apply_profile' and not profile['available']
     explore = next(item for item in catalog['capabilities'] if item['name'] == 'explore')
     assert explore['effective_defaults'] is None
-    assert start().accepted
-    assert json.loads(status().result_json)['_task']['effective_parameters'] is None
+    assert start().ok
+    assert status()['effective_parameters'] is None
 
 
 @pytest.mark.parametrize('text', ['invalid', '[]', '{}', '{"max_duration_sec":true,"max_radius_m":3}',
@@ -932,9 +950,9 @@ def test_exploration_overrides_above_advertised_limits_are_rejected_before_admis
     peers.on_gateway(peers.gateway._explore_defaults,
                      String(data='{"max_duration_sec":60,"max_radius_m":3}'))
     response = start(parameters=parameters)
-    assert not response.accepted
+    assert not response.ok
     assert 'must be within [0, ' in response.detail
-    assert not status().found
+    assert status() is None
     assert not peers.received
 
 
@@ -948,32 +966,32 @@ def test_unsent_exploration_preserves_admitted_limits_after_restart(system):
                                       QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
     publisher.publish(String(data='{"max_duration_sec":60,"max_radius_m":3}'))
     wait(lambda: peers.gateway._exploration_defaults is not None)
-    assert start().accepted
+    assert start().ok
     assert not peers.received
     publisher.publish(String(data='{"max_duration_sec":120,"max_radius_m":6}'))
     wait(lambda: peers.gateway._exploration_defaults['max_radius_m'] == 6)
     restart()
-    wait(lambda: status().state == 'running')
+    wait(lambda: status()['state'] == 'running')
     assert len(peers.requests) == 1
     assert peers.requests[0].max_duration_sec == 60
     assert peers.requests[0].max_radius_m == 3
-    assert start().accepted  # Original omitted arguments still deduplicate.
+    assert start().ok  # Original omitted arguments still deduplicate.
     assert len(peers.requests) == 1
 
 
 def test_navigation_deadline_is_enforced_locally_and_retries_keep_identity(system):
     peers, start, status, _, _ = system
     parameters = json.dumps({'x': 1., 'y': 0., 'deadline_unix_sec': time.time() + .5})
-    assert start(capability='navigate', parameters=parameters).accepted
-    wait(lambda: status().state in ('succeeded', 'canceled', 'failed'))
-    assert status().state == 'canceled'
-    assert start(capability='navigate', parameters=parameters).accepted
+    assert start(capability='navigate', parameters=parameters).ok
+    wait(lambda: status()['state'] in ('succeeded', 'canceled', 'failed'))
+    assert status()['state'] == 'canceled'
+    assert start(capability='navigate', parameters=parameters).ok
 
 
 def test_travel_bound_requires_odometry_before_admission(system):
     _, start, _, _, _ = system
     response = start(capability='navigate', parameters='{"x":1,"y":0,"max_travel_m":1}')
-    assert not response.accepted and 'odometry' in response.detail
+    assert not response.ok and 'odometry' in response.detail
 
 
 def test_search_goal_maps_query_region_and_budgets():
@@ -1006,16 +1024,16 @@ def test_search_is_advertised_with_effective_limits_and_returns_coverage_evidenc
     assert search['available'] and search['effective_defaults'] == {
         'max_duration_sec': 60.0, 'max_travel_m': 20.0, 'target_coverage': 0.9, 'region': None}
     rejected = start('search', '{"query":"any label","max_travel_m":21}', 'too-far')
-    assert not rejected.accepted and 'max_travel_m must be within [0, 20.0]' in rejected.detail
-    assert start('search', '{"query":"any label","max_duration_sec":30}').accepted
-    wait(lambda: status().state == 'running')
-    assert status().detail.startswith('searching:')
+    assert not rejected.ok and 'max_travel_m must be within [0, 20.0]' in rejected.detail
+    assert start('search', '{"query":"any label","max_duration_sec":30}').ok
+    wait(lambda: status()['state'] == 'running')
+    assert status()['detail'].startswith('searching:')
     assert peers.requests[-1].query == 'any label'
     assert (peers.requests[-1].max_duration_sec, peers.requests[-1].max_travel_m,
             peers.requests[-1].target_coverage) == (30.0, 20.0, 0.9)
     peers.finish = True
-    wait(lambda: status().state == 'succeeded')
-    result = json.loads(status().result_json)
+    wait(lambda: status()['state'] == 'succeeded')
+    result = status()['result']
     assert result['outcome'] == 'found' and result['evidence_ids'] == ['e' * 64]
     assert result['coverage_fraction'] == 0.25 and json.loads(result['report_json'])
 
@@ -1026,9 +1044,11 @@ def test_disabled_search_profile_rejects_admission(tmp_path):
     gateway = TaskGateway(context=context, parameter_overrides=[
         Parameter('database_path', value=str(tmp_path / 'tasks.sqlite3')), Parameter('allow_search', value=False)])
     try:
-        response = gateway._submit(SubmitTask.Request(task_id='s', capability='search',
-                                                      parameters_json='{"query":"x"}'), SubmitTask.Response())
-        assert not response.accepted and 'disabled' in response.detail
+        request = TaskApi.Request(schema=TASK_API_SCHEMA, request_json=json.dumps({
+            'task_id': 's', 'capability': 'search', 'parameters': {'query': 'x'}, 'owner': 'test/disabled-search',
+        }))
+        response = gateway._api(gateway._api_submit)(request, TaskApi.Response())
+        assert not response.ok and 'disabled' in response.detail
     finally:
         gateway.destroy_node()
         context.try_shutdown()
@@ -1048,7 +1068,7 @@ def test_invalid_search_defaults_are_not_advertised(system, text):
 
 def test_capture_saves_a_fresh_frame_without_moving(system, tmp_path):
     peers, start, status, stop, _ = system
-    peers.gateway._capture_directory = tmp_path / 'captures'
+    peers.gateway._capture.directory = tmp_path / 'captures'
     image = Image()
     image.header.stamp = peers.get_clock().now().to_msg()
     image.header.frame_id = 'camera'
@@ -1058,62 +1078,126 @@ def test_capture_saves_a_fresh_frame_without_moving(system, tmp_path):
     for _ in range(10):
         peers.camera_pub.publish(image)
         time.sleep(0.05)
-    wait(lambda: peers.gateway._frames.get('front') is not None)
+    wait(lambda: peers.gateway._capture.fresh('front', 2) is not None)
 
-    assert start(capability='capture', parameters='{}').accepted
-    wait(lambda: status().state in ('succeeded', 'failed'))
+    assert start(capability='capture', parameters='{}').ok
+    wait(lambda: status()['state'] in ('succeeded', 'failed'))
 
-    assert status().state == 'succeeded'
-    artifact = json.loads(status().result_json)
+    assert status()['state'] == 'succeeded'
+    artifact = status()['result']
     assert Path(artifact['path']).is_file()
     assert len(artifact['sha256']) == 64
     assert artifact['camera'] == 'front'
     assert not peers.received, 'capture must not send a navigation goal'
 
 
+@pytest.mark.parametrize('offset', [-60, 60])
+def test_capture_refuses_newly_received_frames_with_invalid_source_age(system, tmp_path, offset):
+    peers, start, _, _, _ = system
+    peers.gateway._capture.directory = tmp_path / 'captures'
+    image = Image()
+    image.header.stamp = peers.get_clock().now().to_msg()
+    image.header.stamp.sec += offset
+    image.height, image.width, image.encoding, image.step = 1, 1, 'rgb8', 3
+    image.data = bytes([255, 0, 0])
+    wait(lambda: peers.camera_pub.get_subscription_count() > 0)
+    peers.camera_pub.publish(image)
+    wait(lambda: 'front' in peers.gateway._capture._frames)
+
+    refusal = start(capability='capture', parameters='{"max_age_sec":2}')
+    assert not refusal.ok and refusal.error == 'precondition_failed'
+    assert not peers.gateway._capture.directory.exists()
+
+
+class FakeRmf:
+    def __init__(self):
+        self.submits = []
+        self.states = {}
+        self.cancels = []
+        self.answer = True
+        self.accept_cancel = True
+
+    def available(self):
+        return True
+
+    def submit(self, waypoint, requester):
+        self.submits.append((waypoint, requester))
+        task = f'rmf-{len(self.submits)}'
+        self.states[task] = 'running'
+        if self.answer is None:
+            return None, '', 'reply lost'
+        return True, task, ''
+
+    def cancel(self, task, requester):
+        self.cancels.append((task, requester))
+        return self.accept_cancel
+
+    def state(self, task):
+        return self.states.get(task)
+
+    def drop(self, task):
+        self.states.pop(task, None)
+
+
 def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
-    peers, start, status, stop, _ = system
-
-    class FakeRmf:
-        def __init__(self):
-            self.submits = []
-            self.states = {}
-
-        def available(self):
-            return True
-
-        def submit(self, waypoint, requester):
-            self.submits.append((waypoint, requester))
-            task = f'rmf-{len(self.submits)}'
-            self.states[task] = 'running'
-            return True, task, ''
-
-        def cancel(self, task, requester):
-            self.states[task] = 'canceled'
-            return True
-
-        def state(self, task):
-            return self.states.get(task)
-
-        def drop(self, task):
-            self.states.pop(task, None)
-
+    peers, start, status, _, _ = system
     rmf = FakeRmf()
-    peers.gateway._rmf = rmf
-    peers.gateway._enabled['navigate'] = True
+    peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
 
     # RMF owns the route, so a budget this gateway cannot measure is refused.
     bounded = start(capability='navigate', parameters='{"x":0.0,"y":0.0,"max_travel_m":5}')
-    assert not bounded.accepted and 'cannot be enforced' in bounded.detail
+    assert not bounded.ok and 'cannot be enforced' in bounded.detail
 
-    assert start(capability='navigate', parameters='{"x":0.0,"y":0.0}').accepted
-    wait(lambda: status().state == 'running')
+    assert start(capability='navigate', parameters='{"x":0.0,"y":0.0}').ok
+    wait(lambda: status()['state'] == 'running')
     time.sleep(0.6)
-    assert rmf.submits == [('bench', 'task_api')]
+    assert rmf.submits == [('bench', 'test/robot-task-gateway')]
 
     rmf.states['rmf-1'] = 'succeeded'
-    wait(lambda: status().state == 'succeeded')
+    wait(lambda: status()['state'] == 'succeeded')
+    assert status()['effect']['source'] == 'rmf'
     assert not rmf.states.get('rmf-1')
+
+
+def test_rmf_cancel_retries_and_waits_for_terminal_proof_after_restart(system):
+    peers, start, status, stop, restart = system
+    rmf = FakeRmf()
+    rmf.accept_cancel = False
+    peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
+    assert start(capability='navigate', parameters='{"waypoint":"bench"}').ok
+    wait(lambda: status()['state'] == 'running')
+    assert stop()['stop'] == 'stopping'
+    wait(lambda: len(rmf.cancels) >= 2)
+    assert status()['state'] == 'canceling'
+    assert status()['holding_resources']
+
+    rmf.accept_cancel = True
+    previous = len(rmf.cancels)
+    restart(rmf=rmf)
+    wait(lambda: len(rmf.cancels) > previous)
+    assert status()['stop'] != 'confirmed'
+    assert len(rmf.submits) == 1
+    assert rmf.cancels[-1][0] == 'rmf-1'
+
+    rmf.states['rmf-1'] = 'canceled'
+    wait(lambda: status()['state'] == 'canceled')
+    assert status()['stop'] == 'confirmed'
+    assert not status()['holding_resources']
+
+
+def test_rmf_missing_submit_reply_holds_resources_and_never_resubmits(system):
+    peers, start, status, stop, restart = system
+    rmf = FakeRmf()
+    rmf.answer = None
+    peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
+    assert start(capability='navigate', parameters='{"waypoint":"bench"}').ok
+    wait(lambda: status()['state'] == 'unknown')
+    restart(rmf=rmf)
+    assert stop()['accepted']
+    wait(lambda: status()['stop'] == 'uncertain')
+    assert status()['holding_resources']
+    assert len(rmf.submits) == 1
+    assert not rmf.cancels
 
 
 def test_arm_goals_plan_at_conservative_scaling():

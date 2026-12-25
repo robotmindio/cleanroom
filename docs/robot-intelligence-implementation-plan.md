@@ -1,17 +1,11 @@
 # Robot intelligence implementation plan
 
-Proposed 2026-10-14. This is a delivery plan for E9–E14 in
-[product readiness](product-readiness.md), grounded in this checkout and a
-read-only inspection of the adjacent Fiber source. It proposes APIs, policies
-and thresholds; none is installed or physically accepted by this document.
-
-Implementation status: software for slices 0–4 is implemented across cleanroom
-and the adjacent Fiber repository, using existing ROS navigation, camera
-registration, TF and Fiber governance. See the [implementation report](robot-intelligence-report.md)
-for delivered contracts, verification and remaining acceptance epics.
-Recognition accuracy, measured metric calibration, deployed canaries and attended
-moving-search acceptance remain open. Both perception and robot profiles are
-disabled by default. Slice 5 remains the explicitly separate expansion backlog.
+This October 2026 plan records the design for E9–E14 in
+[product readiness](product-readiness.md). The dated
+[implementation report](robot-intelligence-report.md) records delivery of the
+software for slices 0–4. For current behavior, see the
+[task contract](robot-tasks.md), [perception configuration](object-observations.md)
+and [deferred acceptance](../DEFERRED.md).
 
 ## First deliverable
 

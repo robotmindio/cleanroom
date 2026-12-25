@@ -7,9 +7,6 @@
   ],
   "allowed_services": [
     "/robot/capabilities",
-    "/robot/tasks/cancel",
-    "/robot/tasks/get",
-    "/robot/tasks/submit",
     "/robot/tasks/v2/cancel",
     "/robot/tasks/v2/compensate",
     "/robot/tasks/v2/events",

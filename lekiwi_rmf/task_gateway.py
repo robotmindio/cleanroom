@@ -9,7 +9,6 @@ import re
 from queue import Empty, SimpleQueue
 import time
 import uuid
-from typing import Any
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
@@ -27,7 +26,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rosidl_runtime_py.convert import message_to_ordereddict
-from sensor_msgs.msg import Image, JointState
+from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -41,17 +40,20 @@ from lekiwi_rmf.exploration import load_navigation_footprint, map_geometry, regi
 from lekiwi_rmf.exploration_owner_guard import owned_goal_id
 from lekiwi_rmf.latency_budget import LatencyBudget
 from lekiwi_rmf.srv import (
-    ApplyPerceptionProfile, CancelTask, GetTask, QuerySpatial, SetPerceptionQuery, SubmitTask, TaskApi,
+    ApplyPerceptionProfile, QuerySpatial, SetPerceptionQuery, TaskApi,
 )
 from lekiwi_rmf.perception_query import limits as query_limits
-from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, REFUSALS, TERMINAL, Refused, TaskJournal
+from lekiwi_rmf.task_capture import CAMERAS as CAPTURE_CAMERAS, TaskCapture
+from lekiwi_rmf.task_journal import (
+    CANCEL_REASONS, CAPABILITY_RESOURCES, REFUSALS, TASK_API_SCHEMA, TERMINAL, Refused, TaskJournal,
+)
 from lekiwi_rmf.navigation_pause import CODES as NAVIGATION_PAUSE_CODES, NavigationPause
 from lekiwi_rmf.navigation_targets import (
     DEFAULT_STANDOFF_M, MAX_STANDOFF_M, MIN_STANDOFF_M, NoStandoff, approach_pose,
 )
 from lekiwi_rmf.navigation_observer import NavigationObserver, server_instance
 from lekiwi_rmf.navigation_distance import NavigationDistance
-from lekiwi_rmf.rmf_navigation import RmfNavigation, load_waypoints, name_for_pose
+from lekiwi_rmf.rmf_navigation import RmfNavigation, RmfTaskExecutor, load_waypoints, name_for_pose
 from lekiwi_rmf.map_bundle import validate_map_bundle
 from lekiwi_rmf.motion_constraints import (
     GRIPPER_GROUP, GRIPPER_JOINT, GROUP, MAX_CONSTRAINTS, MAX_REGION_M, MAX_TIME_SEC as MOTION_MAX_TIME_SEC,
@@ -88,8 +90,7 @@ SEARCH_LIMITS = ('max_duration_sec', 'max_travel_m')
 # it: the accepted stopping distance (config/safety_acceptance.yaml, 0.45 m) rounded up. A budget
 # no larger than this could only be canceled at once, so it is refused instead.
 TRAVEL_STOP_RESERVE_M = 0.5
-# Schema 1 is SubmitTask/GetTask/CancelTask; schema 2 is the TaskApi services below.
-API_SCHEMAS = (1, 2)
+TASK_PARAMETER_BYTES = 4096
 TASK_API = {name: f'/robot/tasks/v2/{name}'
             for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')}
 # The joint and base-command mapping a plan was made for; a different body is refused, never guessed.
@@ -335,11 +336,10 @@ def _search_effect(state, result):
 
 def _skill_advertisement(gateway):
     return {'effective_defaults': {'parameters': {}},
-            'skills': [{**skill, 'requires_schema': 1 if skill['effects']['reversibility'] == 'reversible' else 2}
-                       for skill in gateway._skills],
+            'skills': gateway._skills,
             # The implementation kinds the runner executes, so a client acquires only runnable skills.
             'implementation_kinds': list(KINDS),
-            'effects': {'per_skill': True, 'undeclared': UNDECLARED_EFFECTS}, 'requires_schema': 'per_skill'}
+            'effects': {'per_skill': True, 'undeclared': UNDECLARED_EFFECTS}}
 
 
 _NUMBER, _METRES = {'type': 'number'}, {'type': 'number', 'unit': 'm'}
@@ -396,7 +396,8 @@ CAPABILITIES = {
         'goal': _navigate_goal, 'effective': _navigate_effective,
         'check': lambda gateway, values: gateway._check_navigation(values),
         'effects': {'reversibility': 'reversible', 'compensation': 'Navigate back to the starting pose.'},
-        'effect': lambda state, _result: {'kind': 'pose_reached', 'source': 'nav2'} if state == 'succeeded' else None,
+        'effect': lambda state, result: {'kind': 'pose_reached', 'source': 'rmf' if 'rmf_task_id' in result else 'nav2'}
+        if state == 'succeeded' else None,
         'reasons': ('budget_exhausted',),
         'advertise': lambda gateway: {'effective_defaults': {'yaw': 0.0, 'max_duration_sec': gateway._timeout},
                                       'targets': gateway.target_kinds()},
@@ -528,13 +529,13 @@ CAPABILITIES = {
         # the perception query so a production record is never taken mid-manoeuvre.
         'native': True, 'switch': ('allow_capture', True),
         'schema': {'properties': {
-            'camera': {'type': 'string', 'enum': ['front', 'wrist'], 'default': 'front'},
+            'camera': {'type': 'string', 'enum': list(CAPTURE_CAMERAS), 'default': 'front'},
             'label': {'type': 'string', 'pattern': '[A-Za-z0-9._-]{0,64}', 'default': ''},
             'max_age_sec': {'type': 'number', 'unit': 's', 'min': 0.1, 'max': 60.0, 'default': 2.0}}},
         'check': lambda gateway, values: gateway._check_capture(values),
         'effects': {'reversibility': 'reversible', 'compensation': 'Delete the artifact; no robot motion occurred.'},
         'advertise': lambda gateway: {'effective_defaults': {'camera': 'front', 'label': '', 'max_age_sec': 2.0},
-                                      'directory': str(gateway._capture_directory)},
+                                      'directory': str(gateway._capture.directory)},
         'description': 'Save one fresh image from a mounted camera to the capture directory and return its path, '
                        'sha256 and stamp. It never moves the base or arm; a stale frame is refused, never '
                        'returned as a new observation.'},
@@ -545,8 +546,8 @@ def task_values(capability, text):
     """Keep untrusted commands finite, small and limited to what the capability's descriptor states."""
     if capability not in CAPABILITIES:
         raise Refused('invalid_request', 'unsupported capability', field='capability')
-    if len(text.encode()) > 4096:
-        raise Refused('invalid_request', 'parameters exceed 4096 bytes')
+    if len(text.encode()) > TASK_PARAMETER_BYTES:
+        raise Refused('invalid_request', f'parameters exceed {TASK_PARAMETER_BYTES} bytes')
     try:
         values = json.loads(text)
     except RecursionError as error:
@@ -592,9 +593,6 @@ class TaskGateway(Node):
         self._base_authority = self.declare_parameter('base_authority', 'gateway').value
         if self._base_authority not in ('rmf', 'gateway'):
             raise ValueError("base_authority must be 'rmf' or 'gateway'")
-        if self._base_authority == 'rmf':
-            # RMF drives Nav2 itself; navigate remains admitted and is delegated.
-            self._enabled['navigate'] = True
         self._authority = AuthorityPolicy.load(
             self.declare_parameter('authority_policy_file',
                                    str(config_directory() / 'authority_policy.yaml')).value)
@@ -602,10 +600,8 @@ class TaskGateway(Node):
         self.declare_parameter('rmf_submit_service', '/submit_task')
         self.declare_parameter('rmf_cancel_service', '/cancel_task')
         self.declare_parameter('rmf_summary_topic', '/task_summary')
-        self._capture_directory = Path(
-            self.declare_parameter('capture_directory', str(Path.home() / '.ros/lekiwi/captures')).value
-        ).expanduser()
-        self._capture_topics = self._camera_topics()
+        self._capture = TaskCapture(self, self.declare_parameter(
+            'capture_directory', str(Path.home() / '.ros/lekiwi/captures')).value)
         # Empty selects config/robot_skills.yaml, as in the skill runner; set both or neither.
         self.declare_parameter('registry_file', '')
         self.declare_parameter('map_bundle', '')
@@ -629,10 +625,8 @@ class TaskGateway(Node):
             raise ValueError('navigation_timeout_sec must be positive and finite')
         self._journal = TaskJournal(self.get_parameter('database_path').value)
         self._waypoints = load_waypoints(self.get_parameter('nav_graph_file').value)
+        self._rmf_tasks = RmfTaskExecutor(self._journal, self._update, self._waypoints)
         self._rmf = None
-        self._rmf_active: dict[str, str] = {}
-        self._rmf_cancel_requested: set[str] = set()
-        self._frames: dict[str, tuple[float, int, Any]] = {}
         self._skill_effects = {skill['skill_id']: skill['effects'] for skill in self._skills}
         # Dispatched tasks observed live by this process; recovered ones stay uncertain until then.
         self._live = set()
@@ -671,10 +665,6 @@ class TaskGateway(Node):
             map_context = {'ready': True, 'map_id': hashlib.sha256(Path(bundle_path).read_bytes()).hexdigest(),
                            'epoch': uuid.uuid4().hex, 'started_at': self.get_clock().now().nanoseconds / 10**9}
         self._map_publisher.publish(String(data=json.dumps(map_context)))
-        # The newest frame per mounted camera backs the `capture` capability; the
-        # gateway keeps one image per topic, never a buffer.
-        for camera, topic in self._capture_topics.items():
-            self.create_subscription(Image, topic, lambda message, camera=camera: self._frame(camera, message), 1)
         # The measured arm pose backs a finished reach or gripper whose MoveIt result carries no
         # executed trajectory; the gateway keeps only the newest sample.
         self._measured = None
@@ -707,9 +697,6 @@ class TaskGateway(Node):
                                          lambda message, users=users: self._status(message, users), latched)
             (self._action_clients[capability], self._result_clients[capability],
              self._cancel_clients[capability]) = clients[name]
-        self.create_service(SubmitTask, '/robot/tasks/submit', self._submit)
-        self.create_service(GetTask, '/robot/tasks/get', self._get)
-        self.create_service(CancelTask, '/robot/tasks/cancel', self._cancel)
         self.create_service(Trigger, '/robot/capabilities', self._capabilities)
         for name, handler in (('validate', self._api_validate), ('submit', self._api_submit),
                               ('status', self._api_status), ('events', self._api_events),
@@ -741,44 +728,18 @@ class TaskGateway(Node):
         self._diagnostics = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
         self.create_timer(1.0, self._health, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.create_timer(0.2, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
-        self.create_timer(0.5, self._poll_rmf, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def _health(self):
         message = DiagnosticArray(status=[self._budget.status()])
         message.header.stamp = self.get_clock().now().to_msg()
         self._diagnostics.publish(message)
 
-    def _camera_topics(self):
-        """Camera name -> image topic, from the same profile the detector uses."""
-        try:
-            document = yaml.safe_load((config_directory() / 'object_cameras.yaml').read_text())
-        except (OSError, yaml.YAMLError):
-            document = {}
-        topics = {}
-        for name in ('front', 'wrist'):
-            entry = (document or {}).get(name) or {}
-            topic = entry.get('image_topic')
-            topics[name] = topic if isinstance(topic, str) and topic else f'/camera/{name}/image_raw'
-        return topics
-
-    def _frame(self, camera, message):
-        stamp = message.header.stamp.sec + message.header.stamp.nanosec / 10**9
-        self._frames[camera] = (time.monotonic(), stamp, message)
-
     def _measured_joints(self, message):
         self._measured = (time.monotonic(), dict(zip(message.name, message.position)))
 
-    def _fresh_frame(self, camera, max_age_sec):
-        frame = self._frames.get(camera)
-        if frame is None or time.monotonic() - frame[0] > max_age_sec:
-            return None
-        return frame
-
     def _check_capture(self, values):
         camera = values.get('camera', 'front')
-        if camera not in self._capture_topics:
-            raise Refused('invalid_request', 'unknown camera', field='camera')
-        if self._fresh_frame(camera, values.get('max_age_sec', 2.0)) is None:
+        if self._capture.fresh(camera, values.get('max_age_sec', 2.0)) is None:
             raise Refused('precondition_failed', f'{camera} camera has no fresh frame',
                           retryable=True, next_condition='wait_camera', field='camera')
 
@@ -808,69 +769,19 @@ class TaskGateway(Node):
             raise Refused('capability_unavailable', 'RMF dispatcher unavailable',
                           retryable=True, next_condition='wait_fleet')
 
-    def _dispatch_rmf(self, row, now):
-        identifier = row['id']
-        effective = json.loads(row['result']).get('_task', {}).get('effective_parameters') or {}
-        waypoint = effective.get('waypoint')
-        if not waypoint:
-            waypoint = name_for_pose(self._waypoints, effective.get('x', 0.0), effective.get('y', 0.0))
-        if not waypoint:
-            self._update(identifier, 'failed', 'no RMF waypoint resolves this target', code='executor_error')
-            return
-        ok, rmf_task, detail = self._rmf.submit(waypoint, row['owner'] or 'task_api')
-        if not ok:
-            self._update(identifier, 'failed', detail or 'RMF refused the task', code='executor_error')
-            return
-        self._journal.mark_dispatched(identifier, rmf_task)
-        self._sent.add(identifier)
-        self._started[identifier] = now
-        self._rmf_active[identifier] = rmf_task
-        self._update(identifier, 'running', f'RMF station task {rmf_task}')
-        self._publish_resources()
-
-    def _poll_rmf(self):
-        if self._rmf is None:
-            return
-        for identifier, rmf_task in list(self._rmf_active.items()):
-            row = self._row(identifier)
-            if row is None or row['state'] in TERMINAL:
-                self._rmf_active.pop(identifier, None)
-                self._rmf_cancel_requested.discard(identifier)
-                self._rmf.drop(rmf_task)
-                continue
-            if row['state'] == 'canceling' and identifier not in self._rmf_cancel_requested:
-                self._rmf_cancel_requested.add(identifier)
-                self._rmf.cancel(rmf_task, 'task_api')
-            state = self._rmf.state(rmf_task)
-            if state in TERMINAL:
-                self._update(identifier, state, f'RMF task {rmf_task} {state}')
-                self._rmf_active.pop(identifier, None)
-                self._rmf_cancel_requested.discard(identifier)
-                self._rmf.drop(rmf_task)
-
-    def _execute_capture(self, row, now):
+    def _execute_capture(self, row):
         identifier, values = row['id'], json.loads(row['parameters'])
         camera = values.get('camera', 'front')
-        frame = self._fresh_frame(camera, values.get('max_age_sec', 2.0))
+        frame = self._capture.fresh(camera, values.get('max_age_sec', 2.0))
         if frame is None:
             self._update(identifier, 'failed', 'camera frame went stale before dispatch', code='incomplete')
             return
         try:
-            import cv2
-            from cv_bridge import CvBridge
-
-            image = CvBridge().imgmsg_to_cv2(frame[2], desired_encoding='bgr8')
-            self._capture_directory.mkdir(parents=True, exist_ok=True)
-            suffix = f'-{values["label"]}' if values.get('label') else ''
-            path = self._capture_directory / f'{identifier}{suffix}.jpg'
-            if not cv2.imwrite(str(path), image):
-                raise RuntimeError(f'could not write {path}')
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            result = self._capture.save(identifier, camera, values.get('label', ''), frame)
         except Exception as error:  # noqa: BLE001 - a failed artifact is a failed task
             self._update(identifier, 'failed', f'capture failed: {error}', code='executor_error')
             return
-        self._update(identifier, 'succeeded', f'captured {path.name}',
-                     result={'path': str(path), 'sha256': digest, 'stamp': frame[1], 'camera': camera})
+        self._update(identifier, 'succeeded', f"captured {Path(result['path']).name}", result=result)
 
     def _active(self):
         return self._journal.active()
@@ -929,52 +840,43 @@ class TaskGateway(Node):
         return {**spec['schema'], 'properties': {name: {**item, **bounds.get(name, {})}
                                                  for name, item in spec['schema']['properties'].items()}}
 
-    def _admit(self, task_id, capability, parameters_json, request=None, dry_run=False):
-        """Every admission check for SubmitTask (no request) and the negotiated API, before any dispatch.
+    def _admit(self, request, *, dry_run=False):
+        """Validate a task before dispatch.
 
         Returns (row, summary): an existing row with no summary for an idempotent retry,
         no row for a dry run, or the newly admitted row.
         """
+        task_id, capability, values = self._envelope(request)
         if not isinstance(task_id, str) or not TASK_ID.match(task_id):
             raise Refused('invalid_request', 'task_id requires 1..128 ASCII letters, numbers, dots, hyphens or underscores')
-        try:
-            values = task_values(capability, parameters_json)
-        except Refused:
-            raise
-        except (ValueError, TypeError, OverflowError) as error:
-            raise Refused('invalid_request', str(error)) from error
-        parameters = json.dumps(values, sort_keys=True, allow_nan=False)
         spec = CAPABILITIES[capability]
+        check_object(spec['schema'], values)
+        parameters = json.dumps(values, sort_keys=True, allow_nan=False)
+        if len(parameters.encode()) > TASK_PARAMETER_BYTES:
+            raise Refused('invalid_request', f'parameters exceed {TASK_PARAMETER_BYTES} bytes')
         effects = self._effects(capability, values)
-        if request is None and effects['reversibility'] != 'reversible':
-            # Schema 1 reports an implementation that finished as succeeded; with effects
-            # that cannot be undone a client must see execution and effect separately.
-            raise Refused('schema_incompatible', f'{capability} has {effects["reversibility"]} effects; '
-                          'submit it through the task API schema 2')
-        compensates = (request or {}).get('compensates') or {}
+        compensates = request.get('compensates') or {}
         digest = hashlib.sha256(json.dumps(
             {'capability': capability, 'parameters': values, 'goal': request.get('goal'),
-             'compensates': compensates.get('task_id', '')}, sort_keys=True).encode()).hexdigest() if request else ''
+             'compensates': compensates.get('task_id', '')}, sort_keys=True).encode()).hexdigest()
         row = self._row(task_id)
         if row is not None:
-            same = (row['digest'] == digest if row['digest'] and digest
-                    else (row['capability'], row['parameters']) == (capability, parameters))
-            if not same:
-                raise Refused('identity_conflict', 'task_id already has different parameters', task_id=task_id)
+            if row['digest'] != digest:
+                raise Refused('identity_conflict',
+                              'task_id already has a different or unproven admission. Fetch its status.', task_id=task_id)
             # A retry after a lost reply returns what was admitted; it never sends a second goal.
             return row, None
         # The tracked limits and deadlines of this moment, exactly as the manifest states them.
         check_object(self._schema(capability), values, now=time.time())
         if not self._enabled[capability]:
             raise Refused('capability_unavailable', 'capability disabled by this deployment profile')
-        if request is not None and not self._authority.allows(request.get('owner', ''), capability):
-            raise Refused('authority_denied', f'{request.get("owner", "")} may not submit {capability}',
+        if not self._authority.allows(request['owner'], capability):
+            raise Refused('authority_denied', f'{request["owner"]} may not submit {capability}',
                           next_condition='use_owner')
         if 'check' in spec:
             spec['check'](self, values)
         resources = CAPABILITY_RESOURCES[capability]
-        if request is not None:
-            self._check_request(capability, request, resources, values)
+        self._check_request(capability, request, resources, values)
         self._journal.require_free(resources)
         if any(self._observed.values()) or self._children.busy():
             raise Refused('resource_busy', 'another ROS client has an active navigation, exploration, search, skill or arm goal',
@@ -986,23 +888,23 @@ class TaskGateway(Node):
                           retryable=True, next_condition='wait_capability_ready')
         effective = spec['effective'](self, values) if 'effective' in spec else None
         metadata = {'parameters': values, 'effective_parameters': effective}
+        if capability == 'navigate':
+            metadata['navigation_backend'] = 'rmf' if delegated else 'nav2'
         if capability == 'navigate' and 'max_travel_m' in values:
             meter = self._distance.status()
             if not meter['ready']:
                 raise Refused('precondition_failed', 'bounded navigation requires fresh odometry',
                               retryable=True, next_condition='wait_odometry')
             metadata['odometry_origin'] = {'epoch': meter['epoch'], 'meters': meter['meters']}
-        if request is not None:
-            metadata['request'] = {key: request[key] for key in
-                                   ('goal', 'body_profile', 'frame', 'units', 'authority') if key in request}
+        metadata['request'] = {key: request[key] for key in
+                               ('goal', 'body_profile', 'frame', 'units', 'authority') if key in request}
         summary = {'capability': capability, 'parameters': values, 'effective_parameters': effective,
                    'resources': list(resources), 'effects': effects, 'body_profile': BODY_PROFILE, 'digest': digest}
         if dry_run:
             return None, summary
         goal_id = bytes(owned_goal_id().uuid) if capability == 'navigate' else uuid.uuid4().bytes
         row = self._journal.admit(task_id, capability, parameters, goal_id, result={'_task': metadata},
-                                  resources=resources, owner=(request or {}).get('owner', ''),
-                                  api_schema=2 if request is not None else 1, digest=digest,
+                                  resources=resources, owner=request['owner'], digest=digest,
                                   compensates=compensates.get('task_id', ''))
         self._admitted_at[task_id] = time.monotonic()
         self._publish_resources()
@@ -1044,22 +946,14 @@ class TaskGateway(Node):
             self._journal.fence(compensates['task_id'], compensates['generation'], request['owner'], reconciled=True)
             self._journal.compensation_step(compensates['task_id'], capability, values)
 
-    def _submit(self, request, response):
-        try:
-            row, _ = self._admit(request.task_id, request.capability, request.parameters_json)
-            response.accepted, response.state, response.detail = True, row['state'], row['detail']
-        except (ValueError, TypeError, OverflowError) as error:
-            response.accepted, response.state, response.detail = False, 'rejected', str(error)
-        return response
-
     def _api(self, handler):
-        """One negotiated wrapper: an unsupported schema or payload is refused, never reinterpreted."""
+        """Decode and validate one task API request."""
         def call(request, response):
-            response.schema = 2
+            response.schema = TASK_API_SCHEMA
             try:
-                if request.schema != 2:
-                    raise Refused('schema_incompatible', f'this service speaks schema 2; the gateway supports {list(API_SCHEMAS)}',
-                                  supported=list(API_SCHEMAS))
+                if request.schema != TASK_API_SCHEMA:
+                    raise Refused('schema_incompatible', f'this service requires schema {TASK_API_SCHEMA}',
+                                  supported=[TASK_API_SCHEMA])
                 if len(request.request_json.encode()) > 32768:
                     raise Refused('invalid_request', 'request exceeds 32768 bytes')
                 values = json.loads(request.request_json or '{}')
@@ -1108,14 +1002,14 @@ class TaskGateway(Node):
         resources = values.get('resources')
         if resources is not None and (not isinstance(resources, list) or not all(isinstance(r, str) for r in resources)):
             raise Refused('invalid_request', 'resources is a list of resource names')
-        return values.get('task_id'), values['capability'], json.dumps(parameters, allow_nan=False), values
+        return values.get('task_id'), values['capability'], parameters
 
     def _api_validate(self, values):
-        row, summary = self._admit(*self._envelope(values), dry_run=True)
+        row, summary = self._admit(values, dry_run=True)
         return {'valid': True, 'existing': self._view(row) if row is not None else None, 'request': summary}
 
     def _api_submit(self, values):
-        row, summary = self._admit(*self._envelope(values))
+        row, summary = self._admit(values)
         return {'admitted': summary is not None, 'existing': summary is None, 'task': self._view(row)}
 
     def _task_row(self, values):
@@ -1261,10 +1155,6 @@ class TaskGateway(Node):
         effects = self._effects(row['capability'], json.loads(row['parameters']))
         compensation = json.loads(row['compensation'] or 'null')
         request = metadata.get('request', {})
-        receipt = json.loads(row['cancel_receipt'] or 'null')
-        if receipt is None and row['cancel_requested']:
-            receipt = {'receipt_id': None, 'task_id': identifier,
-                       'reason': 'deadline' if row['cancel_requested'] == 2 else 'requested'}
         return {
             'task_id': identifier, 'capability': row['capability'], 'state': state, 'detail': row['detail'],
             # The stable reason of a pause, an unconfirmed state or a terminal result; `detail` is for people.
@@ -1273,9 +1163,10 @@ class TaskGateway(Node):
             'reconciled': row['reconciled_generation'] == row['generation'],
             'resources': json.loads(row['resources']), 'holding_resources': not terminal,
             'execution': {'phase': phase, 'dispatched': bool(row['dispatched']), 'outcome': outcome},
-            'cancel': receipt, 'stop': stop, 'effect': effect,
+            'cancel': json.loads(row['cancel_receipt'] or 'null'),
+            'cancel_reason': CANCEL_REASONS.get(row['cancel_requested']), 'stop': stop, 'effect': effect,
             # Only the authorized verifier can credit the goal; the robot never does.
-            'goal': {**request.get('goal', {}), 'verified': None, 'verifier': 'recuriant'},
+            'goal': {**(request.get('goal') or {}), 'verified': None, 'verifier': 'recuriant'},
             'effects': effects, 'compensation': compensation,
             'compensation_required': (terminal and bool(row['dispatched']) and state != 'succeeded'
                                       and not result.get('goal_rejected')
@@ -1304,27 +1195,6 @@ class TaskGateway(Node):
         if snapshot != self._resource_snapshot:
             self._resource_snapshot = snapshot
             self._resources.publish(String(data=json.dumps(snapshot, sort_keys=True)))
-
-    def _get(self, request, response):
-        row = self._row(request.task_id)
-        response.found = row is not None
-        if row is not None:
-            response.capability, response.state, response.detail, response.result_json = row['capability'], row['state'], row['detail'], row['result']
-        return response
-
-    def _cancel(self, request, response):
-        active = self._active()
-        identifier = request.task_id or (active[0]['id'] if active else '')
-        row = self._row(identifier)
-        if row is None:
-            response.detail = 'task not found'
-            return response
-        if row['state'] not in TERMINAL:
-            self._journal.request_cancel(identifier, requester='CancelTask')
-            self._update(identifier, 'canceling', 'cancellation requested; awaiting terminal ROS result')
-        row = self._row(identifier)
-        response.accepted, response.state, response.detail = True, row['state'], row['detail']
-        return response
 
     def _explore_defaults(self, message):
         try:
@@ -1362,11 +1232,9 @@ class TaskGateway(Node):
         properties, effects = schema['properties'], spec['effects']
         preconditions = [
             {'condition': 'capability_enabled', 'switch': spec['switch'][0], 'satisfied': bool(self._enabled[name])}]
-        if spec.get('native'):
-            preconditions.append({'condition': 'camera_topics', 'satisfied': bool(self._capture_topics)})
-        elif name == 'navigate' and self._rmf is not None:
+        if name == 'navigate' and self._rmf is not None:
             preconditions.append({'condition': 'rmf_available', 'satisfied': self._rmf.available()})
-        else:
+        elif not spec.get('native'):
             preconditions.append({'condition': 'action_server_ready', 'action': spec['action'][0],
                                   'satisfied': self._action_clients[name].server_is_ready()})
         if name == 'skill':
@@ -1382,7 +1250,6 @@ class TaskGateway(Node):
             'description': spec['description'], 'resources': list(CAPABILITY_RESOURCES[name]),
             'units': {key: item['unit'] for key, item in properties.items() if 'unit' in item},
             'frame': spec.get('frame'), 'effects': effects,
-            'requires_schema': 1 if effects and effects['reversibility'] == 'reversible' else 2,
             # What validation enforces, what the capability holds and needs, and how it can end.
             'schema': {**schema, 'resources': list(CAPABILITY_RESOURCES[name]), 'preconditions': preconditions,
                        'reason_codes': [*TERMINAL_CODES, *spec.get('reasons', ())]},
@@ -1407,14 +1274,13 @@ class TaskGateway(Node):
                              'paused': list(PAUSE_CODES), 'unknown': list(UNKNOWN_CODES)},
             'refusals': {code: {'retryable': retryable, 'next_condition': condition}
                          for code, (retryable, condition) in REFUSALS.items()},
-            'task_api': {'schemas': list(API_SCHEMAS), 'type': 'lekiwi_rmf/srv/TaskApi', 'services': TASK_API,
+            'task_api': {'schemas': [TASK_API_SCHEMA], 'type': 'lekiwi_rmf/srv/TaskApi', 'services': TASK_API,
                          'body_profile': self._body_profile(), 'journal_id': self._journal.journal_id,
                          'resources': self._journal.resource_state(), 'resource_topic': '/robot/resources',
                          'description': ('Schema 2 separates admission, execution, stop and effect evidence; '
                                          'grants a generation (fencing token) per owner; serializes tasks whose '
                                          'resources overlap; returns cancel receipts; and replays journal events '
-                                         'from a cursor. Capabilities with requires_schema 2 are refused through '
-                                         'SubmitTask.')},
+                                         'from a cursor.')},
             # Each observation record states its own `grounding` and `position`; the gateway sees neither.
             'observations': {'available': self._observation_status.service_is_ready(),
                              'schema': 1, 'grounding': 'per_observation',
@@ -1474,7 +1340,6 @@ class TaskGateway(Node):
                                        'only for the scene they were computed in.')},
             'examples': [{'capability': 'explore', 'parameters': {}},
                          {'capability': 'explore', 'parameters': {'revisit_known': True}}],
-            'services': {'submit': '/robot/tasks/submit', 'get': '/robot/tasks/get', 'cancel': '/robot/tasks/cancel'},
             'events': '/robot/tasks/events'})
         return response
 
@@ -1644,11 +1509,8 @@ class TaskGateway(Node):
             self._update(identifier, 'failed', 'capability disabled by this deployment profile before submission',
                          code='capability_disabled')
             return
-        if capability == 'navigate' and self._rmf is not None:
-            self._dispatch_rmf(row, now)
-            return
         if CAPABILITIES[capability].get('native'):
-            self._execute_capture(row, now)
+            self._execute_capture(row)
             return
         if any(self._observed.values()) or self._children.busy():
             return
@@ -1712,13 +1574,9 @@ class TaskGateway(Node):
         for row in self._active():
             identifier, capability = row['id'], row['capability']
             goal_id = UUID(uuid=list(row['goal_id']))
-            if capability == 'navigate' and self._rmf is not None:
-                # RMF owns this task: submit once, then let _poll_rmf follow the summary.
-                if row['cancel_requested']:
-                    self._update(identifier, 'canceled', 'canceled before RMF submission',
-                                 code='canceled_before_dispatch')
-                elif identifier not in self._sent:
-                    self._dispatch(row, now)
+            if capability == 'navigate' and self._rmf_tasks.owns(row, self._rmf is not None):
+                if self._rmf_tasks.advance(row, now, self._rmf, self._enabled[capability]):
+                    self._live.add(identifier)
                 continue
             if capability == 'navigate' and not row['cancel_requested']:
                 metadata = json.loads(row['result']).get('_task', {})

@@ -1,6 +1,7 @@
 """Robot-local data classes, and backup, restore and index rebuild reconciling records with evidence (T-32)."""
 
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import pytest
 import yaml
 
+from lekiwi_rmf import robot_data
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.object_observations import ObservationStore, observation
 from lekiwi_rmf.robot_data import CLASSES, SUPPORTED_VERSIONS, audit, backup, load_policy, read_backup, restore, store_paths, verify
@@ -82,6 +84,11 @@ def test_malformed_policies_are_rejected(tmp_path, change):
 def test_backup_restore_round_trip_rebuilds_indexes_and_reconciles_evidence(tmp_path, domain, sim):
     home, target = tmp_path / 'robot', tmp_path / 'replacement'
     paths, documents = populated(home, domain, sim)
+    with closing(TaskJournal(paths['task_journal'])) as journal:
+        receipt = journal.request_cancel('task-1', reason=2, requester='fixture')
+        journal.update('task-1', 'canceled', 'confirmed stop', {'stopped': True})
+        original_task = dict(journal.row('task-1'))
+        original_events = journal.events_since(0)
     manifest = backup(home, tmp_path / 'backup', domain=domain, sim=sim)
     assert set(manifest['stores']) == {'task_journal', 'observations', 'spatial_memory', 'arm_calibration'}
     assert manifest['absent'] == [] and manifest['artifacts']['models']['yolox/weights.onnx']['size'] == 7
@@ -98,9 +105,10 @@ def test_backup_restore_round_trip_rebuilds_indexes_and_reconciles_evidence(tmp_
                for name in ('task_journal', 'observations', 'spatial_memory'))
     # The owners reopen what was restored, with the same records and identities.
     restored = store_paths(load_policy(), target, domain, sim)
-    journal = TaskJournal(restored['task_journal'])
-    assert journal.row('task-1')['capability'] == 'explore'
-    journal.close()
+    with closing(TaskJournal(restored['task_journal'])) as journal:
+        assert dict(journal.row('task-1')) == original_task
+        assert journal.events_since(0) == original_events
+        assert journal.request_cancel('task-1') == receipt
     store = ObservationStore(restored['observations'])
     try:
         ids = {item['id'] for item in store.query('{"limit": 10}')['observations']}
@@ -140,6 +148,60 @@ def test_restore_keeps_replaced_files_and_refuses_corrupt_backups_or_running_nod
     (tmp_path / 'backup' / manifest['stores']['observations']['file']).write_bytes(b'corrupt')
     with pytest.raises(ValueError, match='missing or corrupt'):
         read_backup(tmp_path / 'backup')
+
+
+@pytest.mark.parametrize('version,error,message', (
+    (5, RuntimeError, 'incomplete task journal'),
+    (3, ValueError, 'unreadable task journal in backup'),
+))
+def test_restore_refuses_incomplete_journals_before_replacement(tmp_path, version, error, message):
+    policy = load_policy()
+    source, target, archive = tmp_path / 'source', tmp_path / 'target', tmp_path / 'backup'
+    source_path = store_paths(policy, source, 0, False)['task_journal']
+    target_path = store_paths(policy, target, 0, False)['task_journal']
+    TaskJournal(source_path).close()
+    with sqlite3.connect(source_path) as database:
+        if version == 5:
+            database.execute('DELETE FROM meta')
+        else:
+            database.execute('DROP TABLE tasks')
+            database.execute(f'PRAGMA user_version={version}')
+    backup(source, archive, policy=policy)
+
+    journal = TaskJournal(target_path)
+    journal.admit('live', 'explore', '{}', bytes(16), resources=('base',))
+    journal.close()
+    contents = target_path.read_bytes()
+    with pytest.raises(error, match=message):
+        restore(archive, target, policy=policy)
+    assert target_path.read_bytes() == contents
+    assert not verify(source, policy=policy)['healthy']
+
+
+def test_restore_refuses_a_changed_snapshot_before_replacing_other_stores(tmp_path, monkeypatch):
+    policy = load_policy()
+    source, target, archive = tmp_path / 'source', tmp_path / 'target', tmp_path / 'backup'
+    for home, calibration in ((source, '{"arm": {"fixture": "source"}}'),
+                              (target, '{"arm": {"fixture": "target"}}')):
+        paths = store_paths(policy, home)
+        TaskJournal(paths['task_journal']).close()
+        paths['arm_calibration'].write_text(calibration)
+    manifest = backup(source, archive, policy=policy)
+    snapshot = archive / manifest['stores']['task_journal']['file']
+    installed = store_paths(policy, target)
+    before = {name: installed[name].read_bytes() for name in manifest['stores']}
+    copyfile = robot_data.shutil.copyfile
+
+    def change_source_before_copy(source_path, destination, **kwargs):
+        if source_path == snapshot:
+            with sqlite3.connect(source_path) as database:
+                database.execute('DELETE FROM meta')
+        return copyfile(source_path, destination, **kwargs)
+
+    monkeypatch.setattr(robot_data.shutil, 'copyfile', change_source_before_copy)
+    with pytest.raises(ValueError, match='task_journal in the backup is missing or corrupt'):
+        restore(archive, target, policy=policy)
+    assert {name: installed[name].read_bytes() for name in before} == before
 
 
 def test_audit_reports_class_data_beyond_its_mode(tmp_path):
@@ -241,13 +303,14 @@ def test_cli_backs_up_and_verifies_a_home(tmp_path):
 
 @pytest.mark.parametrize('name, owner', [('task_journal', TaskJournal), ('observations', ObservationStore)])
 def test_restored_schema_versions_are_judged_as_their_owner_would(tmp_path, name, owner):
-    """T-61: an older restored schema is opened and migrated by its owner; a newer one is refused, not guessed."""
+    """T-61: verify and open the current owner schema and refuse a future version."""
     home = tmp_path / 'robot'
     path = store_paths(load_policy(), home)[name]
     path.parent.mkdir(parents=True)
     newest = max(SUPPORTED_VERSIONS[name])
     for version, supported in ((newest, True), (newest + 1, False)):
         path.unlink(missing_ok=True)
+        owner(path).close()
         database = sqlite3.connect(path)
         database.execute(f'PRAGMA user_version={version}')
         database.close()
