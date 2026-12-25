@@ -45,6 +45,7 @@ def _slam(context):
     if type(search) is not bool:
         raise ValueError('allow_search must be a YAML boolean')
     search = search and not (topology.static_map or topology.start_rmf) and camera_on and (topology.sim or dual_rgbd)
+    sim_search_depth = search and topology.sim
     wait_for_loop = rtabmap_waits_for_loop(context)
     actions = [] if wait_for_loop else [LogInfo(
         msg="RTAB-Map mapping starts a new session immediately; "
@@ -72,6 +73,9 @@ def _slam(context):
             # registration supports both cameras using their measured depth.
             "Vis/EstimationType": "0" if dual_rgbd else "1",
             "subscribe_depth": camera_on and not dual_rgbd,
+            # The simulator publishes delayed depth with sensor-data QoS. The
+            # projected image retains that reliability setting on its way to SLAM.
+            **({"qos_image": 2} if sim_search_depth else {}),
             "subscribe_rgbd": dual_rgbd,
             "rgbd_cameras": 0 if dual_rgbd and not search else 1,
             "subscribe_scan_cloud": lidar_on,
@@ -153,12 +157,12 @@ def _slam(context):
                 "decimation": 2, "fill_holes_size": 0 if search else 2,
                 "fill_iterations": 0 if search else 1,
                 "fill_holes_error": 0.05, "wait_for_transform": 0.1,
-                "qos": 1, "qos_camera_info": 1,
+                "qos": 2 if sim_search_depth else 1, "qos_camera_info": 1,
                 # 25 Hz calibration must survive the slower range/image
                 # interval; five metadata samples cover only 0.2 seconds.
                 "topic_queue_size": 5, "sync_queue_size": 30,
             }],
-            remappings=[("cloud", "/camera/depth/points" if search and topology.sim else "/slam/cloud"),
+            remappings=[("cloud", "/camera/depth/points" if sim_search_depth else "/slam/cloud"),
                         ("camera_info", FRONT_CAMERA_INFO),
                         ("image_raw", FRONT_DEPTH)],
             output="screen",

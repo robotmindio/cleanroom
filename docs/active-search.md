@@ -117,7 +117,8 @@ native Astra RGB-D stream for mapping occupancy, excluding the front view's
 depth reprojected from the merged navigation cloud. A real deployment without
 the Astra keeps search unavailable and retains its ordinary mapping mode.
 In simulation the depth projection uses only
-the front depth camera's own point cloud, without filling holes. The ordinary
+the front depth camera's own point cloud, without filling holes. The depth
+projection and RTAB-Map use sensor-data reliability for that simulated stream. The ordinary
 search-disabled mapping configuration is unchanged. Mapping also updates
 while stationary, so new depth frames can produce fresh geometry during a
 search dwell. Camera calibration and the resulting free-space coverage still

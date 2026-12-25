@@ -38,8 +38,10 @@ def test_search_requires_3d_ray_tracing_from_a_real_camera_origin(monkeypatch, p
     assert depth['parameters']['fill_holes_size'] == depth['parameters']['fill_iterations'] == 0
     if profile == 'sim':
         assert ['cloud', '/camera/depth/points'] in depth['remappings']
+        assert depth['parameters']['qos'] == parameters['qos_image'] == 2
     else:
         assert parameters['subscribe_rgbd'] and not parameters['subscribe_depth']
+        assert depth['parameters']['qos'] == 1
         assert ['rgbd_image', '/slam/astra/rgbd_image'] in mapper['remappings']
 
 
