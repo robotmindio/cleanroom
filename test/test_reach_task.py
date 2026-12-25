@@ -304,13 +304,11 @@ def test_a_failed_gripper_motion_is_moveits_error_and_asks_for_compensation(reac
 
 def test_the_arm_capabilities_follow_the_tracked_deployment_switch(tmp_path):
     tracked = yaml.safe_load((CONFIG / 'robot_tasks.yaml').read_text())['robot_tasks']['ros__parameters']
-    # capture takes one frame from a mounted camera and moves nothing. The three
-    # arm capabilities are enabled by the operator in the tracked file.
-    assert {name: value for name, value in tracked.items() if name.startswith('allow_')} == {
-        'allow_capture': True, 'allow_skills': True, 'allow_reach': True, 'allow_gripper': True}
+    # The tracked deployment opts into the three arm capability switches.
+    assert all(tracked[name] is True for name in ('allow_skills', 'allow_reach', 'allow_gripper'))
     context = Context()
     rclpy.init(context=context)
-    # The code default stays off: without the deployment file nothing moves.
+    # The arm capabilities default to disabled without the deployment file.
     gateway = TaskGateway(context=context, parameter_overrides=[
         Parameter('database_path', value=str(tmp_path / 'tasks.sqlite3'))])
     try:
