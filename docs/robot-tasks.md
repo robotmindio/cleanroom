@@ -122,20 +122,17 @@ unmapped, `change_standoff` when all of it is mapped and blocked,
 `needs_localization` without a `map` to `base_footprint` transform younger than
 the explorer's `data_timeout_sec`. Nav2 still plans and validates the route.
 
-An object target is the point target of an entry's position in the current map
-revision. The entry is what the robot last observed, not a verified place:
-`resolved` repeats its `object_id`, `label`, `state`, `method`, `sigma_m`,
-`qualified`, `last_seen_unix_sec`, `map_ref`, `revision` and the map's
-`verification` (`last_observed`), so the caller knows it is navigating to an
-estimate, unqualified for every deployed method. A `present` or `unconfirmed`
-entry is accepted. The request is refused, with `field` `target.object` unless
-stated:
+An object target is the point target of a `present` entry with qualified metric
+geometry in the active map revision. The last sighting must fall within the
+tracked `search_max_age_sec` evidence window. The result carries the object ID,
+method, uncertainty, sighting time, map revision and `last_observed` verification
+label. The request is refused with `field` `target.object` unless specified below.
 
 | Refusal | `next_condition` | When |
 | --- | --- | --- |
 | `precondition_failed` | `wait_object_map` (retryable) | the object map is not answering |
 | `not_found` | `query_objects` | no entry has this `object_id` (`target.object.object_id`) |
-| `precondition_failed` | `run_search` (retryable) | the entry is `absent_at_last_place` (`object_state`), or is only a direction without a point (`method`) |
+| `precondition_failed` | `run_search` (retryable) | the entry is unconfirmed or absent, lacks qualified metric geometry, or its sighting is stale |
 | `site_mismatch`, `revision_unknown`, `map_unaligned` or `precondition_failed` | `refresh_reference` | the entry cannot be placed in the current map (`spatial_code` is the map's `position_unavailable_reason`), or lives in a map without alignment to the one the robot is in |
 | `precondition_failed` | `needs_localization` (retryable) | the robot is not localized in a known map |
 | `precondition_failed` | `change_standoff` (`target.object.standoff_m`), or `run_search` (retryable) when no permitted standoff is wide enough | `sigma_m` exceeds `object_target_max_sigma_ratio` × `standoff_m`; `sigma_m` and `max_sigma_m` are stated |

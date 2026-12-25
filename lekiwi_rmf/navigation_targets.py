@@ -9,6 +9,8 @@ on known free cells. Nav2 still plans and validates the route.
 import math
 
 from lekiwi_rmf.exploration import footprint_is_free, known_safe_cells, world_to_cell
+from lekiwi_rmf.object_map import SCHEMA as OBJECT_MAP_SCHEMA
+from lekiwi_rmf.task_journal import Refused
 
 # The body reaches 0.274 m ahead of its origin; closer than that the point would be under it.
 MIN_STANDOFF_M, DEFAULT_STANDOFF_M, MAX_STANDOFF_M = 0.3, 0.6, 3.0
@@ -68,3 +70,69 @@ def approach_pose(grid, resolution, origin, point, standoff, robot, *, clearance
               and footprint_is_free(grid, resolution, origin, position, yaw, footprint, free_threshold)):
             return position[0], position[1], yaw
     raise NoStandoff(unmapped)
+
+
+def object_standoff_target(answer, identifier, standoff, sigma_ratio, now, max_age):
+    """Validate a landmark in the active map before planning a standoff pose."""
+    def refused(code, detail, condition, retryable=False, field='target.object', **data):
+        return Refused(code, detail, retryable=retryable, next_condition=condition, field=field, **data)
+
+    try:
+        if answer['schema'] != OBJECT_MAP_SCHEMA:
+            raise refused('precondition_failed', f'the object map answers {answer["schema"]}, not '
+                          f'{OBJECT_MAP_SCHEMA}', 'fix_deployment')
+        entry = next((item for item in answer['objects'] if item['object_id'] == identifier), None)
+        if entry is None:
+            raise refused('not_found', 'the object map has no entry with this object_id', 'query_objects',
+                          field='target.object.object_id')
+        state, position, sigma = entry['state'], entry['position'], entry['sigma_m']
+        if state != 'present':
+            raise refused('precondition_failed', 'the object is not confirmed at its last place',
+                          'run_search', retryable=True, object_state=state)
+        if position is None and 'position_unavailable_reason' in entry:
+            code = entry['position_unavailable_reason']
+            raise refused(code if code in ('site_mismatch', 'map_unaligned', 'revision_unknown')
+                          else 'precondition_failed', f'the object has no place in the current map: {code}',
+                          'refresh_reference', spatial_code=code)
+        if position is None:
+            raise refused('precondition_failed', f'the object is known only as a direction ({entry["method"]}), '
+                          'not as a point', 'run_search', retryable=True, method=entry['method'])
+        if not answer['localized']:
+            raise refused('precondition_failed', 'the robot is not localized in a known map', 'needs_localization',
+                          retryable=True)
+        if entry['map_ref'] != answer['map']['map_ref']:
+            raise refused('map_unaligned', 'the object is in a map that has no alignment with the one the '
+                          'robot is in', 'refresh_reference')
+        if entry['revision'] != answer['map']['revision']:
+            raise refused('revision_unknown', 'the object and active map disagree on the revision',
+                          'refresh_reference')
+        if entry['qualified'] is not True:
+            raise refused('precondition_failed', 'the object has no qualified metric position',
+                          'run_search', retryable=True, method=entry['method'])
+        seen = entry['last_seen_unix_sec']
+        if type(seen) not in (int, float) or not math.isfinite(seen):
+            raise TypeError('last_seen_unix_sec must be finite')
+        if not -0.3 <= now - seen <= max_age:
+            raise refused('precondition_failed', 'the last object sighting is outside the evidence window',
+                          'run_search', retryable=True)
+        point = (position['x'], position['y'])
+        if any(type(value) not in (float, int) or not math.isfinite(value) for value in (*point, sigma)) or sigma < 0:
+            raise TypeError('position and sigma_m must be finite numbers')
+        # The pose stands standoff_m from the estimate and faces it. With the object one sigma_m away
+        # from the estimate, the tracked 0.5 keeps it at least half the standoff from the base and
+        # within 30 degrees of its heading; beyond that the robot may stop on the object or beside it.
+        limit = sigma_ratio * standoff
+        if sigma > limit:
+            wider = sigma <= sigma_ratio * MAX_STANDOFF_M
+            raise refused('precondition_failed', f'the object estimate is uncertain by {sigma} m, more than '
+                          f'{limit:.3f} m ({sigma_ratio} of the standoff)',
+                          'change_standoff' if wider else 'run_search', retryable=not wider,
+                          field='target.object.standoff_m' if wider else 'target.object',
+                          sigma_m=sigma, max_sigma_m=limit)
+        resolved = {name: entry[name] for name in ('object_id', 'label', 'state', 'method', 'sigma_m', 'qualified',
+                                                   'last_seen_unix_sec', 'map_ref', 'revision')}
+        resolved['verification'] = answer['verification']
+    except (KeyError, TypeError) as error:
+        raise refused('precondition_failed', f'the object map answer is malformed: {error!r}',
+                      'fix_deployment') from error
+    return point, resolved

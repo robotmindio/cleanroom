@@ -20,6 +20,7 @@ import numpy as np
 
 from lekiwi_rmf.coverage_search import normalize_label, pose_from_transform
 from lekiwi_rmf.object_estimates import METHODS, Wedge, estimates, triangulated
+from lekiwi_rmf.perception_query import observation_query_labels
 from lekiwi_rmf.spatial_anchors import SpatialError, Transform
 
 SCHEMA = 'lekiwi.object_map/1'
@@ -69,16 +70,6 @@ class Absence:
     """
     profile: object
     models: dict
-
-
-def query_labels(record):
-    """The normalized labels an open-vocabulary frame was asked for; None for a closed catalogue frame."""
-    if record.get('vocabulary') != 'open':
-        return None
-    query = record.get('query') if isinstance(record.get('query'), dict) else {}
-    names = list(query.get('labels') or []) + [item.get('name') for item in query.get('concepts') or []
-                                               if isinstance(item, dict)]
-    return {normalize_label(name) for name in names if isinstance(name, str)}
 
 
 def parse_query(text):
@@ -219,6 +210,10 @@ class ObjectMap:
         cursor = self.cursor()
         if cursor is not None and cursor[0] == epoch and record['sequence'] <= cursor[1]:
             return {'skipped': 'already_ingested'}
+        try:
+            asked = observation_query_labels(record)
+        except ValueError:
+            return {'skipped': 'invalid_query'}
         stamp = record['stamp']['sec'] + record['stamp']['nanosec'] / 1e9
         map_pose = record.get('map_pose')
         if not map_pose:
@@ -242,12 +237,15 @@ class ObjectMap:
         counts = dict.fromkeys(('created', 'updated', 'ambiguous', 'unplaced', 'capacity', 'missed'), 0)
         sightings = []
         for detection in record.get('detections', []):
+            label = normalize_label(detection['label'])
+            if asked is not None and label not in asked:
+                continue
             found = estimates(detection, record['frame_id'], camera, record['height'], pose, camera_in_map, octomap,
                               max_range_m=self.limits.max_range_m, max_tilt_rad=self.limits.max_tilt_rad)
             placed = next((item for item in found if item['map_xyz'] is not None), None)
             wedge = next((item['wedge'] for item in found if item['wedge'] is not None), None)
             sightings.append({
-                'label': normalize_label(detection['label']), 'score': float(detection['score']),
+                'label': label, 'score': float(detection['score']),
                 'estimate': placed or (found[-1] if found else None), 'crossings': {},
                 'point': None if placed is None else capture['to_now'].apply(placed['map_xyz']),
                 'wedge': None if wedge is None else _wedge([capture['to_now'].apply(p) for p in _points(wedge)]),
@@ -287,7 +285,7 @@ class ObjectMap:
                     counts['ambiguous'] += 1
             if absence is not None and octomap is not None:
                 counts['missed'] = self._absences(record, capture, pose, camera, octomap, absence, sightings,
-                                                  target, touched)
+                                                  target, touched, asked)
             self._prune(stamp)
             self._set_cursor(epoch, record['sequence'], evicted)
         return counts
@@ -412,7 +410,7 @@ class ObjectMap:
 
     # ── forgetting by evidence ───────────────────────────────────────────────
 
-    def _absences(self, record, capture, pose, camera, octomap, absence, sightings, target, touched):
+    def _absences(self, record, capture, pose, camera, octomap, absence, sightings, target, touched, asked):
         """Count this capture against entries whose whole uncertainty square it saw empty.
 
         The gates are QueryCoverage.add's: an admitted model under its admitted
@@ -425,7 +423,7 @@ class ObjectMap:
         if (admitted is None or (record.get('profile') or {}).get('revision') != admitted[0]
                 or (profile.require_stationary and record.get('stationary') is not True)):
             return 0
-        asked, reach = query_labels(record), profile.range_limit(camera)
+        reach = profile.range_limit(camera)
         back = capture['to_now'].inverse()
         entries = self._entries(
             target.map_ref, "state IN ('present','unconfirmed') AND height_known=1 AND anchor_xyz IS NOT NULL "

@@ -155,6 +155,21 @@ def recorded_query(document):
     return query
 
 
+def observation_query_labels(record):
+    """Return the labels this capture can answer, or None for the model's closed catalogue."""
+    vocabulary = record.get('vocabulary')
+    if vocabulary == 'closed' and 'query' not in record:
+        return None
+    query = record.get('query')
+    if (vocabulary != 'open' or not isinstance(query, dict)
+            or any(not isinstance(query.get(key, []), list) for key in ('parts', 'concepts'))):
+        raise ValueError('invalid observation vocabulary or query')
+    try:
+        return recorded_query(query).reportable
+    except (TypeError, KeyError) as error:
+        raise ValueError('invalid observation query') from error
+
+
 def limits():
     return {'max_labels': MAX_LABELS, 'max_label_chars': MAX_LABEL_CHARS, 'max_prompt_chars': MAX_PROMPT_CHARS,
             'max_concepts': 4, 'max_concept_prompts': 4}

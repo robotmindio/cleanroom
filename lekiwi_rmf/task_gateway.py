@@ -49,7 +49,8 @@ from lekiwi_rmf.task_journal import (
 )
 from lekiwi_rmf.navigation_pause import CODES as NAVIGATION_PAUSE_CODES, NavigationPause
 from lekiwi_rmf.navigation_targets import (
-    DEFAULT_STANDOFF_M, MAX_STANDOFF_M, MIN_STANDOFF_M, NoStandoff, approach_pose,
+    DEFAULT_STANDOFF_M, MAX_STANDOFF_M, MIN_STANDOFF_M, OBJECT_MAP_SCHEMA, NoStandoff, approach_pose,
+    object_standoff_target,
 )
 from lekiwi_rmf.navigation_observer import NavigationObserver, server_instance
 from lekiwi_rmf.navigation_distance import NavigationDistance
@@ -82,8 +83,6 @@ GRIPPER_STATES = {name: joints[GRIPPER_JOINT]
 MOTION_SERVICE = '/robot/motion/solve'
 SPATIAL_SERVICE = '/robot/spatial/query'
 OBJECTS_SERVICE = '/robot/objects/query'
-# The object map's answer schema (lekiwi_rmf/object_map.py); an answer under another is refused.
-OBJECT_MAP_SCHEMA = 'lekiwi.object_map/1'
 # The most entries one object query returns, newest sighting first.
 SEARCH_LIMITS = ('max_duration_sec', 'max_travel_m')
 # A bounded navigation is canceled this far before its travel budget, so the base stops inside
@@ -1758,7 +1757,7 @@ class TaskGateway(Node):
         # A standoff pose is admitted with the explorer's own tracked clearance and the footprint Nav2 runs.
         explorer = yaml.safe_load((config_directory() / 'exploration.yaml').read_text())['robot_explorer']['ros__parameters']
         self._standoff = {name: explorer[name] for name in ('clearance_m', 'free_threshold', 'max_map_cells',
-                                                           'data_timeout_sec')}
+                                                           'data_timeout_sec', 'search_max_age_sec')}
         try:
             self._footprint, _, self._region_margin = load_navigation_footprint(
                 Path(self.get_parameter('navigation_params_file').value).expanduser())
@@ -1866,57 +1865,11 @@ class TaskGateway(Node):
         identifier = target['object']['object_id']
         standoff = target['object'].get('standoff_m', DEFAULT_STANDOFF_M)
 
-        def refused(code, detail, condition, retryable=False, field='target.object', **data):
-            return Refused(code, detail, retryable=retryable, next_condition=condition, field=field, **data)
-
         answer = self._query(self._objects, {'object_id': identifier, 'limit': 1}, 'the object map',
                              'wait_object_map', 'target.object')
-        try:
-            if answer['schema'] != OBJECT_MAP_SCHEMA:
-                raise refused('precondition_failed', f'the object map answers {answer["schema"]}, not '
-                              f'{OBJECT_MAP_SCHEMA}', 'fix_deployment')
-            entry = next((item for item in answer['objects'] if item['object_id'] == identifier), None)
-            if entry is None:
-                raise refused('not_found', 'the object map has no entry with this object_id', 'query_objects',
-                              field='target.object.object_id')
-            state, position, sigma = entry['state'], entry['position'], entry['sigma_m']
-            if state == 'absent_at_last_place':
-                raise refused('precondition_failed', 'the object was not detected in views that should have shown '
-                              'it at its last place', 'run_search', retryable=True, object_state=state)
-            if position is None and 'position_unavailable_reason' in entry:
-                code = entry['position_unavailable_reason']
-                raise refused(code if code in ('site_mismatch', 'map_unaligned', 'revision_unknown')
-                              else 'precondition_failed', f'the object has no place in the current map: {code}',
-                              'refresh_reference', spatial_code=code)
-            if position is None:
-                raise refused('precondition_failed', f'the object is known only as a direction ({entry["method"]}), '
-                              'not as a point', 'run_search', retryable=True, method=entry['method'])
-            if not answer['localized']:
-                raise refused('precondition_failed', 'the robot is not localized in a known map', 'needs_localization',
-                              retryable=True)
-            if entry['map_ref'] != answer['map']['map_ref']:
-                raise refused('map_unaligned', 'the object is in a map that has no alignment with the one the '
-                              'robot is in', 'refresh_reference')
-            point = (position['x'], position['y'])
-            if any(type(value) not in (float, int) or not math.isfinite(value) for value in (*point, sigma)):
-                raise TypeError('position and sigma_m must be finite numbers')
-            # The pose stands standoff_m from the estimate and faces it. With the object one sigma_m away
-            # from the estimate, the tracked 0.5 keeps it at least half the standoff from the base and
-            # within 30 degrees of its heading; beyond that the robot may stop on the object or beside it.
-            limit = self._sigma_ratio * standoff
-            if sigma > limit:
-                wider = sigma <= self._sigma_ratio * MAX_STANDOFF_M
-                raise refused('precondition_failed', f'the object estimate is uncertain by {sigma} m, more than '
-                              f'{limit:.3f} m ({self._sigma_ratio} of the standoff)',
-                              'change_standoff' if wider else 'run_search', retryable=not wider,
-                              field='target.object.standoff_m' if wider else 'target.object',
-                              sigma_m=sigma, max_sigma_m=limit)
-            resolved = {name: entry[name] for name in ('object_id', 'label', 'state', 'method', 'sigma_m', 'qualified',
-                                                       'last_seen_unix_sec', 'map_ref', 'revision')}
-            resolved['verification'] = answer['verification']
-        except (KeyError, TypeError) as error:
-            raise refused('precondition_failed', f'the object map answer is malformed: {error!r}',
-                          'fix_deployment') from error
+        now = self.get_clock().now().nanoseconds / 1e9
+        point, resolved = object_standoff_target(answer, identifier, standoff, self._sigma_ratio,
+                                                  now, self._standoff['search_max_age_sec'])
         x, y, yaw, approach = self._approach(point, standoff, 'target.object', 'target.object.standoff_m')
         return x, y, yaw, {**approach, **resolved}
 
