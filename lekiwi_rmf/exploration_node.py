@@ -901,6 +901,10 @@ class RobotExplorer(Node):
         target = request.target_coverage
         if not math.isfinite(target) or not 0 <= target <= 1:
             raise ValueError("target_coverage must be zero or within (0, 1]")
+        for field in ("minimum_score", "minimum_blue_fraction"):
+            value = getattr(request, field)
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f"{field} must be within [0, 1]")
         region = (request.region_x, request.region_y, request.region_radius_m)
         if not all(math.isfinite(v) for v in region) or not 0 <= region[2] <= 2 * self.config["max_radius_m"]:
             raise ValueError("search region must be finite with a radius up to twice max_radius_m")
@@ -1015,7 +1019,8 @@ class RobotExplorer(Node):
 
         def open_session():
             return SearchSession(label, self._evidence.profile, profile, self._map, started=now(),
-                                 target=target, region=region)
+                                 target=target, region=region, minimum_score=goal.request.minimum_score,
+                                 minimum_blue_fraction=goal.request.minimum_blue_fraction)
 
         def serving():
             """Stand still until a new frame can speak for the label; otherwise return why none could."""

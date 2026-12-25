@@ -294,6 +294,16 @@ def write_executable(path, contents):
     path.chmod(0o755)
 
 
+def copy_safety_inputs(source):
+    record = yaml.safe_load((ROOT / "config/safety_acceptance.yaml").read_text())
+    for name in ("lekiwi_rmf/__init__.py", "lekiwi_rmf/geometry.py", "lekiwi_rmf/motion_guards.py",
+                 "lekiwi_rmf/safety_acceptance.py", "config/safety_production.yaml",
+                 "config/safety_acceptance.yaml", "config/nav2_params.yaml", record["evidence_report"]):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((ROOT / name).read_bytes())
+
+
 def release_fixture(tmp_path):
     repo, workspace, binaries = (tmp_path / name for name in ("repo", "workspace", "bin"))
     (repo / "scripts").mkdir(parents=True)
@@ -302,10 +312,7 @@ def release_fixture(tmp_path):
     (repo / "config/device_tests.txt").write_text("test_example\n")
     # check-release validates the tracked safety acceptance with the source's own modules.
     (repo / "lekiwi_rmf").mkdir()
-    for name in ("lekiwi_rmf/__init__.py", "lekiwi_rmf/geometry.py", "lekiwi_rmf/motion_guards.py",
-                 "lekiwi_rmf/safety_acceptance.py", "config/safety_production.yaml",
-                 "config/safety_acceptance.yaml", "config/nav2_params.yaml"):
-        (repo / name).write_text((ROOT / name).read_text())
+    copy_safety_inputs(repo)
     (repo / ".gitignore").write_text(".env\n__pycache__/\n")
     (repo / "test/test_example.py").write_text("def test_example(): pass\n")
     (repo / ".env").write_text("LEKIWI_WRIST=none\n")
@@ -677,16 +684,19 @@ def test_release_check_rejects_a_stale_safety_acceptance(tmp_path):
     source = tmp_path / "source"
     (source / "config").mkdir(parents=True)
     (source / "lekiwi_rmf").mkdir()
-    for name in ("lekiwi_rmf/__init__.py", "lekiwi_rmf/geometry.py", "lekiwi_rmf/motion_guards.py",
-                 "lekiwi_rmf/safety_acceptance.py", "config/safety_production.yaml",
-                 "config/safety_acceptance.yaml", "config/nav2_params.yaml"):
-        (source / name).write_text((ROOT / name).read_text())
+    copy_safety_inputs(source)
     checker.check_safety_acceptance(source)
     production = source / "config/safety_production.yaml"
     parameters=yaml.safe_load(production.read_text())
     parameters['safety_supervisor']['ros__parameters']['stow_joint_positions'][0]+=.1
     production.write_text(yaml.safe_dump(parameters))
     with pytest.raises(ValueError, match="accepted arm stow differs"):
+        checker.check_safety_acceptance(source)
+    production.write_bytes((ROOT / "config/safety_production.yaml").read_bytes())
+    record = yaml.safe_load((source / "config/safety_acceptance.yaml").read_text())
+    with (source / record["evidence_report"]).open("ab") as report:
+        report.write(b"\n")
+    with pytest.raises(ValueError, match="acceptance evidence report SHA-256 does not match"):
         checker.check_safety_acceptance(source)
 
 

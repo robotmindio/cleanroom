@@ -2,9 +2,8 @@
 
 The capability inventory states what is implemented and what acceptance is
 still required; open acceptance work with completion conditions and tracking
-issues is in [DEFERRED.md](../DEFERRED.md). The delivery epics were assessed on
-2026-10-13: where an epic's "current gap" differs from the inventory, the
-inventory is current.
+issues is in [DEFERRED.md](../DEFERRED.md). The capability inventory describes
+the tracked system. The epics below organize the remaining delivery work.
 
 Scope: this ROS repository and its tracked
 integration contracts, assuming one physical robot, one managed task at a time,
@@ -107,11 +106,11 @@ instead of dates because hardware, site and staffing availability are unknown.
 ### E1 — Bind acceptance evidence to the release (P0)
 
 **Outcome:** a reviewer can establish which deployed behavior each physical
-claim actually covers. Current validation checks geometry, limits, stow and
-required fault flags, but only requires nonempty revision/sensor/date strings;
-it does not read or hash `evidence_report`
-([validator](../lekiwi_rmf/safety_acceptance.py)). Release sealing hashes source
-and installed artifacts, which proves integrity, not physical applicability.
+claim actually covers. Release sealing checks geometry, limits, stow and required fault flags. It
+verifies the measured evidence report against its pinned digest, test revision,
+validation date and payload in the [acceptance record](../config/safety_acceptance.yaml).
+Applicability to the current predictive collision model still needs an attended
+trial.
 
 **Work:** define a reviewed fingerprint of safety-relevant code, configuration,
 calibration and hardware; pin evidence artifacts; explicitly record unchanged
@@ -132,8 +131,9 @@ and [#12](https://github.com/robotmindio/cleanroom/issues/12).
 ### E2 — Complete the operator task journey (P1)
 
 **Outcome:** an operator can submit, see progress, cancel, reconnect and receive
-the robot's final outcome. The existing workflow ends at admission; workflow
-success is not physical task success.
+the robot's final outcome. Fiber finds and plans poll the owned ROS task and
+verify the requested state against fresh evidence. Qualify this journey on the
+deployed tenant, gateway and robot.
 
 **Work:** use the named Fiber operations and persisted status as the outcome
 authority; display pause reasons and distinguish admission, cancellation request
@@ -277,21 +277,14 @@ physical feedback/camera work in [#7](https://github.com/robotmindio/cleanroom/i
 **Outcome:** distinguish the requested object from other visible objects and
 report where the observation places it, with uncertainty and evidence.
 
-**Current gap:** this repository transports images/depth and builds geometric
-obstacle clouds; it has no tracked object-recognition node, semantic detection
-message or model configuration. A MoveIt collision cloud does not identify a
-cup. The adjacent camera chart's defaults configure no detector; that NVR's
-potential detection support is not a deployed robot perception pipeline.
+**Software today:** the robot runs a pinned recognizer with a local fallback,
+records camera/model/profile identities and source timestamps, and returns
+inspectable evidence. Measured depth and capture-time transforms feed metric
+observations when calibration and map quality qualify.
 
-**Smallest delivery:** select a small declared set of site objects and attributes,
-an available compute host and a representative evaluation set. Use one detector
-or recognizer and one observation path; choose the model from measured accuracy
-and latency instead of adding several model backends. Publish timestamped
-observations containing label/attributes, image region, confidence, camera/frame
-identity and evidence reference. Add depth-based position, uncertainty and TF
-into a versioned map only after intrinsics, registration and time alignment pass.
-Missing depth permits an image observation, never a fabricated metric pose.
-Distinguish class recognition (“a cup”) from instance identity (“this blue cup”).
+**Work:** collect independent held-out site scenes, measure class and color
+accuracy and latency, and test against occlusion, lighting and same-class
+objects. Measure metric errors against independent references.
 
 **Done:** a held-out site set covers absent targets, similar objects, occlusion,
 lighting and multiple matches; declared false-positive, recall and latency
@@ -401,18 +394,17 @@ E9–E11 and E2. E5 later adds qualified grasp/place skills with their own contr
 **Outcome:** find a requested object within a declared region/budget, or report
 what was actually searched and why the target remains unresolved.
 
-**Current gap:** existing exploration visits geometric observation targets and
-reports mapped area/reachability. It has no semantic target, object-found stop
-condition or accounting for where a particular object could be seen.
+**Software today:** Cleanroom's native `search` chooses viewpoints, tracks
+capture-time 3D coverage and reports why it stopped. Fiber submits one managed
+schema 2 task with the target label, candidate thresholds and remaining budget.
+After a confirmed stop, Fiber verifies the requested object from fresh evidence.
+A same-label object outside the candidate thresholds leaves the search running
+under its original limits. See [active search](active-search.md).
 
-**Smallest delivery:** let Fiber use E10 last-known locations and E9 detections
-to choose approved observation poses. Reuse navigate/explore with the same
-motion limits; add only the target-search coordination the current actions lack.
-Track inspected views, visibility/occlusion and remaining search budget. A
-candidate triggers owned-task cancellation with confirmed termination before
-any replacement approach. Keep the robot outside the object's collision volume;
-an object's centre is not a valid base destination or grasp pose. Exhausting
-geometric frontiers cannot prove the object is absent behind occlusions.
+**Work:** measure coverage against the actual site and verify that an object
+beyond the initial view is found after an early distractor. Exercise map
+revisions, blocked routes, detector outages and cancellation. Verify precision
+approach separately with the accepted collision and pose constraints.
 
 **Done:** physical attended trials cover visible, relocated, occluded and absent
 targets, similar distractors and bounded search exhaustion. Results distinguish

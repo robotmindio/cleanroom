@@ -11,6 +11,9 @@ float64 max_duration_sec
 float64 max_travel_m
 # Fraction of searchable mapped cells with fresh negative evidence that ends the search.
 float64 target_coverage
+# Candidate thresholds in [0, 1]. Zero imposes no threshold.
+float64 minimum_score
+float64 minimum_blue_fraction
 ---
 # Complete means found, or the target coverage was reached without finding it.
 bool complete

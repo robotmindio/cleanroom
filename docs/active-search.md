@@ -15,9 +15,14 @@ attended operation; the physical qualification below remains outstanding.
 
 Fiber submits the same managed `search` task for moving find goals and
 search steps in a plan. Cleanroom chooses viewpoints and reports the area
-it covered. Fiber checks the user's object, color or identity from fresh
-evidence after confirmed motion termination. A coverage result applies to
-the area the robot actually observed.
+it covered. `minimum_score` and `minimum_blue_fraction` are optional candidate
+thresholds in `[0, 1]`. A blue-cup find sends the admitted profile's thresholds.
+A red cup or a cup with no color measurement leaves the same search running with
+its original budget. All detections of the label still block negative evidence
+where the object could be, even when they fall below the candidate thresholds.
+Fiber checks the user's object, color or identity from fresh evidence after
+confirmed motion termination. A coverage result applies to the area the robot
+actually observed.
 
 ## The label and the perception query
 

@@ -49,6 +49,8 @@ def wait(predicate, timeout=5):
     ('explore', '[' * 1100 + '0' + ']' * 1100),
     ('search', '{}'), ('search', '{"query":""}'), ('search', '{"query":"   "}'), ('search', '{"query":7}'),
     ('search', '{"query":"' + 'x' * 129 + '"}'), ('search', '{"query":"a","max_travel_m":-1}'),
+    ('search', '{"query":"a","minimum_blue_fraction":true}'),
+    ('search', '{"query":"a","minimum_score":1.5}'),
     ('search', '{"query":"a","target_coverage":1.5}'), ('search', '{"query":"a","max_duration_sec":NaN}'),
     ('search', '{"query":"a","region":{"x":0,"y":0}}'), ('search', '{"query":"a","region":{"x":0,"y":0,"radius_m":0}}'),
     ('search', '{"query":"a","region":{"x":true,"y":0,"radius_m":1}}'), ('search', '{"query":"a","speed":1}'),
@@ -1012,7 +1014,8 @@ def test_search_is_advertised_with_effective_limits_and_returns_coverage_evidenc
     catalog = json.loads(gateway._capabilities(None, Trigger.Response()).message)
     search = next(item for item in catalog['capabilities'] if item['name'] == 'search')
     assert search['required_parameters'] == ['query'] and search['effective_defaults'] is None
-    assert search['parameters'] == ['query', 'region', 'max_duration_sec', 'max_travel_m', 'target_coverage']
+    assert search['parameters'] == ['query', 'region', 'max_duration_sec', 'max_travel_m', 'target_coverage',
+                                    'minimum_score', 'minimum_blue_fraction']
     assert 'coverage_reached' in search['outcomes'] and search['labels'] == '/robot/perception/profile'
     publisher = peers.create_publisher(String, '/robot/search/defaults',
                                        QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -1025,10 +1028,12 @@ def test_search_is_advertised_with_effective_limits_and_returns_coverage_evidenc
         'max_duration_sec': 60.0, 'max_travel_m': 20.0, 'target_coverage': 0.9, 'region': None}
     rejected = start('search', '{"query":"any label","max_travel_m":21}', 'too-far')
     assert not rejected.ok and 'max_travel_m must be within [0, 20.0]' in rejected.detail
-    assert start('search', '{"query":"any label","max_duration_sec":30}').ok
+    assert start('search', '{"query":"any label","max_duration_sec":30,'
+                 '"minimum_score":0.65,"minimum_blue_fraction":0.45}').ok
     wait(lambda: status()['state'] == 'running')
     assert status()['detail'].startswith('searching:')
     assert peers.requests[-1].query == 'any label'
+    assert (peers.requests[-1].minimum_score, peers.requests[-1].minimum_blue_fraction) == (0.65, 0.45)
     assert (peers.requests[-1].max_duration_sec, peers.requests[-1].max_travel_m,
             peers.requests[-1].target_coverage) == (30.0, 20.0, 0.9)
     peers.finish = True

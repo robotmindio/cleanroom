@@ -88,6 +88,7 @@ class Perception(Node):
     def __init__(self, context, peers, labels=('chair', 'book', 'cup')):
         super().__init__('fake_perception', context=context)
         self.peers, self.target, self.stationary_while_moving = peers, None, False
+        self.decoy = None
         self.model = MODEL  # The recognizer serving frames: the primary, or the fallback while it is down.
         self.asked = None  # The open-vocabulary query primary frames record; None records a closed frame.
         self.records = []
@@ -135,12 +136,15 @@ class Perception(Node):
         x, y, yaw = (*self.peers.position, self.peers.yaw)
         cx, cy = x + MOUNT[0] * math.cos(yaw), y + MOUNT[0] * math.sin(yaw)
         detections = []
-        if self.target is not None:
-            label, (tx, ty) = self.target
+        for target, blue in ((self.decoy, 0.1), (self.target, 0.8)):
+            if target is None:
+                continue
+            label, (tx, ty) = target
             bearing = math.remainder(math.atan2(ty - cy, tx - cx) - yaw, 2 * math.pi)
             u = WIDTH / 2 - FX * math.tan(bearing) if abs(bearing) < 0.5 else -1
             if 15 <= u <= WIDTH - 15 and math.dist((cx, cy), (tx, ty)) <= 1.8:
-                detections.append({'label': label, 'score': 0.9, 'bbox': [u - 15, 300.0, 30.0, 40.0]})
+                detections.append({'label': label, 'score': 0.9, 'blue_fraction': blue,
+                                   'bbox': [u - 15, 300.0, 30.0, 40.0]})
         query = self.asked if self.model == MODEL else None
         with self.lock:
             sequence = len(self.records) + 1
@@ -214,19 +218,24 @@ def run(client, goal, timeout=60, feedback=None):
 
 
 def test_search_observes_outside_the_initial_view_and_reports_evidence(search_graph):
-    """T-37: the label behind the robot is found by choosing new views, not a fixed list."""
+    """A visible same-label decoy does not end the search for a blue target behind the base."""
     peers, perception, explorer, client = search_graph
     peers.nav_mode = 'success'
+    perception.decoy = ('book', (0.7, 0.0))
     perception.target = ('book', (-1.2, 0.3))
+    wait(lambda: any(d.get('blue_fraction') == 0.1 for r in perception.records for d in r['detections']))
     stages = []
-    _, outcome = run(client, Search.Goal(query='Book', region_radius_m=1.8),
-                     feedback=lambda message: stages.append(message.feedback.stage))
+    _, outcome = run(client, Search.Goal(query='Book', region_radius_m=1.8,
+                                         minimum_score=0.5, minimum_blue_fraction=0.35),
+                     timeout=100, feedback=lambda message: stages.append(message.feedback.stage))
     result = outcome.result
     assert outcome.status == GoalStatus.STATUS_SUCCEEDED, result.message
     assert result.complete and result.found and result.outcome == 'found'
     assert result.evidence_ids and peers.nav_count >= 1
     report = json.loads(result.report_json)
     assert report['found']['evidence_ids'] == list(result.evidence_ids)
+    assert report['query']['minimum_blue_fraction'] == 0.35
+    assert report['found']['observations'][0]['detections'][0]['blue_fraction'] == 0.8
     assert report['perception']['label_supported']
     assert report['negative_evidence']['model_sha256s'] == [MODEL]
     assert report['negative_evidence']['observation_count'] > 0
@@ -373,7 +382,9 @@ def test_travel_budget_stops_the_owned_goal_with_an_honest_report(search_graph):
 def test_search_shares_the_explorer_busy_lock_and_validates_limits(search_graph):
     peers, _, explorer, client = search_graph
     for goal in (Search.Goal(query=''), Search.Goal(query='cup', max_travel_m=1e6),
-                 Search.Goal(query='cup', target_coverage=1.5), Search.Goal(query='cup', region_radius_m=float('nan'))):
+                 Search.Goal(query='cup', target_coverage=1.5), Search.Goal(query='cup', region_radius_m=float('nan')),
+                 Search.Goal(query='cup', minimum_score=-0.1),
+                 Search.Goal(query='cup', minimum_blue_fraction=float('nan'))):
         assert not response(client.send_goal_async(goal)).accepted
     handle = response(client.send_goal_async(Search.Goal(query='cup')))
     assert handle.accepted
