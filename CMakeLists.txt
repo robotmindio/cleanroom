@@ -179,6 +179,10 @@ if(BUILD_TESTING)
         OR name STREQUAL "test_task_execution"
         OR name STREQUAL "test_search_ros")
       set(timeout_args TIMEOUT 300)
+    elseif(name STREQUAL "test_release")
+      # The release matrix repeatedly stages and verifies fixture trees; allow it to
+      # finish alongside the ROS launch suites without changing any release timeout.
+      set(timeout_args TIMEOUT 180)
     elseif(name STREQUAL "test_perception_training")
       # Where the perception model is installed, one test trains and exports the real
       # detector on CPU: about two minutes alone, longer beside a parallel CTest run.
