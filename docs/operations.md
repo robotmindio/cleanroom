@@ -61,6 +61,28 @@ rate with the provider loaded). A budget never widens an age gate.
   without a validated calibration) and each object-map entry its `method` and
   `qualified`.
 
+## Supported path for attended tasks
+
+Use the split device/compute profile for the attended robot and the repository's
+managed Gazebo profile for software verification. The device owns motor and
+sensor services. The compute stack owns the task journal, mapping, Nav2,
+MoveIt, perception, and the local safety supervisor. Fiber owns goal admission,
+the operator view, and outcome verification. The supported operator routes
+submit motion to the same `/robot/tasks/v2/submit` service.
+
+| Surface | Operator or maintainer use |
+| --- | --- |
+| Fiber dashboard, MCP, and deployed connector | Managed tasks, cancellation receipts, and evidence-backed results |
+| `scripts/sim-up.sh` and managed ROS tests | Reproduce the task lifecycle with the native executors and local guards |
+| Direct arm jog, episode recording, and standalone calibration tools | Commissioning and acquisition under the owning procedure and safety profile |
+| Wired launch, optional MQTT TaskApi bridge, and RMF navigation | Separately configured integrations with their own deployment and acceptance |
+
+Use the source and installed-artifact manifest from the
+[split deployment procedure](real-robot.md#coordinated-split-deployment)
+with the role, build evidence, compatible task schema, and applicable site
+acceptance when recording a release. Keep discovered service readiness,
+permission to move, and physical qualification visible as separate observations.
+
 ## Learned code and model loading
 
 Recognizers load only files pinned by size and SHA-256 in
