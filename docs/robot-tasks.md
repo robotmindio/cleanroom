@@ -23,6 +23,11 @@ before it, the accepted stopping distance rounded up, so a bound of 0.5 m or les
 refused; a short move is bounded by its `deadline_unix_sec` and the goal itself.
 Direct Nav2 clients retain their existing behavior.
 
+For a newly mapped area, a blocked starting footprint can prevent `navigate`
+even when the goal is clear. Use [the guarded `explore` task](exploration.md) to
+collect observations before retrying navigation. The gateway records the native
+Nav2 failure and its terminal stop for the original task.
+
 With RMF as base authority, the gateway delegates `navigate` to the fleet
 dispatcher as a station task. Supply a `waypoint` from the loaded graph or its
 exact map coordinates. RMF owns the route and timing, so the gateway refuses
