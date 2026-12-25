@@ -476,12 +476,14 @@ manipulation, docking, unrestricted unattended operation or learned skills.
 
 
 The operator robot belongs to Fiber's `default` tenant, matching the human
-Fiber UI session. Its workflows are declared in the integrations plugin's
-`routes.d/robot.yaml` and deployed through GitOps. For a separate DB tenant,
-install the tracked single-rule `config/fiber_robot_tasks.yaml` with Fiber's
-`append_workflow` operation; this does not install a default-tenant file route. Invoke `robot-task-submit` with no vars for default exploration. Optional
-`task_id`, `capability` and `parameters_json` are forwarded through task schema 2. Its governed execution admits the local task
-automatically under L1. A tenant can explicitly require L2; that creates a durable
+Fiber UI session. The Rosbridge plugin owns the default tenant's
+`routes.d/robot.yaml` workflow. For a separate database tenant, install the
+tracked single-rule `config/fiber_robot_tasks.yaml` through Fiber's
+`append_workflow` operation. Invoke `robot-task-submit` with a stable
+`task_id`, a `capability` and a `parameters` object. For a moving search,
+use `capability: search` and supply the object label in `parameters.query`.
+The connector forwards this through task schema 2. Its governed execution
+admits the local task automatically under L1. A tenant can explicitly require L2; that creates a durable
 approval wait before admission. Approval notifications use the configured channel
 (e.g. Matrix); declaring a channel does not provision its connection. A human
 approver resolves the gate in Fiber's approvals UI or authenticated API. Fiber
