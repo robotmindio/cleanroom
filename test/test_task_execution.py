@@ -1023,10 +1023,11 @@ CUP = 'c' * 32
 
 def cup(**changes):
     """An object-map entry as /robot/objects/query documents it."""
+    stamp = time.time()
     return {'object_id': CUP, 'label': 'cup', 'state': 'present', 'site_ref': 'home', 'map_ref': 'm',
             'revision': 'r2', 'position': {'x': 1.0, 'y': 0.0, 'z': 0.1}, 'bearings': [],
             'method': 'rgbd_surface', 'sigma_m': 0.09, 'qualified': True,
-            'last_seen_unix_sec': time.time(), **changes}
+            'last_seen_unix_sec': stamp, 'metric_observation': {'id': 'a' * 64, 'stamp_unix_sec': stamp}, **changes}
 
 
 def object_answer(*entries, **changes):
@@ -1070,7 +1071,9 @@ def test_an_object_target_requires_a_recent_qualified_sighting_in_the_active_map
             (object_answer(cup(state='unconfirmed')), 'precondition_failed', {**again, 'object_state': 'unconfirmed'}),
             (object_answer(cup(qualified=False, method='ray_octomap_hit')), 'precondition_failed',
              {**again, 'method': 'ray_octomap_hit'}),
-            (object_answer(cup(last_seen_unix_sec=time.time() - 3600)), 'precondition_failed', again),
+            (object_answer(cup(metric_observation=None)), 'precondition_failed', {**again, 'method': 'rgbd_surface'}),
+            (object_answer(cup(metric_observation={'id': 'a' * 64, 'stamp_unix_sec': time.time() - 3600})),
+             'precondition_failed', again),
             (object_answer(cup(position=None, method='bearing_only', sigma_m=None)), 'precondition_failed',
              {**again, 'method': 'bearing_only'}),
             (object_answer(cup(position=None, revision=None, position_unavailable_reason='revision_unknown')),
@@ -1104,7 +1107,7 @@ def test_an_object_target_requires_a_recent_qualified_sighting_in_the_active_map
         'target': 'object', 'point': [1.0, 0.0], 'standoff_m': 0.6, 'robot': [-1.0, 0.0],
         'object_id': CUP, 'label': 'cup', 'state': 'present', 'method': 'rgbd_surface', 'sigma_m': 0.09,
         'qualified': True, 'last_seen_unix_sec': measured['last_seen_unix_sec'], 'map_ref': 'm', 'revision': 'r2',
-        'verification': 'last_observed'}
+        'verification': 'last_observed', 'metric_observation': measured['metric_observation']}
     assert effective['max_duration_sec'] == 180.0 and 'target' not in effective
     wait(lambda: len(robot.peers.requests) == 1)
     sent = robot.peers.requests[0].pose.pose

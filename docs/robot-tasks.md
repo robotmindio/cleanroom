@@ -123,10 +123,11 @@ unmapped, `change_standoff` when all of it is mapped and blocked,
 the explorer's `data_timeout_sec`. Nav2 still plans and validates the route.
 
 An object target is the point target of a `present` entry with qualified metric
-geometry in the active map revision. The last sighting must fall within the
+geometry in the active map revision. Its metric observation must fall within the
 tracked `search_max_age_sec` evidence window. The result carries the object ID,
-method, uncertainty, sighting time, map revision and `last_observed` verification
-label. The request is refused with `field` `target.object` unless specified below.
+method, uncertainty, measurement ID and time, map revision and `last_observed`
+verification label. Inferred sightings cannot refresh that measurement. The
+request is refused with `field` `target.object` unless specified below.
 
 | Refusal | `next_condition` | When |
 | --- | --- | --- |

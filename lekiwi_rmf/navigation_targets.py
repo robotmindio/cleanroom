@@ -10,6 +10,7 @@ import math
 
 from lekiwi_rmf.exploration import footprint_is_free, known_safe_cells, world_to_cell
 from lekiwi_rmf.object_map import SCHEMA as OBJECT_MAP_SCHEMA
+from lekiwi_rmf.object_observations import valid_id
 from lekiwi_rmf.task_journal import Refused
 
 # The body reaches 0.274 m ahead of its origin; closer than that the point would be under it.
@@ -106,14 +107,15 @@ def object_standoff_target(answer, identifier, standoff, sigma_ratio, now, max_a
         if entry['revision'] != answer['map']['revision']:
             raise refused('revision_unknown', 'the object and active map disagree on the revision',
                           'refresh_reference')
-        if entry['qualified'] is not True:
+        metric = entry.get('metric_observation')
+        if entry['qualified'] is not True or metric is None:
             raise refused('precondition_failed', 'the object has no qualified metric position',
                           'run_search', retryable=True, method=entry['method'])
-        seen = entry['last_seen_unix_sec']
-        if type(seen) not in (int, float) or not math.isfinite(seen):
-            raise TypeError('last_seen_unix_sec must be finite')
+        seen = metric['stamp_unix_sec']
+        if not valid_id(metric['id']) or type(seen) not in (int, float) or not math.isfinite(seen):
+            raise TypeError('the metric observation must have an ID and finite capture time')
         if not -0.3 <= now - seen <= max_age:
-            raise refused('precondition_failed', 'the last object sighting is outside the evidence window',
+            raise refused('precondition_failed', 'the metric object observation is outside the evidence window',
                           'run_search', retryable=True)
         point = (position['x'], position['y'])
         if any(type(value) not in (float, int) or not math.isfinite(value) for value in (*point, sigma)) or sigma < 0:
@@ -130,7 +132,7 @@ def object_standoff_target(answer, identifier, standoff, sigma_ratio, now, max_a
                           field='target.object.standoff_m' if wider else 'target.object',
                           sigma_m=sigma, max_sigma_m=limit)
         resolved = {name: entry[name] for name in ('object_id', 'label', 'state', 'method', 'sigma_m', 'qualified',
-                                                   'last_seen_unix_sec', 'map_ref', 'revision')}
+                                                   'last_seen_unix_sec', 'map_ref', 'revision', 'metric_observation')}
         resolved['verification'] = answer['verification']
     except (KeyError, TypeError) as error:
         raise refused('precondition_failed', f'the object map answer is malformed: {error!r}',

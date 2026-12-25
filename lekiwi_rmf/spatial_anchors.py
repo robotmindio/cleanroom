@@ -68,6 +68,8 @@ TABLES = '''
     CREATE TABLE IF NOT EXISTS object_support (object_id TEXT NOT NULL, observation_id TEXT NOT NULL,
         epoch TEXT NOT NULL, sequence INTEGER NOT NULL, stamp REAL NOT NULL,
         PRIMARY KEY (object_id, observation_id));
+    CREATE TABLE IF NOT EXISTS object_metric_evidence (object_id TEXT PRIMARY KEY,
+        observation_id TEXT NOT NULL, stamp REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS object_history (id INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL,
         label TEXT NOT NULL, stamp REAL NOT NULL, event TEXT NOT NULL, observation_id TEXT, detail TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS object_history_object ON object_history(object_id, id);

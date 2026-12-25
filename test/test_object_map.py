@@ -243,6 +243,8 @@ def test_a_measured_position_replaces_an_inference_and_is_not_diluted_by_one(sto
     assert objects.ingest(record(store, revision, 3, [A], sequence=3, stamp=30), CAMERA, tree, epoch=EPOCH)['updated'] == 1
     later = ask(objects)['objects'][0]
     assert later['position'] == entry['position'] and later['qualified'] is True and later['sightings'] == 3
+    assert later['last_seen_unix_sec'] == 30
+    assert later['metric_observation'] == {'id': measured['id'], 'stamp_unix_sec': 20}
     assert objects.history(entry['object_id'])[-1]['event'] == 'confirmed'
 
 

@@ -323,6 +323,11 @@ class ObjectMap:
             SELECT observation_id FROM object_support WHERE object_id=? ORDER BY stamp DESC, sequence DESC LIMIT ?)''',
                          (object_id, object_id, self.limits.max_support))
 
+    def _metric_evidence(self, object_id, capture):
+        self._db.execute('''INSERT INTO object_metric_evidence VALUES (?,?,?)
+            ON CONFLICT(object_id) DO UPDATE SET observation_id=excluded.observation_id, stamp=excluded.stamp
+            WHERE excluded.stamp>=object_metric_evidence.stamp''', (object_id, capture['id'], capture['stamp']))
+
     def _note(self, object_id, label, stamp, event, observation_id, detail):
         """Bounded history: a repeated event is one row per ``history_interval_sec``."""
         last = self._db.execute('SELECT event, stamp FROM object_history WHERE object_id=? ORDER BY id DESC LIMIT 1',
@@ -355,6 +360,8 @@ class ObjectMap:
         self._db.execute('INSERT INTO objects (%s) VALUES (%s)' % (','.join(row), ','.join('?' * len(row))),
                          list(row.values()))
         self._support(object_id, capture)
+        if estimate['qualified'] and point is not None:
+            self._metric_evidence(object_id, capture)
         self._note(object_id, sighting['label'], capture['stamp'], 'created', capture['id'],
                    {'method': estimate['method']})
         return True
@@ -405,6 +412,8 @@ class ObjectMap:
         self._db.execute('UPDATE objects SET %s WHERE object_id=?' % ','.join(f'{name}=?' for name in changes),
                          [*changes.values(), entry['object_id']])
         self._support(entry['object_id'], capture)
+        if estimate['qualified'] and point is not None:
+            self._metric_evidence(entry['object_id'], capture)
         self._note(entry['object_id'], entry['label'], capture['stamp'], event, capture['id'],
                    {'method': changes.get('method', entry['method']), 'was': entry['state']})
 
@@ -473,6 +482,7 @@ class ObjectMap:
     def _forget(self, object_id):
         self._db.execute('DELETE FROM objects WHERE object_id=?', (object_id,))
         self._db.execute('DELETE FROM object_support WHERE object_id=?', (object_id,))
+        self._db.execute('DELETE FROM object_metric_evidence WHERE object_id=?', (object_id,))
 
     def _prune(self, now):
         for row in self._db.execute("SELECT object_id FROM objects WHERE state='absent_at_last_place' "
@@ -566,6 +576,8 @@ class ObjectMap:
         axes = 3 if entry['height_known'] else 2
         support = self._db.execute('SELECT * FROM object_support WHERE object_id=? ORDER BY stamp DESC, sequence DESC',
                                    (entry['object_id'],)).fetchall()
+        metric = self._db.execute('SELECT observation_id, stamp FROM object_metric_evidence WHERE object_id=?',
+                                  (entry['object_id'],)).fetchone()
         document = {
             'object_id': entry['object_id'], 'label': entry['label'], 'state': entry['state'],
             'site_ref': self._store.site_ref,
@@ -576,6 +588,7 @@ class ObjectMap:
                 'z': round(point[2], 4) if entry['height_known'] else None},
             'bearings': [wedge.to_dict() for wedge in entry['wedges']] if point is None else [],
             'method': entry['method'], 'sigma_m': entry['sigma_m'], 'qualified': bool(entry['qualified']),
+            'metric_observation': {'id': metric['observation_id'], 'stamp_unix_sec': metric['stamp']} if metric else None,
             'assumptions': json.loads(entry['assumptions']), 'calibration_sha256': entry['calibration_sha256'],
             'score': {'kind': 'detector_score', 'value': entry['score']},
             'first_seen_unix_sec': entry['first_seen'], 'last_seen_unix_sec': entry['last_seen'],
