@@ -25,7 +25,8 @@ from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
 from lekiwi_rmf.motion_constraints import PLANNING_FRAME, TOOL_LINK
 from lekiwi_rmf.srv import TaskApi
 from lekiwi_rmf.skills import Skill
-from lekiwi_rmf.task_gateway import CAPABILITIES, REACH_JOINTS, TaskGateway, reach_result, task_goal
+from lekiwi_rmf.task_capabilities import CAPABILITIES, REACH_JOINTS, reach_result, task_goal
+from lekiwi_rmf.task_gateway import TaskGateway
 from lekiwi_rmf.task_journal import Refused
 from ros_test_utils import release_graph
 

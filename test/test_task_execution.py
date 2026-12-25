@@ -38,7 +38,8 @@ from lekiwi_rmf.object_detector import ObjectDetector
 from lekiwi_rmf.perception_query import make_query
 from lekiwi_rmf.spatial_memory_node import SpatialMemory
 from lekiwi_rmf.srv import QuerySpatial, SetPerceptionQuery, TaskApi
-from lekiwi_rmf.task_gateway import BODY_PROFILE, OBJECT_MAP_SCHEMA, TASK_API, TaskGateway
+from lekiwi_rmf.task_capabilities import TASK_API
+from lekiwi_rmf.task_gateway import BODY_PROFILE, OBJECT_MAP_SCHEMA, TaskGateway
 from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, Refused, TaskJournal
 from ros_test_utils import release_graph
 from test_spatial_memory_ros import graph, rtabmap_database

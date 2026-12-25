@@ -24,7 +24,7 @@ from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
 from lekiwi_rmf.skills import (
     CAMERAS, arm_targets, artifact_digest, base_targets, camera_sources, catalog, conditioning, load_registry,
     skill_parameters, verify_artifact)
-from lekiwi_rmf.task_gateway import task_goal
+from lekiwi_rmf.task_capabilities import task_goal
 from ros_test_utils import release_graph
 
 ACTIONS = list(ARM_JOINTS)

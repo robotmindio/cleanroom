@@ -227,10 +227,10 @@ robot's memory, each with `available` (its service is discovered), `service`,
 
 ## Self-describing capabilities
 
-`task_gateway.py` holds one descriptor per capability (`CAPABILITIES`). Request
-validation, the manifest entry and execution read the same descriptor, so the
-manifest states exactly what is enforced. A client needs no prior knowledge of a
-capability: its entry carries
+The [capability descriptors](../lekiwi_rmf/task_capabilities.py) define request
+validation, manifest entries and native goal/result adapters. The gateway uses
+the descriptors to admit and journal work, dispatch native actions, and
+reconcile their results. Each capability entry carries
 
 - `schema.properties`: per parameter `type` (`number`, `integer`, `boolean`,
   `string`, `object`), `unit`, `min`, `max`, `exclusive_min`, `default`,

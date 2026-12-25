@@ -7,7 +7,8 @@ import pytest
 
 from lekiwi_rmf.authority_policy import AuthorityPolicy
 from lekiwi_rmf.rmf_navigation import load_waypoints, name_for_pose
-from lekiwi_rmf.task_gateway import CAPABILITIES, TaskGateway, task_values
+from lekiwi_rmf.task_capabilities import CAPABILITIES, task_values
+from lekiwi_rmf.task_gateway import TaskGateway
 from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, Refused
 
 CONFIG = Path(__file__).resolve().parents[1] / 'config'
