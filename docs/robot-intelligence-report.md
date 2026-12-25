@@ -3,7 +3,9 @@
 2026-10-14. Scope: the original plan's blue-cup deliverable and software slices
 0–4. Slice 5 is the separately qualified expansion backlog. No Astra agent was
 used for implementation. No production policy, deployment or robot motion was
-changed during this work.
+changed during this work. This is a dated implementation record. See the
+[task contract](robot-tasks.md) and [deferred acceptance](../DEFERRED.md) for
+current runtime behavior and physical qualification.
 
 ## Delivered
 

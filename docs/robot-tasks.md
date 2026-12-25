@@ -1,17 +1,18 @@
 # Robot task contract
 
-`robot_tasks` adapts the existing Nav2, Explore and Search actions. It owns no motors,
-perception pipeline or workflow engine. Fiber remains the workflow/policy owner;
-ROS owns physical execution, collision checking and the local motion guards.
+`robot_tasks` admits, journals and tracks requests to Nav2, RMF, the Explorer,
+MoveIt and the skill runner. It also saves on-demand image captures. Fiber owns
+workflow policy and user-goal verification. ROS owns physical execution,
+collision checking and local motion guards.
 
 | Service | Request | Meaning of success |
 | --- | --- | --- |
 | `/robot/capabilities` (`std_srvs/srv/Trigger`) | empty | JSON capability catalog read |
 | `/robot/tasks/v2/*` (`lekiwi_rmf/srv/TaskApi`) | schema 2 and a JSON request | see [task API](#task-api-schema-2) |
 
-`navigate` accepts finite map-frame `x`, `y` and optional `yaw` (radians), or one
-[`target`](#navigation-targets) instead of them, and
-uses the normal Nav2 controller. It has a 180-second active-time budget. A collision STOP, stale collision state or
+With the gateway as base authority, `navigate` accepts a named `waypoint`, a
+finite map-frame `x`, `y` and optional `yaw` (radians), or a
+[`target`](#navigation-targets). It uses Nav2 with a 180-second active-time budget. A collision STOP, stale collision state or
 denied/stale base permission pauses the managed task without spending that budget.
 The gateway cancels its current Nav2 attempt and waits for a terminal native
 result before resending the same destination with a new owned goal ID. Fresh
@@ -20,7 +21,18 @@ An unconfirmed stop expires the ownership lease and blocks resubmission.
 An optional `max_travel_m` bounds the odometry travel: the task is canceled 0.5 m
 before it, the accepted stopping distance rounded up, so a bound of 0.5 m or less is
 refused; a short move is bounded by its `deadline_unix_sec` and the goal itself.
-Direct legacy Nav2 clients retain their existing behavior.
+Direct Nav2 clients retain their existing behavior.
+
+With RMF as base authority, the gateway delegates `navigate` to the fleet
+dispatcher as a station task. Supply a `waypoint` from the loaded graph or its
+exact map coordinates. RMF owns the route and timing, so the gateway refuses
+free poses, unresolved targets, `deadline_unix_sec` and `max_travel_m` in this
+mode. After dispatch it holds the task's resources until the fleet reports a
+terminal summary. Cancel acceptance leaves the task stopping until that
+summary arrives. The journal keeps the fleet task ID for restart reconciliation.
+A lost submission reply leaves execution uncertain, holds the resources, and
+does not trigger a second submission.
+
 `explore` accepts `revisit_known`, `max_duration_sec`, `max_radius_m`, an
 optional map-frame `region` `{x, y, radius_m}` and `resume_task_id`; the Explorer
 enforces its tracked bounds, quotas and recovery policy. Without a region it maps
@@ -31,8 +43,8 @@ needs the robot localized in a map: otherwise the request is refused with
 `precondition_failed`, `next_condition: needs_localization`, `field: region`
 (explore without a region first), and a disk that does not overlap the motion
 bound around the robot with `next_condition: move_closer`. Exploration's recoverable pauses do not finish the task or spend its
-active-time budget. Fixed-map/RMF profiles disable exploration; RMF profiles
-also disable managed navigation so the fleet remains the navigation owner.
+active-time budget. Fixed-map and RMF profiles disable exploration.
+
 `search` accepts a required `query` (any one label an open-vocabulary recognizer
 can be asked for, or a label of a closed recognizer's catalogue), an optional
 map-frame `region` `{x, y, radius_m}`, and `max_duration_sec`, `max_travel_m` and
@@ -48,13 +60,17 @@ RGB-D; unsupported sensor and fleet topologies keep it unavailable. Physical
 qualification remains open. A search `succeeded` only when it found the label
 or reached its target coverage; budget, inaccessible space and missing
 instruments are `failed` with the outcome and an honest coverage report.
-`skill`, `reach` and `gripper` command the arm, and a `skill` also the base when
-its registry entry declares base commands. They are on only while `allow_skills`,
-`allow_reach` or `allow_gripper` is true in `config/robot_tasks.yaml`, the only
-switch for them. All three are true on the physical robot: the operator enabled
-them without waiting for the arm trials in `DEFERRED.md`, which remain open, so
-arm motion is unqualified and runs under the same stow interlock and workspace
-gate as RViz.
+`reach` and `gripper` are enabled in the tracked task profile. They require
+MoveIt and use the same arm permissions and workspace gate as RViz. The
+physical arm qualification remains open. The `skill` switch is also enabled.
+The shipped registry is empty, so there are no runnable learned skills.
+A future qualified skill may command the arm and may also command the base
+if its registry entry declares base commands.
+
+`capture` saves a frame from the front or wrist camera. It checks both the age
+of the camera's capture timestamp and the time since receipt at admission and
+again before saving. Missing, future and stale timestamps cannot supply fresh
+evidence. The result gives the camera, capture timestamp, local path and digest.
 
 ## Navigation targets
 
