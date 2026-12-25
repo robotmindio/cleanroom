@@ -127,7 +127,7 @@ def test_mapper_yaml_and_dynamic_view_parameters_preserve_behavior(
         "RGBD/LoopCovLimited": "true", "RGBD/LinearUpdate": "0.04",
         "RGBD/ProximityMaxGraphDepth": "0", "RGBD/ProximityOdomGuess": "true",
         "Rtabmap/ImagesAlreadyRectified": "false", "Mem/NotLinkedNodesKept": "false",
-        "odom_sensor_sync": True, "qos_image": 1, "topic_queue_size": 5,
+        "odom_sensor_sync": True, "qos_image": 2 if profile == "sim" else 1, "topic_queue_size": 5,
     }.items():
         assert parameters[key] == expected
     assert parameters['sync_queue_size'] == (5 if publish_astra == 'false' else 15)
