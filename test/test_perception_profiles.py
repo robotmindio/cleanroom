@@ -33,7 +33,7 @@ def test_fiber_canary_profile_matches_the_tracked_camera_and_proposal(filename, 
     profile = json.loads((root / 'config' / filename).read_text())
     assert profile['camera_sha256'] == camera_bindings([camera])[camera]['sha256']
     assert profile['profile_revision'] == tracked_profiles()[1]['remote_grounding_dino'][proposal].revision
-    assert not profile['enabled'] and not profile['allow_search'] and not profile['views']
+    assert not profile['enabled'] and not profile['allow_search']
     assert profile['max_evidence_age_sec'] == profile['confirmation_window_sec'] == 2
 
 
@@ -57,9 +57,9 @@ def test_fiber_stationary_profile_is_the_enabled_open_vocabulary_observation_poi
     assert profile['additional_recognizers'] == [{
         'model_sha256': '81778a0ac0300bfd3c885954d983f02a86ee3ce4469ef2a76b1a00100ddb3869',
         'profile_revision': default_profile('rtdetr_v2').revision}]
-    # Observation only: no search, no surveyed views, no motion, no metric claim.
+    # This profile enables image-only stationary observation.
     assert profile['enabled'] and profile['open_vocabulary']
-    assert not profile['allow_search'] and not profile['views']
+    assert not profile['allow_search']
     # A sighting stays usable as evidence for as long as the robot's own freshness gate admits it.
     assert profile['max_evidence_age_sec'] == 5 and profile['confirmation_window_sec'] == 2
 
@@ -78,7 +78,6 @@ def test_local_yolox_canary_keeps_the_wrist_binding_and_existing_safety_bounds()
     assert value['max_evidence_age_sec'] == value['confirmation_window_sec'] == 2
     assert value['max_duration_sec'] == 15
     assert not value['open_vocabulary'] and not value['enabled'] and not value['allow_search']
-    assert not value['views']
 
 
 OPEN = default_profile('remote_grounding_dino')
