@@ -319,9 +319,11 @@ and observation services using their native query interfaces. The resolved launc
 supplies these requirements and the exploration setting, including any effective
 systemd drop-in arguments. It retains the existing verified-deployment re-arm unless
 `LEKIWI_DISARM_ON_FAILURE=true`, which keeps the robot disarmed for an operator.
-The managed compute unit must report effective `KillMode=mixed`. For an older
-installed unit the deployer signals the launcher once before stopping it, so
-RTAB-Map can complete its save before the new unit is installed.
+The deployer requires an effective `KillMode=mixed` on the compute unit before
+changing robot state. The compute installer with `--no-start` installs and
+reloads the tracked unit without starting or restarting the stack. Verify the
+effective unit before deploying so RTAB-Map receives the intended shutdown
+sequence.
 
 When the target release, service configuration, deployed revision markers, and
 running services already match, deployment exits without stopping the robot.
