@@ -485,21 +485,34 @@ def _stack(context):
         ])
     admit_managed_bringup(
         topology, observations=observations,
+        required_cameras=camera_requirements() if observations else [],
         rtabmap_database=LaunchConfiguration('rtabmap_database').perform(context),
         map_bundle=LaunchConfiguration('map_bundle').perform(context) if topology.static_map or topology.amcl else '',
     )
     return actions
 
 
+def camera_requirements():
+    from lekiwi_rmf.object_cameras import camera_bindings
+
+    config = Path(get_package_share_directory("lekiwi_rmf")) / "config"
+    perception = yaml.safe_load((config / 'object_perception_deployment.yaml').read_text())
+    if (not isinstance(perception, dict)
+            or set(perception) != {'start', 'cameras', 'required_cameras', 'default_query'}
+            or type(perception['start']) is not bool or not isinstance(perception['cameras'], list)):
+        raise ValueError('invalid tracked object perception deployment settings')
+    camera_bindings(perception['cameras'])
+    required = perception['required_cameras']
+    if (not isinstance(required, list) or any(not isinstance(name, str) for name in required)
+            or len(set(required)) != len(required) or not set(required) <= set(perception['cameras'])):
+        raise ValueError('required cameras must be distinct configured perception cameras')
+    return required
+
+
 def generate_launch_description():
     package = FindPackageShare("lekiwi_rmf")
     config = Path(get_package_share_directory("lekiwi_rmf")) / "config"
     perception = yaml.safe_load((config / 'object_perception_deployment.yaml').read_text())
-    if (not isinstance(perception, dict) or set(perception) != {'start', 'cameras', 'default_query'}
-            or type(perception['start']) is not bool or not isinstance(perception['cameras'], list)):
-        raise ValueError('invalid tracked object perception deployment settings')
-    from lekiwi_rmf.object_cameras import camera_bindings
-    camera_bindings(perception['cameras'])
     test_linear, test_angular = load_base_speed_limits(config / "nav2_params.yaml")
     # robot_explorer's tracked quota is the default for the overridable arguments.
     mapping_quota = yaml.safe_load((config / "exploration.yaml").read_text())["robot_explorer"]["ros__parameters"]

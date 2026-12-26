@@ -114,51 +114,38 @@ robot-local classes; retention references the parameter that enforces it.
 `scripts/robot-data.py audit` reports anything more permissive than its class.
 The object map is working memory inside the spatial memory store, which
 `config/data_retention.yaml` lists as a backed-up store and not as a class.
-Backups snapshot the task journal, observation records and evidence, spatial
-memory and arm calibration together. Each database owner holds an exclusive
-process lock while running. Backup and restore acquire all three database locks
-before copying, so the spatial observation cursor cannot advance past the saved
-observation sequence. Model and skill manifests contain sizes and digests for
-reinstalling the pinned artifacts. Snapshot the separate RTAB-Map database with
-`scripts/rtabmap-db-maintenance.py --backup SOURCE DESTINATION`.
+Backups cover the task journal, observation records and evidence, spatial
+memory, arm calibration, and the installed RTAB-Map graph when the launch
+contract declares one. Every SQLite owner holds a process lock. Backup,
+restore and recovery acquire the same set of locks before changing files. A
+single manifest binds the backed-up bytes and the graph's configured path.
+Artifact manifests retain sizes and digests for reinstalling pinned models
+and skills.
 
 1. Secure the arm and stop the compute stack according to the
-   [deployment runbook](real-robot.md#coordinated-split-deployment). Stop manual ROS
-   launchers and end calibration before working on their files.
-2. Run `scripts/robot-data.py backup <backup>` for the active ROS domain.
-   `scripts/robot-data.py restore <backup>` checks the hashes and validates
-   every staged store before activation. Offline migration preserves the journal
-   task IDs, pending cancellation intent, receipts and resource reservations.
-3. Restore keeps the original files beside their replacements as
-   `<name>.pre-restore-<UTC>`. On a replacement failure it restores all original
-   members. If the process is killed or the machine loses power, the durable
-   transaction record keeps the database owners fenced. Run
-   `scripts/robot-data.py recover` with the stack still stopped. Recovery either
-   restores the original generation or completes an already committed activation.
-4. `scripts/robot-data.py verify` checks the three database layouts, integrity,
-   spatial observation cursor and canonical observation documents against their
-   evidence. Restore rebuilds indexes on staged copies. The verification reports
-   `visual_evidence=verified` with at least one record when every image digest
-   matches. Missing or damaged images remain unavailable as evidence.
+   [deployment runbook](real-robot.md#coordinated-split-deployment). Stop manual
+   ROS launchers and end calibration before working on their files.
+2. Run `scripts/robot-data.py backup <backup> --rtabmap <tracked-db-path>` for the
+   active ROS domain. Pass the same database path to `restore`, `recover` and
+   `verify`. Profiles without an RTAB-Map database omit that argument.
+3. Restore validates the hashes and all staged stores before activation. It
+   keeps replaced files as `<name>.pre-restore-<UTC>`. An interrupted activation
+   fences every owner. Run `scripts/robot-data.py recover` while the stack stays
+   stopped to complete an already committed restore or put the prior generation
+   back.
+4. Verification checks SQLite integrity, the installed schemas, the observation
+   cursor and matching evidence bytes. It reports `visual_evidence=verified`
+   when at least one record exists and every retained image digest matches.
 
-Deployment prepares an older format before selecting the release and logs the
-opening backup path with the previous release SHA. Keep the backup with that
-sealed release until its rollback window closes. A rollback across a data
-format change restores the opening backup with
+Deployment records the selected releases on both hosts, the ROS domain, the
+map bundle digest or configured graph path, and the opening backup and its
+manifest digest. Keep the backup with the sealed opening releases. A rollback
+across a data change uses the new release's
 `scripts/robot-data.py restore <opening-backup> --release <previous-release-sha> --sealed-release <compute-release>`
-while both stacks are stopped. Use the matching sealed source and install on
-both machines for the next start. The rollback command requires settled tasks
-and checks the opening copies with the sealed release's owning readers before
-replacing the stores.
-
-The split deployment activation record binds the opening and selected releases
-on both hosts to the ROS domain and data backup. When the opening launch
-published its mapping inputs, the record includes its approved map manifest
-digest or RTAB-Map database path. An opening graph snapshot, when present,
-shares the same stopped-stack backup directory. Use
-`scripts/rtabmap-db-maintenance.py --verify <opening-backup>/rtabmap` to check its
-digest and SQLite integrity. Graph recovery is a separate offline step. See
-[real-robot deployment and rollback](real-robot.md#coordinated-split-deployment).
+with both stacks stopped and the original `--rtabmap` path when present.
+The tool checks the sealed release's readers on disposable copies before
+activating the opening generation. Select the matching sealed release on
+each host before the next start.
 
 An in-place format migration preserves the observation epoch when the retained
 head and capture identities match. An older or detached snapshot starts a new

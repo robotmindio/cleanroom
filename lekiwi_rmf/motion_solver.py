@@ -311,7 +311,13 @@ class MotionSolver(Node):
                 answer.update({'status': 'unknown', 'reason': error.args[0], 'detail': error.args[1]})
             now = self.get_clock().now().nanoseconds / 1e9
             # An answer describes this scene and this state; a plan rechecks before it moves (spec 17.3).
-            answer.update({'checked_at': now, 'valid_until': now + self._validity,
+            expiry = min(
+                [now + self._validity] + [
+                    target['captured_at']['sec'] + target['captured_at']['nanosec'] / 1e9 + self._observation_age
+                    for target in answer.get('targets', []) if target and 'captured_at' in target
+                ]
+            )
+            answer.update({'checked_at': now, 'valid_until': expiry,
                            'elapsed_sec': time.monotonic() - started,
                            'assumptions': ['the planning scene as MoveIt holds it now; recheck before motion',
                                            *(['object positions are visible-surface points measured at capture time']

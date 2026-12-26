@@ -5,20 +5,23 @@ import math
 import re
 import time
 
+from builtin_interfaces.msg import Duration
+from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import PoseStamped
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes
 from nav2_msgs.action import NavigateToPose
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from lekiwi_rmf.action import Explore, RunSkill, Search
-from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
+from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS, STOP_UNCONFIRMED
 from lekiwi_rmf.coverage_search import INCAPABLE_CODES
 from lekiwi_rmf.exploration import region_in_reach, task_limits
 from lekiwi_rmf.motion_constraints import GRIPPER_GROUP, GRIPPER_JOINT, GROUP, group_states
 from lekiwi_rmf.navigation_distance import TRAVEL_STOP_RESERVE_M
 from lekiwi_rmf.navigation_pause import CODES as NAVIGATION_PAUSE_CODES
 from lekiwi_rmf.navigation_targets import DEFAULT_STANDOFF_M, MAX_STANDOFF_M, MIN_STANDOFF_M
-from lekiwi_rmf.object_cameras import config_directory
+from lekiwi_rmf.object_cameras import camera_bindings, config_directory
 from lekiwi_rmf.perception_query import limits as query_limits, recognizer_pairs
 from lekiwi_rmf.rmf_navigation import name_for_pose
 from lekiwi_rmf.skills import KINDS, SKILL_ID, SKILL_STOP_FIELDS, SKILL_VERSION_MAX, UNDECLARED_EFFECTS, skill_stop_proofs
@@ -158,6 +161,7 @@ def _search_goal(values):
                        minimum_score=float(values.get('minimum_score', 0.0)),
                        minimum_blue_fraction=float(values.get('minimum_blue_fraction', 0.0)),
                        deadline_unix_sec=float(values.get('deadline_unix_sec', 0.0)),
+                       map_id=values.get('map_id', ''), map_epoch=values.get('map_epoch', ''),
                        camera_id=values.get('camera_id', ''), camera_sha256=values.get('camera_sha256', ''),
                        model_sha256s=[pair[0] for pair in recognizers],
                        proposal_revisions=[pair[1] for pair in recognizers])
@@ -218,6 +222,32 @@ def measured_final_joints(measured, joints, now=None):
     return found if len(found) == len(joints) else None
 
 
+def check_arm_jog(gateway, values):
+    joint, target, duration = values['joint'], values['position_rad'], values['duration_sec']
+    measured = measured_final_joints(gateway._measured, (joint,))
+    if measured is None:
+        raise Refused('precondition_failed', 'an arm jog requires fresh measured joints')
+    lower, upper = JOINT_LIMITS[joint]
+    if joint == GRIPPER_JOINT:
+        lower, upper = gateway._gripper_limits
+    if not lower <= target <= upper or abs(target - measured[joint]) > min(0.1, 0.2 * duration) + 1e-9:
+        raise Refused('precondition_failed', 'arm jog exceeds the measured step, velocity or joint limit')
+
+
+def _jog_goal(values):
+    sec, nanosec = divmod(round(values['duration_sec'] * 1e9), 10**9)
+    return FollowJointTrajectory.Goal(trajectory=JointTrajectory(
+        joint_names=[values['joint']],
+        points=[JointTrajectoryPoint(positions=[float(values['position_rad'])],
+                                    time_from_start=Duration(sec=sec, nanosec=nanosec))],
+    ))
+
+
+def _jog_result(result):
+    return {**result, 'arm_stopped': type(result.get('error_code')) is int
+            and result['error_code'] != STOP_UNCONFIRMED}
+
+
 def skill_result(result):
     """Decode each stop proof independently. A missing or invalid proof leaves motion uncertain."""
     try:
@@ -237,8 +267,13 @@ def _navigate_effective(gateway, values):
         if pose is None:
             raise Refused('precondition_failed', f'unknown waypoint {values["waypoint"]}', field='waypoint')
         return {'x': pose[0], 'y': pose[1], 'yaw': 0.0, 'max_duration_sec': gateway._timeout}
-    pose = (gateway.resolve_target(values['target']) if 'target' in values
-            else {'x': values['x'], 'y': values['y'], 'yaw': values.get('yaw', 0.0)})
+    if 'place' in values:
+        region = gateway._place(values['place'], values['map_id'], values['map_epoch'])
+        pose = {'x': region['x'], 'y': region['y'], 'yaw': values.get('yaw', 0.0)}
+    elif 'target' in values:
+        pose = gateway.resolve_target(values['target'])
+    else:
+        pose = {'x': values['x'], 'y': values['y'], 'yaw': values.get('yaw', 0.0)}
     return {**{name: value for name, value in values.items() if name != 'target'}, **pose,
             'max_duration_sec': gateway._timeout}
 
@@ -266,6 +301,20 @@ def _explore_bounds(gateway):
         radius = {**_REGION['properties']['radius_m'], 'max': limits['max_radius_m']}
         bounds['region'] = {'properties': {**_REGION['properties'], 'radius_m': radius}}
     return bounds
+
+
+def _check_search(gateway, values):
+    if 'camera_id' in values:
+        try:
+            binding = camera_bindings([values['camera_id']])[values['camera_id']]
+        except (ValueError, KeyError, OSError) as error:
+            raise Refused('precondition_failed', 'search camera is not configured') from error
+        if binding['mount'] != 'base' or binding['sha256'] != values['camera_sha256']:
+            raise Refused('precondition_failed', 'moving search requires the exact base-fixed camera binding')
+    if 'map_id' in values and (
+            'region' not in values or (values['map_id'], values['map_epoch']) != (
+                gateway._map_context.get('map_id'), gateway._map_context.get('epoch'))):
+        raise Refused('precondition_failed', 'the search region belongs to another map context')
 
 
 def _search_effective(gateway, values):
@@ -329,6 +378,9 @@ CAPABILITIES = {
         'schema': {
             'properties': {
                 'x': _METRES, 'y': _METRES, 'yaw': _POSE['yaw'],
+                'place': {'type': 'string', 'min_length': 1, 'max_length': 64},
+                'map_id': {'type': 'string', 'pattern': '[0-9a-f]{64}'},
+                'map_epoch': {'type': 'string', 'pattern': '[0-9a-f]{32}'},
                 'waypoint': {'type': 'string', 'pattern': '[A-Za-z0-9][A-Za-z0-9._-]{0,63}',
                              'description': 'A place in the RMF nav graph.'},
                 'deadline_unix_sec': {'type': 'number', 'unit': 's', 'exclusive_min': 0, 'max_ahead_sec': 300},
@@ -346,7 +398,7 @@ CAPABILITIES = {
                                      {'required': ['point'], 'optional': ['standoff_m']},
                                      {'required': ['object']}]}},
             'alternatives': [{'required': ['x', 'y'], 'optional': ['yaw']}, {'required': ['waypoint']},
-                            {'required': ['target']}]},
+                            {'required': ['target']}, {'required': ['place', 'map_id', 'map_epoch']}]},
         'goal': _navigate_goal, 'effective': _navigate_effective,
         'check': lambda gateway, values: gateway._check_navigation(values),
         'effects': {'reversibility': 'reversible', 'compensation': 'Navigate back to the starting pose.'},
@@ -389,12 +441,14 @@ CAPABILITIES = {
                         'preserves its original bounds and region.')},
     'search': {
         'action': ('/robot/search', Search), 'switch': ('allow_search', True), 'feedback': 'stage', 'frame': 'map',
-        'schema': {'together': [['camera_id', 'camera_sha256', 'recognizers']], 'properties': {
+        'schema': {'together': [['camera_id', 'camera_sha256', 'recognizers'], ['map_id', 'map_epoch']], 'properties': {
             'query': {'type': 'string', 'min_length': 1, 'max_length': 128, 'required': True},
             'deadline_unix_sec': {'type': 'number', 'unit': 's', 'exclusive_min': 0, 'max_ahead_sec': 600},
             'camera_id': {'type': 'string', 'pattern': '[A-Za-z0-9][A-Za-z0-9_-]{0,127}'},
             'camera_sha256': {'type': 'string', 'pattern': '[0-9a-f]{64}'},
             'recognizers': {'type': 'recognizer_pairs', 'description': 'Exact model SHA-256 and proposal revision pairs.'},
+            'map_id': {'type': 'string', 'pattern': '[0-9a-f]{64}'},
+            'map_epoch': {'type': 'string', 'pattern': '[0-9a-f]{32}'},
             'region': _REGION,
             'max_duration_sec': {**_BUDGET, 'unit': 's'}, 'max_travel_m': {**_BUDGET, 'unit': 'm'},
             'target_coverage': {**_BUDGET, 'unit': 'fraction', 'max': 1},
@@ -402,7 +456,7 @@ CAPABILITIES = {
             'minimum_blue_fraction': {**_BUDGET, 'unit': 'fraction', 'max': 1}}},
         'bounds': lambda gateway: ({name: {'max': gateway._search_defaults[name]} for name in SEARCH_LIMITS}
                                    if gateway._search_defaults else {}),
-        'goal': _search_goal, 'effective': _search_effective, 'result': search_result,
+        'goal': _search_goal, 'effective': _search_effective, 'result': search_result, 'check': _check_search,
         'defaults_attr': '_search_defaults', 'stop_fields': ('navigation_stopped',),
         'effects': {'reversibility': 'reversible',
                     'compensation': 'Observations are data; navigate back to the starting pose.'},
@@ -490,6 +544,21 @@ CAPABILITIES = {
         'description': 'Move the claw to a named SRDF gripper state or to position_rad within its limits, through '
                        'MoveIt and the arm controller like a reach. Success means the motion finished, not that '
                        'anything is held; verify a grasp or a release independently.'},
+    'arm_jog': {
+        'action': ('/arm_controller/follow_joint_trajectory', FollowJointTrajectory),
+        'switch': ('allow_arm_jog', False),
+        'schema': {'properties': {
+            'joint': {'type': 'string', 'enum': list(ARM_JOINTS), 'required': True},
+            'position_rad': {'type': 'number', 'unit': 'rad', 'required': True},
+            'duration_sec': {'type': 'number', 'unit': 's', 'min': 0.3, 'max': 5, 'required': True},
+        }},
+        'check': check_arm_jog, 'goal': _jog_goal, 'result': _jog_result,
+        'stop_fields': ('arm_stopped',),
+        'effects': {'reversibility': 'reversible',
+                    'compensation': 'Return the joint to its measured start position.'},
+        'advertise': lambda _gateway: {'limits': {name: list(JOINT_LIMITS[name]) for name in ARM_JOINTS}},
+        'description': 'Operator-only bounded move of one joint through the guarded motor controller.',
+    },
     'capture': {
         # A still frame from a mounted camera: no motion, but it holds the base and
         # the perception query so a production record is never taken mid-manoeuvre.

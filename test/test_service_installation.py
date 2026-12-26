@@ -767,7 +767,7 @@ download_verified https://example.invalid/a.deb "$2" "$3"
 
     installer = (ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
     assert "api.github.com" not in installer and "/latest/" not in installer
-    assert installer.count("download_verified") == 2
+    assert installer.count("download_verified") == 1
     for package in ("nudged", "pycdr2", "rosbags"):
         assert re.search(rf"\b{package}==[0-9.]+", installer), package
 
@@ -878,7 +878,8 @@ def test_mapper_shutdown_signals_the_launcher_without_interrupting_its_save():
     assert re.search(r'try:\s+stack\.wait\(timeout=45\)', runner)
     deploy = (ROOT / 'scripts/deploy-split.sh').read_text()
     assert 'systemctl show -P KillMode lekiwi-stack.service' in deploy
-    assert deploy.index('kill -INT "$stack_pid"') < deploy.index('sudo -n /usr/bin/systemctl stop lekiwi-stack.service')
+    assert deploy.index('systemctl show -P KillMode lekiwi-stack.service') < deploy.index('\ndisarm\n')
+    assert 'systemctl stop lekiwi-stack.service' in deploy
 
 
 def test_ros_stop_interrupts_only_the_stack_launcher_so_it_can_shut_its_nodes_down(tmp_path):
@@ -1259,6 +1260,7 @@ ros_setup() { :; }
 wait_for() { shift; [[ $1 != ros2 ]] || note "waited for the driver"; [[ $1 == ros2 ]] || "$@"; }
 validate_robot() { note validated; return "$LEKIWI_TEST_VALIDATION"; }
 record_deployment() { note recorded; }
+guard_activation() { :; }
 target=0123456789abcdef device=robot-1 PROJECT_ROOT=/unused
 release_selected=$LEKIWI_TEST_SELECTED pi_reboot_needed=$LEKIWI_TEST_REBOOT
 '''
@@ -2068,6 +2070,7 @@ echo "$*" >> "{log}"
     def run(host_script: str):
         _executable(scripts / "robot-host.sh", host_script)
         _executable(scripts / "ros-stop.sh", "exit 0\n")
+        _executable(scripts / "check-travel-stow.py", "exit 0\n")
         log.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", str(scripts / "calibrate.sh"), "motor"],

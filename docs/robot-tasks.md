@@ -563,3 +563,26 @@ arguments. A new task uses a new key or explicit task ID. Omission uses Fiber's
 normal execution/source identity or direct-call time-bucket deduplication; it
 does not identify a retry across unrelated execution contexts. Starting remains
 L1, so an admitted task can begin physical motion immediately.
+
+
+## Measured motion effects
+
+Use `navigate` with `place`, `map_id` and `map_epoch` for a surveyed place in an
+approved map bundle under gateway navigation. The gateway checks the map
+identity at admission and dispatch. `/robot/tasks/v2/verify_place` checks that a
+fresh localized, stationary base is inside that place. Fiber can use native
+Explore in a live mapping profile and verify measured mapped area from the
+terminal receipt of the exact attempt. The reported area is the mapped area
+inside the task's bound. Unavailable verification blocks the effect.
+
+`arm_jog` reserves the arm and base through the same gateway as autonomous
+tasks. Only the operator owner class can submit it. The gateway checks fresh
+measured joints, limits and a bounded step again at dispatch. Bounded reaches
+add a controller acknowledgement for the exact arm reservation and recheck
+their deadline and target at the controller and motor host.
+
+Executor receipts bind a finished action, its result and positive stop fields
+to the original executor instance and action UUID. A replacement executor can
+serve the retained receipt. A missing receipt or an unknown native execution
+identity leaves the resources claimed. RMF tasks require the dispatcher
+terminal state plus fresh stationary odometry and no active Nav2 motion.

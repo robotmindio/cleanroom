@@ -1,6 +1,8 @@
 """Process ownership of robot-local databases, shared with offline maintenance."""
 
 import fcntl
+import os
+import sys
 from pathlib import Path
 
 
@@ -20,3 +22,16 @@ def lock_store(path, *, recovering=False):
     except BaseException:
         stream.close()
         raise
+
+
+def main():
+    database, separator, *command = sys.argv[1:]
+    if separator != '--' or not command:
+        raise SystemExit('usage: python -m lekiwi_rmf.store_lock DATABASE -- COMMAND [ARG ...]')
+    with lock_store(database) as owner:
+        os.set_inheritable(owner.fileno(), True)
+        os.execvp(command[0], command)
+
+
+if __name__ == '__main__':
+    main()

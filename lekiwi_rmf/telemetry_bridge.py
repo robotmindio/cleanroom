@@ -105,6 +105,8 @@ class TelemetryBridge(Node):
         self._seq = 0
         self._odom: Odometry | None = None
         self._odom_at = 0.0
+        self._battery_at = 0.0
+        self._charging_at = 0.0
         self._supervisor: dict[str, Any] = {}
         self._base_permitted: bool | None = None
         self._base_permitted_at = 0.0
@@ -296,11 +298,15 @@ class TelemetryBridge(Node):
         self._publish('state/arm', {'permitted': self._arm_permitted}, retain=True)
 
     def _on_battery(self, message: BatteryState) -> None:
-        percentage = float(message.percentage) * 100.0 if math.isfinite(message.percentage) else None
-        quality = 'good' if not math.isnan(message.percentage) and 0.0 <= message.percentage <= 1.0 else 'unavailable'
-        self._publish('state/battery', percentage, unit='%', quality=quality, stamp_ns=_stamp_ns(message), retain=True)
+        stamp = _stamp_ns(message)
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        valid = stamp > 0 and 0 <= age <= self._stale and 0 <= message.percentage <= 1
+        self._battery_at = time.monotonic() if valid else 0.0
+        self._publish('state/battery', float(message.percentage) * 100 if valid else None, unit='%',
+                      quality='good' if valid else 'unavailable', stamp_ns=stamp, retain=True)
 
     def _on_charging(self, message: Bool) -> None:
+        self._charging_at = time.monotonic()
         self._publish('state/charging', bool(message.data), unit='bool', stamp_ns=self.get_clock().now().nanoseconds,
                       retain=True)
 
@@ -396,9 +402,10 @@ class TelemetryBridge(Node):
 
     def _publish_unavailable(self) -> None:
         # No BMS or charging interface is fitted: state this, never a fabricated 100%.
-        if not str(self.get_parameter('battery_topic').value):
+        now = time.monotonic()
+        if now - self._battery_at > self._stale:
             self._publish('state/battery', None, unit='%', quality='unavailable', retain=True)
-        if not str(self.get_parameter('charging_topic').value):
+        if now - self._charging_at > self._stale:
             self._publish('state/charging', None, unit='bool', quality='unavailable', retain=True)
 
     def destroy_node(self):

@@ -20,7 +20,7 @@ TERMINAL = {'succeeded', 'canceled', 'failed'}
 SCHEMA = 5
 TASK_API_SCHEMA = 2
 TASK_API = {name: f'/robot/tasks/v{TASK_API_SCHEMA}/{name}'
-            for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')}
+            for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate', 'verify_place')}
 CANCEL_REASONS = {1: 'requested', 2: 'deadline'}
 # Exclusive physical resources. Fixed cameras are read concurrently and are not
 # reserved; the wrist camera is aimed by the arm and so follows the arm.
@@ -29,7 +29,7 @@ RESOURCES = ('base', 'arm', 'perception_query')
 # what perception reports, so it reserves the active open-vocabulary query.
 CAPABILITY_RESOURCES = {'navigate': ('base',), 'explore': ('base',),
                         'search': ('base', 'perception_query'), 'skill': ('arm', 'base'), 'reach': ('arm', 'base'),
-                        'gripper': ('arm', 'base'), 'capture': ('base', 'perception_query')}
+                        'gripper': ('arm', 'base'), 'arm_jog': ('arm', 'base'), 'capture': ('base', 'perception_query')}
 EVENT_RETENTION = 10000
 _CURRENT_COLUMNS = (
     ('tasks', ('id', 'capability', 'parameters', 'goal_id', 'state', 'detail', 'result', 'cancel_requested',

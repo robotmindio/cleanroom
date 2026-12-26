@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ class ValidatedMapBundle:
     fleet_config: Path
     footprint_radius: float
     initial_pose: InitialPose | None = None
+    places: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -518,6 +519,16 @@ def validate_map_bundle(path: str | Path, require_approved: bool = True) -> Vali
     _validate_fleet_footprint(fleet, radius, footprint_tolerance)
     graph_points = _validate_graph(_load_yaml(navigation_graph))
     grid = _occupancy_map(occupancy, occupancy_image)
+    places = manifest.get('places', {})
+    if not isinstance(places, dict) or len(places) > 100:
+        raise MapBundleError('places must be a mapping of up to 100 measured regions')
+    for name, region in places.items():
+        if (not isinstance(name, str) or not 1 <= len(name) <= 64
+                or not isinstance(region, dict) or set(region) != {'x', 'y', 'radius_m'}
+                or any(type(value) not in (int, float) or not math.isfinite(value) for value in region.values())
+                or not radius <= region['radius_m'] <= 50):
+            raise MapBundleError('each place needs a name and a bounded map-frame disk')
+        _check_disk_free(grid, region['x'], region['y'], radius, f'place {name}')
     initial_pose = None
     if 'initial_pose' in manifest:
         raw_pose = manifest['initial_pose']
@@ -575,4 +586,5 @@ def validate_map_bundle(path: str | Path, require_approved: bool = True) -> Vali
         fleet_config=fleet_config,
         footprint_radius=radius,
         initial_pose=initial_pose,
+        places=places,
     )

@@ -139,10 +139,8 @@ staged_robot_data() {
 }
 prepare_robot_data() { # After the compute unit and all its database owners have stopped.
   local original selected backup_dir graph
+  local graph_args=()
   staged_robot_data require-settled || die "the stopped task journal retains active native execution"
-  if staged_robot_data verify --present >/dev/null; then
-    return 0
-  fi
   selected=$(readlink -f "$compute_current" || true)
   original=${selected##*/}
   if [[ ! $original =~ ^[0-9a-f]{40}$ ]]; then
@@ -151,15 +149,14 @@ prepare_robot_data() { # After the compute unit and all its database owners have
   fi
   backup_dir="$logs/data-backups/$original--to--$target-$(date -u +%Y%m%dT%H%M%S%NZ)"
   install -d -m 0700 "$logs/data-backups"
-  staged_robot_data backup "$backup_dir" --revision "$original" || die "could not snapshot the opening data"
   graph=$(activation mapping rtabmap_database)
-  if [[ -n $graph ]]; then
-    /usr/bin/python3 "$project_root/scripts/rtabmap-db-maintenance.py" --backup "$graph" "$backup_dir/rtabmap" || \
-      die "could not snapshot the opening RTAB-Map graph"
-  fi
+  [[ -z $graph ]] || graph_args=(--rtabmap "$graph")
+  staged_robot_data backup "$backup_dir" --revision "$original" "${graph_args[@]}" || die "could not snapshot the opening data and graph"
   activation checkpoint "$target" backed_up --backup "$backup_dir"
   log "Opening data for $original retained at $backup_dir before preparing $target"
-  staged_robot_data restore "$backup_dir" || die "could not prepare the stopped robot data for $target"
+  if ! staged_robot_data verify --present >/dev/null; then
+    staged_robot_data restore "$backup_dir" "${graph_args[@]}" || die "could not prepare the stopped robot data for $target"
+  fi
   staged_robot_data verify --present || die "prepared robot data did not verify"
 }
 remote_unit_exists() {

@@ -12,7 +12,6 @@ import uuid
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
-from control_msgs.action import FollowJointTrajectory
 from diagnostic_msgs.msg import DiagnosticArray
 from moveit_msgs.msg import MoveItErrorCodes
 from nav_msgs.msg import OccupancyGrid, Odometry
@@ -31,8 +30,9 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from unique_identifier_msgs.msg import UUID
 import yaml
 
+from lekiwi_rmf.arm_start_guard import ARM_START_ACK
 from lekiwi_rmf.authority_policy import AuthorityPolicy
-from lekiwi_rmf.execution_stop import stop_service
+from lekiwi_rmf.execution_stop import CONTROLLER_ACTION, stop_service
 from lekiwi_rmf.exploration import load_navigation_footprint, map_geometry
 from lekiwi_rmf.exploration_owner_guard import owned_goal_id
 from lekiwi_rmf.latency_budget import LatencyBudget
@@ -80,7 +80,7 @@ from lekiwi_rmf.motion_constraints import (
 )
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA
-from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS, STOP_UNCONFIRMED
+from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
 from lekiwi_rmf.skills import (
     BASE_COMMANDS, UNDECLARED_EFFECTS, catalog, load_registry, skill_parameters,
 )
@@ -90,7 +90,6 @@ from lekiwi_rmf.skills import (
 BODY_PROFILE = 'lekiwi:' + hashlib.sha256(json.dumps([*ARM_JOINTS, *BASE_COMMANDS]).encode()).hexdigest()[:16]
 REFERENCE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$')
 TASK_ID = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
-ARM_CONTROLLER_ACTION = '/arm_controller/follow_joint_trajectory'
 MOVEIT_EXECUTION_UNCERTAIN = {MoveItErrorCodes.CONTROL_FAILED, MoveItErrorCodes.PREEMPTED,
                               MoveItErrorCodes.TIMED_OUT, MoveItErrorCodes.COMMUNICATION_FAILURE,
                               MoveItErrorCodes.CRASH, MoveItErrorCodes.ABORT, MoveItErrorCodes.FAILURE}
@@ -153,7 +152,7 @@ class TaskGateway(Node):
             raise ValueError('navigation_timeout_sec must be positive and finite')
         self._journal = TaskJournal(self.get_parameter('database_path').value)
         self._waypoints = load_waypoints(self.get_parameter('nav_graph_file').value)
-        self._rmf_tasks = RmfTaskExecutor(self._journal, self._update)
+        self._rmf_tasks = RmfTaskExecutor(self._journal, self._update, self._rmf_stop_confirmed)
         self._rmf = None
         self._skill_effects = {skill['skill_id']: skill['effects'] for skill in self._skills}
         # Dispatched tasks observed live by this process; recovered ones stay uncertain until then.
@@ -171,7 +170,7 @@ class TaskGateway(Node):
         self._observed = {capability: set() for capability in CAPABILITIES}
         self._terminal_seen = {}
         self._navigation = NavigationPause()
-        self._children = NavigationObserver(self, (*CHILD_ACTIONS, ARM_CONTROLLER_ACTION))
+        self._children = NavigationObserver(self, (*CHILD_ACTIONS, CONTROLLER_ACTION))
         self._pausing = {row['id'] for row in self._active()
                          if row['capability'] == 'navigate' and row['pause_requested']
                          and row['dispatched'] and not row['cancel_requested']}
@@ -185,18 +184,18 @@ class TaskGateway(Node):
         self._result_clients = {}
         self._cancel_clients = {}
         self._stop_clients = {}
-        self._arm_stop_client = self.create_client(FollowJointTrajectory.Impl.GetResultService,
-                                                   f'{ARM_CONTROLLER_ACTION}/_action/get_result')
+        self._arm_stop_client = self.create_client(GetExecutionStop, stop_service(CONTROLLER_ACTION))
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._events = self.create_publisher(String, '/robot/tasks/events', latched)
         self._map_publisher = self.create_publisher(String, '/robot/map_context', latched)
         bundle_path = self.get_parameter('map_bundle').value
-        map_context = {'ready': False}
+        self._map_context = {'ready': False}
         if bundle_path:
-            validate_map_bundle(bundle_path)
-            map_context = {'ready': True, 'map_id': hashlib.sha256(Path(bundle_path).read_bytes()).hexdigest(),
-                           'epoch': uuid.uuid4().hex, 'started_at': self.get_clock().now().nanoseconds / 10**9}
-        self._map_publisher.publish(String(data=json.dumps(map_context)))
+            bundle = validate_map_bundle(bundle_path)
+            self._map_context = {'ready': True, 'map_id': hashlib.sha256(Path(bundle_path).read_bytes()).hexdigest(),
+                                 'epoch': uuid.uuid4().hex, 'started_at': self.get_clock().now().nanoseconds / 10**9,
+                                 'places': bundle.places}
+        self._map_publisher.publish(String(data=json.dumps(self._map_context)))
         # The measured arm pose backs a finished reach or gripper whose MoveIt result carries no
         # executed trajectory; the gateway keeps only the newest sample.
         self._measured = None
@@ -216,6 +215,8 @@ class TaskGateway(Node):
                                  lambda msg: self._navigation.collision(msg.action_type == CollisionMonitorState.STOP,
                                                                        msg.polygon_name, time.monotonic()), 1)
         self.create_subscription(Bool, '/robot/explore/navigation_guard_ready', self._guard_ready, 1)
+        self._reach_ack = (b'', 0.0)
+        self.create_subscription(UUID, ARM_START_ACK, self._ack_reach, 10)
         self.create_subscription(UUID, '/robot/explore/navigation_guarded', self._guard_ack, 10)
         clients = {}
         for capability, spec in CAPABILITIES.items():
@@ -239,7 +240,7 @@ class TaskGateway(Node):
         for name, handler in (('validate', self._api_validate), ('submit', self._api_submit),
                               ('status', self._api_status), ('events', self._api_events),
                               ('cancel', self._api_cancel), ('transfer', self._api_transfer),
-                              ('compensate', self._api_compensate)):
+                              ('compensate', self._api_compensate), ('verify_place', self._api_verify_place)):
             self.create_service(TaskApi, TASK_API[name], self._api(handler, submit=name == 'submit'))
         # Holders of exclusive resources, for nodes that enforce them outside this gateway.
         self._resources = self.create_publisher(String, '/robot/resources', latched)
@@ -260,7 +261,8 @@ class TaskGateway(Node):
                 cancel_service=self.get_parameter('rmf_cancel_service').value,
                 summary_topic=self.get_parameter('rmf_summary_topic').value)
         self._distance = NavigationDistance()
-        self.create_subscription(Odometry, '/odom', self._distance.update, 1)
+        self._stationary_since = None
+        self.create_subscription(Odometry, '/odom', self._observe_base_motion, 1)
         self.create_service(Trigger, '/robot/navigation/odometry', self._odometry)
         self._diagnostics = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
         self.create_timer(1.0, self._health, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -271,6 +273,37 @@ class TaskGateway(Node):
         message.header.stamp = self.get_clock().now().to_msg()
         self._diagnostics.publish(message)
 
+    def _ack_reach(self, message):
+        self._reach_ack = bytes(message.uuid), time.monotonic()
+
+    def _observe_base_motion(self, message):
+        prior, meters = self._distance.sample_at, self._distance.meters
+        self._distance.update(message)
+        sample = self._distance.sample_at
+        twist = message.twist.twist
+        speeds = (twist.linear.x, twist.linear.y, twist.angular.z)
+        if not self._distance.status()['ready'] or not all(math.isfinite(speed) for speed in speeds):
+            self._stationary_since = None
+        elif sample != prior:
+            stationary = (math.hypot(*speeds[:2]) <= 0.01 and abs(speeds[2]) <= 0.03
+                          and self._distance.meters - meters <= 0.01 * (sample - prior))
+            if not stationary:
+                self._stationary_since = None
+            elif self._stationary_since is None or sample - prior > 0.5:
+                self._stationary_since = sample
+
+    def _rmf_stop_confirmed(self, terminal_at, now):
+        since = self._stationary_since
+        return (
+            since is not None
+            and now - max(since, terminal_at) >= 0.5
+            and now - self._distance.sample_at <= 0.5
+            and self._distance.status()['ready']
+            and not self._observed['navigate']
+            and self._server_id('navigate') != ''
+            and not self._children.busy(include_replaced=True)
+        )
+
     def _measured_joints(self, message):
         self._measured = (time.monotonic(), dict(zip(message.name, message.position)))
 
@@ -280,8 +313,40 @@ class TaskGateway(Node):
             raise Refused('precondition_failed', f'{camera} camera has no fresh frame',
                           retryable=True, next_condition='wait_camera', field='camera')
 
+    def _place(self, name, map_id, epoch):
+        if (map_id, epoch) != (self._map_context.get('map_id'), self._map_context.get('epoch')):
+            raise Refused('map_unaligned', 'the approved map context changed', next_condition='refresh_reference')
+        place = self._map_context.get('places', {}).get(name)
+        if place is None:
+            raise Refused('map_unaligned', 'the requested place is outside the approved map')
+        return place
+
+    def _api_verify_place(self, values):
+        if set(values) != {'place', 'map_id', 'map_epoch'} or not all(
+                isinstance(value, str) and value for value in values.values()):
+            raise Refused('invalid_request', 'place, map_id and map_epoch are required')
+        place = self._place(values['place'], values['map_id'], values['map_epoch'])
+        sample = self._stationary_since
+        now = time.monotonic()
+        if (sample is None or now - sample < 0.5 or now - self._distance.sample_at > 0.5
+                or not self._distance.status()['ready'] or self._observed['navigate']
+                or self._children.busy(include_replaced=True)):
+            return {'holds': None, 'reason': 'stationary_base_unconfirmed'}
+        try:
+            position = self.map_position('place')
+        except Refused:
+            return {'holds': None, 'reason': 'map_pose_unavailable'}
+        return {'holds': math.dist(position, (place['x'], place['y'])) <= place['radius_m'],
+                'reason': 'localized_stationary_base', 'position': list(position)}
+
     def _check_navigation(self, values):
         """RMF owns the base only on its waypoint graph; a free pose is refused, never routed."""
+        if 'place' in values:
+            if self._base_authority != 'gateway':
+                raise Refused('capability_unavailable', 'named map places require gateway navigation')
+            self._place(values['place'], values['map_id'], values['map_epoch'])
+            self.map_position('place')
+            return
         if self._base_authority == 'gateway':
             if 'waypoint' in values and values['waypoint'] not in self._waypoints:
                 raise Refused('precondition_failed', f'unknown waypoint {values["waypoint"]}', field='waypoint')
@@ -741,6 +806,14 @@ class TaskGateway(Node):
         if row is not None and row['capability'] == 'search':
             # The label the detector asks for while this search holds the query; it restores its own on release.
             holder['query'] = [json.loads(row['parameters'])['query']]
+        arm = state['arm']
+        arm_task = self._row(arm['task_id']) if arm is not None else None
+        if arm_task is not None and arm_task['capability'] == 'reach':
+            parameters = json.loads(arm_task['parameters'])
+            if 'deadline_unix_sec' in parameters:
+                arm['bounded_reach'] = {'goal_id': bytes(arm_task['goal_id']).hex(),
+                                        'deadline_unix_sec': parameters['deadline_unix_sec'],
+                                        'joints': parameters['joints']}
         base = state['base']
         if self._base_authority == 'rmf':
             base_owner = 'rmf'
@@ -763,7 +836,7 @@ class TaskGateway(Node):
             return 'skill' if task['capability'] == 'skill' else 'none'
         navigating = self._base_authority == 'rmf' or any(self._observed[name] for name in ('navigate', 'explore', 'search'))
         skilling = bool(self._observed['skill'])
-        if self._observed['reach'] or self._observed['gripper'] or self._children.unfinished(ARM_CONTROLLER_ACTION):
+        if self._observed['reach'] or self._observed['gripper'] or self._children.unfinished(CONTROLLER_ACTION):
             return 'none'
         if skilling:
             return 'skill' if self._allow_unreserved_skill_base and not navigating else 'none'
@@ -835,6 +908,7 @@ class TaskGateway(Node):
                              'paused': list(PAUSE_CODES), 'unknown': list(UNKNOWN_CODES)},
             'refusals': {code: {'retryable': retryable, 'next_condition': condition}
                          for code, (retryable, condition) in REFUSALS.items()},
+            'map_context': self._map_context,
             'task_api': {'schemas': [TASK_API_SCHEMA], 'type': 'lekiwi_rmf/srv/TaskApi', 'services': TASK_API,
                          'body_profile': self._body_profile(), 'journal_id': self._journal.journal_id,
                          'resources': self._journal.resource_state(), 'resource_topic': '/robot/resources',
@@ -1060,8 +1134,7 @@ class TaskGateway(Node):
             pending = self._pending.pop(key)
             client.remove_pending_request(pending)
             pending.cancel()
-        if (key in self._pending or age < 1.0 or not client.service_is_ready()
-                or self._server_id(capability) != executor_id):
+        if key in self._pending or age < 1.0 or not client.service_is_ready():
             return
         request = GetExecutionStop.Request(goal_id=list(row['goal_id']), executor_id=executor_id)
         try:
@@ -1079,8 +1152,7 @@ class TaskGateway(Node):
         self._pending.pop(key)
         row = self._row(identifier)
         capability = row['capability']
-        if (row['state'] in TERMINAL or row['server_id'] != executor_id
-                or self._server_id(capability) != executor_id):
+        if row['state'] in TERMINAL or row['server_id'] != executor_id:
             return
         try:
             response = future.result()
@@ -1091,12 +1163,22 @@ class TaskGateway(Node):
         if response.finished is not True or not all(value is True for value in proofs.values()):
             return
         result = json.loads(row['result'])
+        if response.native_state in TERMINAL and response.result_json:
+            try:
+                payload = json.loads(response.result_json)
+                if not isinstance(payload, dict):
+                    raise ValueError('native result must be an object')
+                native = CAPABILITIES[capability].get('result', dict)(payload)
+                json.dumps(native, allow_nan=False)
+                result.update(native, native_state=response.native_state)
+            except (ValueError, TypeError, KeyError, RecursionError) as error:
+                self.get_logger().warning(f'retained result invalid for {identifier}: {error}')
         result.update(proofs, stop_receipt={'goal_id': bytes(row['goal_id']).hex(), 'executor_id': executor_id},
                       termination_confirmed=True)
         self._finish_stop_receipt(row, result)
 
     def _arm_trajectories(self, existing):
-        observed = self._children.unfinished(ARM_CONTROLLER_ACTION)
+        observed = self._children.unfinished(CONTROLLER_ACTION)
         return {**{goal_id.hex(): {'executor_id': executor_id, 'stopped': False}
                    for goal_id, executor_id in observed.items()}, **existing}
 
@@ -1123,15 +1205,13 @@ class TaskGateway(Node):
             future.cancel()
         if key in self._pending or age < 1.0 or not self._arm_stop_client.service_is_ready():
             return
-        current = server_instance(self, ARM_CONTROLLER_ACTION)
-        if not current:
+        child = next(((goal_id, proof['executor_id'])
+                      for goal_id, proof in result.get('arm_trajectories', {}).items()
+                      if not proof['stopped'] and proof['executor_id']), None)
+        if child is None:
             return
-        goal_id = next((goal_id for goal_id, proof in result.get('arm_trajectories', {}).items()
-                        if not proof['stopped'] and proof['executor_id'] == current), None)
-        if goal_id is None:
-            return
-        action = FollowJointTrajectory.Impl.GetResultService
-        request = action.Request(goal_id=UUID(uuid=list(bytes.fromhex(goal_id))))
+        goal_id, executor_id = child
+        request = GetExecutionStop.Request(goal_id=list(bytes.fromhex(goal_id)), executor_id=executor_id)
         self._queried[key] = now
         try:
             future = self._arm_stop_client.call_async(request)
@@ -1139,7 +1219,7 @@ class TaskGateway(Node):
             self.get_logger().warning(f'arm stop result unavailable: {error}', throttle_duration_sec=5)
             return
         self._pending[key] = future
-        future.add_done_callback(lambda done: self._queue_reply('arm_stop', row, done, (goal_id, current)))
+        future.add_done_callback(lambda done: self._queue_reply('arm_stop', row, done, (goal_id, executor_id)))
 
     def _received_arm_stop(self, identifier, future, identity):
         key = ('arm_stop', identifier)
@@ -1152,19 +1232,17 @@ class TaskGateway(Node):
         goal_id, executor_id = identity
         result = json.loads(row['result'])
         children = result.get('arm_trajectories', {})
-        if (goal_id not in children or children[goal_id]['executor_id'] != executor_id
-                or server_instance(self, ARM_CONTROLLER_ACTION) != executor_id):
+        if goal_id not in children or children[goal_id]['executor_id'] != executor_id:
             return
         try:
             response = future.result()
         except (RuntimeError, OSError) as error:
             self.get_logger().warning(f'arm stop result unconfirmed: {error}', throttle_duration_sec=5)
             return
-        if (response.status not in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_ABORTED)
-                or response.result.error_code == STOP_UNCONFIRMED):
+        if response.finished is not True or response.arm_stopped is not True:
             return
         children[goal_id]['stopped'] = True
-        for observed, observed_executor in self._children.unfinished(ARM_CONTROLLER_ACTION).items():
+        for observed, observed_executor in self._children.unfinished(CONTROLLER_ACTION).items():
             children.setdefault(observed.hex(), {'executor_id': observed_executor, 'stopped': False})
         if all(child['stopped'] for child in children.values()):
             result.update(arm_stopped=True, termination_confirmed=True)
@@ -1266,6 +1344,9 @@ class TaskGateway(Node):
             if not (self._guard[0] and now - self._guard[1] < 1.0
                     and self._ack[0] == row['goal_id'] and now - self._ack[1] < 1.0):
                 return
+        if capability == 'reach' and 'deadline_unix_sec' in requested:
+            if self._reach_ack[0] != row['goal_id'] or now - self._reach_ack[1] >= 1.0:
+                return
         client = self._action_clients[capability]
         if not client.server_is_ready():
             return
@@ -1286,9 +1367,21 @@ class TaskGateway(Node):
                 return
             if row['remaining_sec'] is None:
                 self._journal.navigation_budget(identifier, self._timeout)
+        if capability == 'arm_jog':
+            try:
+                CAPABILITIES[capability]['check'](self, requested)
+            except Refused as error:
+                self._update(identifier, 'failed', str(error), code=error.code)
+                return
         server_id = self._server_id(capability)
         if not server_id:
             return
+        if capability == 'navigate' and 'place' in requested:
+            try:
+                self._check_navigation(requested)
+            except Refused as error:
+                self._update(identifier, 'failed', str(error), code=error.code)
+                return
         if capability == 'navigate' and 'target' in requested:
             try:
                 self._check_target_dispatch(requested['target'], effective)

@@ -56,9 +56,6 @@ def checkpoint(path, args):
     if args.phase == 'backed_up':
         backup = args.backup.resolve(strict=True)
         value['backup'] = {'path': str(backup), 'manifest_sha256': digest(backup / 'manifest.json')}
-        graph = backup / 'rtabmap/manifest.json'
-        if graph.is_file():
-            value['backup']['rtabmap_manifest_sha256'] = digest(graph)
     value['phase'] = args.phase
     _write_record(path, value)
 

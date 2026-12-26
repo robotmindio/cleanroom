@@ -668,6 +668,7 @@ def test_reserved_perception_query_refuses_direct_changes():
 EXAMPLES = {
     'navigate': [{'x': 1.0, 'y': 2.0, 'yaw': 0.5, 'deadline_unix_sec': 60, 'max_travel_m': 5},
                  {'waypoint': 'bench'},
+                 {'place': 'bench', 'map_id': 'a' * 64, 'map_epoch': 'c' * 32},
                  {'target': {'anchored': {'map_pose': {'x': 1, 'y': 2, 'yaw': 0.1}, 'site_ref': 'home',
                                           'map_ref': 'map-1', 'revision': 'revision-1'}}},
                  {'target': {'point': {'x': 1, 'y': 2}, 'standoff_m': 0.6}},
@@ -677,12 +678,14 @@ EXAMPLES = {
     'search': [{'query': 'cup', 'region': {'x': 0, 'y': 0, 'radius_m': 1}, 'max_duration_sec': 5,
                 'max_travel_m': 2, 'target_coverage': 0.5, 'minimum_score': 0.6, 'minimum_blue_fraction': 0.4,
                 'deadline_unix_sec': 60, 'camera_id': 'front', 'camera_sha256': 'e' * 64,
+                'map_id': 'a' * 64, 'map_epoch': 'c' * 32,
                 'recognizers': [['a' * 64, 'b' * 64]]}],
     'skill': [{'skill_id': 'insert_peg', 'parameters': {}, 'version': 2, 'artifact_sha256': ARTIFACT}],
     'reach': [{'joints': {'arm_shoulder_pan': 0.2, 'arm_shoulder_lift': 0.5, 'arm_elbow_flex': -0.4,
                           'arm_wrist_flex': 0.3, 'arm_wrist_roll': 0.0},
                'deadline_unix_sec': 60}, {'named': 'home'}],
     'gripper': [{'state': 'open'}, {'position_rad': 0.5}],
+    'arm_jog': [{'joint': 'arm_elbow_flex', 'position_rad': -0.3, 'duration_sec': 0.4}],
     'capture': [{'camera': 'front', 'label': 'evidence', 'max_age_sec': 1.0}],
 }
 ABSENT = object()
@@ -749,6 +752,11 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
     rclpy.init(context=context)
     gateway = TaskGateway(context=context, parameter_overrides=[
         Parameter('database_path', value=str(tmp_path / 'tasks.sqlite3'))])
+    # This test probes wire boundaries, before checking live instruments and localization.
+    from lekiwi_rmf.task_capabilities import CAPABILITIES
+    saved_checks = {name: CAPABILITIES[name].pop('check') for name in ('navigate', 'search', 'arm_jog')
+                    if 'check' in CAPABILITIES[name]}
+    gateway._enabled['arm_jog'] = False
     # Tracked limits of this deployment are part of the published schema.
     gateway._exploration_defaults = {'max_duration_sec': 60.0, 'max_radius_m': 3.0}
     gateway._search_defaults = {'max_duration_sec': 60.0, 'max_travel_m': 20.0, 'target_coverage': 0.9}
@@ -806,10 +814,13 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
         assert entries['explore']['schema']['properties']['region']['properties']['radius_m']['max'] == 3.0
         # Required fields apply to all requests. Each alternative declares its own required fields.
         navigate = entries['navigate']
-        assert navigate['parameters'] == ['x', 'y', 'yaw', 'waypoint', 'deadline_unix_sec', 'max_travel_m', 'target']
+        assert navigate['parameters'] == [
+            'x', 'y', 'yaw', 'place', 'map_id', 'map_epoch', 'waypoint', 'deadline_unix_sec', 'max_travel_m', 'target',
+        ]
         assert navigate['required_parameters'] == [] and navigate['defaults'] == {'yaw': 0.0}
         assert navigate['schema']['alternatives'] == [
-            {'required': ['x', 'y'], 'optional': ['yaw']}, {'required': ['waypoint']}, {'required': ['target']}]
+            {'required': ['x', 'y'], 'optional': ['yaw']}, {'required': ['waypoint']}, {'required': ['target']},
+            {'required': ['place', 'map_id', 'map_epoch']}]
         assert navigate['schema']['properties']['max_travel_m'] == {
             'type': 'number', 'unit': 'm', 'exclusive_min': 0.5, 'max': 10}
         assert navigate['schema']['properties']['deadline_unix_sec']['max_ahead_sec'] == 300
@@ -824,6 +835,8 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
         assert {'collision_stop', 'executor_paused'} <= set(manifest['reason_codes']['paused'])
         assert {'found', 'goal_rejected', 'outcome_unknown'} <= set(manifest['reason_codes']['terminal'])
     finally:
+        for name, check in saved_checks.items():
+            CAPABILITIES[name]['check'] = check
         gateway.destroy_node()
         context.try_shutdown()
 

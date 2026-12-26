@@ -850,13 +850,17 @@ class RobotExplorer(Node):
                 result.complete = False
                 result.message += "; navigation stop unconfirmed; further exploration refused"
             if goal.is_cancel_requested and result.navigation_stopped:
+                state = 'canceled'
                 goal.canceled()
             elif result.complete:
+                state = 'succeeded'
                 goal.succeed()
             else:
+                state = 'failed'
                 goal.abort()
             with self._lock:
-                self._explore_stops.record(goal_id, finished=True, navigation_stopped=not self._nav_uncertain)
+                self._explore_stops.record(goal_id, finished=True, native_state=state, result=result,
+                                           navigation_stopped=result.navigation_stopped)
                 self._busy = False
                 self._stage = "idle"
         return result
@@ -935,6 +939,9 @@ class RobotExplorer(Node):
             raise ValueError("search region must be finite with a radius up to twice max_radius_m")
         if not math.isfinite(request.deadline_unix_sec) or not 0 <= request.deadline_unix_sec <= 1e12:
             raise ValueError("invalid search deadline_unix_sec")
+        if (request.map_id or request.map_epoch) and (
+                not region[2] or not self._evidence.matches_map_context(request.map_id, request.map_epoch)):
+            raise ValueError("search region belongs to another map context")
         recognizers = None
         if request.camera_id or request.camera_sha256 or request.model_sha256s or request.proposal_revisions:
             if (not 1 <= len(request.camera_id) <= 128
@@ -1098,6 +1105,8 @@ class RobotExplorer(Node):
             if result.travel_m >= travel_limit - TRAVEL_STOP_RESERVE_M:
                 raise SearchEnded("budget_exhausted", "search travel reached the stopping reserve")
             plan = state["plan"]
+            if request.map_id and not self._evidence.matches_map_context(request.map_id, request.map_epoch):
+                raise SearchEnded("unmapped", "the named search region no longer has its approved map context")
             if self._evidence.profile != session.perception:
                 raise SearchEnded("incapable", "the perception operating point changed during the search")
             camera_id = plan[1].camera_id if plan else request.camera_id
@@ -1283,13 +1292,17 @@ class RobotExplorer(Node):
             result.complete = result.outcome in ("found", "coverage_reached") and result.navigation_stopped
             self.get_logger().info(f"search ended: {result.outcome}: {result.message}")
             if goal.is_cancel_requested and result.navigation_stopped:
+                state = 'canceled'
                 goal.canceled()
             elif result.complete:
+                state = 'succeeded'
                 goal.succeed()
             else:
+                state = 'failed'
                 goal.abort()
             with self._lock:
-                self._search_stops.record(goal_id, finished=True, navigation_stopped=not self._nav_uncertain)
+                self._search_stops.record(goal_id, finished=True, native_state=state, result=result,
+                                           navigation_stopped=result.navigation_stopped)
                 self._busy = False
                 self._stage = "idle"
         return result

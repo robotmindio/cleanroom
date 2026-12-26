@@ -165,6 +165,10 @@ class SearchEvidence:
         except (ValueError, RecursionError):
             self._map_context = {}
 
+    def matches_map_context(self, map_id, epoch):
+        return (map_id, epoch) == (self._map_context.get('map_id'), self._map_context.get('epoch'))
+
+
     def _on_revision(self, message):
         try:
             value = json.loads(message.data)
@@ -217,11 +221,18 @@ class SearchEvidence:
             self._geometry_decoded.move_to_end(key)
             while len(self._geometry_decoded) > 4:
                 self._geometry_decoded.popitem(last=False)
+            protected = {self._geometry_proofs[item.observation_id][0]
+                         for _, item in self._captures if item.observation_id in self._geometry_proofs}
             while (self._geometry_bytes > GEOMETRY_CACHE_BYTES
                    or len(self._geometry_store) > self._captures.maxlen):
-                removed, (payload, _) = self._geometry_store.popitem(last=False)
+                # A capture keeps its exact original map proof until it leaves the log.
+                removed = next(candidate for candidate in self._geometry_store if candidate not in protected)
+                payload, _ = self._geometry_store.pop(removed)
                 self._geometry_bytes -= len(payload)
                 self._geometry_decoded.pop(removed, None)
+            if key not in self._geometry_store:
+                self._reject('geometry_cache_reserved_by_captures')
+                return
             self._geometry_candidate = (key, stamp)
             self._bind_geometry()
 
@@ -246,7 +257,8 @@ class SearchEvidence:
             proof = self._geometry_proofs.get(capture.observation_id)
             if proof is None:
                 for key, stamp, revision in reversed(self._geometry):
-                    if revision == self.revision and 0 <= capture.stamp - stamp <= self._geometry_max_age:
+                    if (key in self._geometry_store and revision == self.revision
+                            and 0 <= capture.stamp - stamp <= self._geometry_max_age):
                         p = capture.pose
                         proof = (key, (p.x, p.y, p.z, p.yaw, p.pitch, p.roll))
                         self._geometry_proofs[capture.observation_id] = proof
@@ -383,6 +395,14 @@ class SearchEvidence:
             self._epoch = result['epoch']
             self._cursor = max(0, result['latest_sequence'] - self._captures.maxlen)
             return
+        if result.get('cursor_gap'):
+            with self._lock:
+                self._captures.clear()
+                self._anchors.clear()
+                self._geometry_proofs.clear()
+                self._reprojection = None
+                self.generation += 1
+            self._reject('observation_cursor_gap')
         entries = [entry for entry in (self._prepare(record) for record in result['observations']) if entry]
         anchored = [entry for entry in entries if entry[0].get('map_pose')]
         if anchored and self._spatial.service_is_ready():

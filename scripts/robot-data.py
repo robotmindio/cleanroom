@@ -35,6 +35,7 @@ def main(argv=None):
     parser.add_argument('--revision', help='selected source revision associated with an opening backup')
     parser.add_argument('--release', help='restore the layout from this exact backup revision for paired rollback')
     parser.add_argument('--sealed-release', type=Path, help='sealed compute release that will open the rollback data')
+    parser.add_argument('--rtabmap', type=Path, help='managed graph path for a coordinated backup, restore or recover')
     args = parser.parse_args(argv)
     if (args.path is None) == (args.command in ('backup', 'restore')):
         parser.error(f'{args.command} {"needs" if args.path is None else "takes no"} path')
@@ -49,18 +50,20 @@ def main(argv=None):
         parser.error('--release and --sealed-release apply only to restore')
     if bool(args.release) != bool(args.sealed_release):
         parser.error('paired rollback needs both --release and --sealed-release')
+    if args.rtabmap is not None and args.command not in ('backup', 'restore', 'recover'):
+        parser.error('--rtabmap applies to backup, restore and recover')
     failed = False
     try:
         if args.command == 'audit':
             result = audit(args.home, domain=args.domain, sim=args.sim)
             failed = bool(result)
         elif args.command == 'backup':
-            result = backup(args.home, args.path, domain=args.domain, sim=args.sim, revision=args.revision)
+            result = backup(args.home, args.path, domain=args.domain, sim=args.sim, revision=args.revision, rtabmap=args.rtabmap)
         elif args.command == 'restore':
-            result = restore(args.path, args.home, release=args.release, release_path=args.sealed_release)
+            result = restore(args.path, args.home, release=args.release, release_path=args.sealed_release, rtabmap=args.rtabmap)
             failed = not result['verification']['healthy']
         elif args.command == 'recover':
-            result = recover(args.home)
+            result = recover(args.home, rtabmap=args.rtabmap)
         elif args.command == 'require-settled':
             require_settled(args.home, domain=args.domain, sim=args.sim)
             result = {'settled': True}

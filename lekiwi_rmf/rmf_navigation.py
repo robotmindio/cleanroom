@@ -142,9 +142,11 @@ class RmfNavigation:
 class RmfTaskExecutor:
     """Advance delegated journal entries using RMF receipts, including after a restart."""
 
-    def __init__(self, journal, update):
+    def __init__(self, journal, update, stopped):
         self._journal = journal
         self._update = update
+        self._stopped = stopped
+        self._terminal_since = {}
         self._submissions = {}
         self._cancellations = {}
         self._cancel_acknowledged = set()
@@ -243,7 +245,15 @@ class RmfTaskExecutor:
             return False
         state = rmf.state(rmf_task)
         if state in TERMINAL:
-            self._update(identifier, state, f'RMF task {rmf_task} {state}', result={'rmf_task_id': rmf_task})
+            terminal_at = self._terminal_since.setdefault(identifier, now)
+            if not self._stopped(terminal_at, now):
+                self._update(identifier, 'unknown', 'RMF reported terminal; awaiting local base stop evidence',
+                             result={'rmf_task_id': rmf_task, 'rmf_terminal_state': state},
+                             code='base_stop_unconfirmed')
+                return False
+            self._terminal_since.pop(identifier, None)
+            self._update(identifier, state, f'RMF task {rmf_task} {state}',
+                         result={'rmf_task_id': rmf_task, 'base_stopped': True})
             rmf.drop(rmf_task)
             pending, _ = self._cancellations.pop(identifier, (None, 0.0))
             if pending is not None and not pending.done():

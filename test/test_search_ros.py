@@ -9,6 +9,7 @@ import time
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import TransformStamped
+from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
 from octomap_msgs.msg import Octomap
 import pytest
@@ -74,13 +75,29 @@ class SearchPeers(RobotPeers):
         self.odom.publish(message)
 
     def navigate(self, goal):
-        if self.nav_mode == 'success':
-            q = goal.request.pose.pose.orientation
-            self.yaw = 2 * math.atan2(q.z, q.w)
-        grid = list(self.grid.data)
-        result = super().navigate(goal)
-        self.grid.data = grid  # This map is already complete; navigation must not rewrite it.
-        return result
+        if self.nav_mode != 'success':
+            return super().navigate(goal)
+        self.navigation_goals.append(goal.request.pose)
+        self.nav_count += 1
+        self.nav_active = True
+        pose = goal.request.pose.pose
+        start, target = self.position, (pose.position.x, pose.position.y)
+        q = pose.orientation
+        self.yaw = 2 * math.atan2(q.z, q.w)
+        # Moving between viewpoints must preserve the production odometry continuity contract.
+        steps = max(1, math.ceil(math.dist(start, target) / 0.012))
+        for step in range(1, steps + 1):
+            if goal.is_cancel_requested:
+                break
+            self.position = tuple(a + (b - a) * step / steps for a, b in zip(start, target))
+            time.sleep(0.02)
+        if goal.is_cancel_requested:
+            self.nav_canceled += 1
+            goal.canceled()
+        else:
+            goal.succeed()
+        self.nav_active = False
+        return NavigateToPose.Result()
 
 
 class Perception(Node):
@@ -385,15 +402,18 @@ def test_evidence_en_route_cancels_and_replans_the_viewpoint(search_graph):
 
 def test_travel_budget_stops_the_owned_goal_with_an_honest_report(search_graph):
     peers, _, _, client = search_graph
-    handle = response(client.send_goal_async(Search.Goal(query='cup', max_travel_m=0.3)))
+    handle = response(client.send_goal_async(Search.Goal(query='cup', max_travel_m=0.8)))
     assert handle.accepted
     wait(lambda: peers.nav_active, timeout=15)
-    for _ in range(30):  # Drive smoothly at 1 m/s so odometry accounts every metre.
-        peers.position = (peers.position[0] + 0.02, peers.position[1])
+    for _ in range(40):
+        if not peers.nav_active:
+            break
+        peers.position = (peers.position[0] + 0.012, peers.position[1])
         time.sleep(0.02)
     outcome = response(handle.get_result_async(), timeout=15)
     assert outcome.status == GoalStatus.STATUS_ABORTED
-    assert outcome.result.outcome == 'budget_exhausted' and outcome.result.travel_m >= 0.3
+    assert outcome.result.outcome == 'budget_exhausted' and outcome.result.travel_confirmed
+    assert 0.3 <= outcome.result.travel_m <= 0.8
     assert peers.nav_canceled >= 1 and not peers.nav_active
     assert 'not found in the inspected zones' in json.loads(outcome.result.report_json)['statement']
 

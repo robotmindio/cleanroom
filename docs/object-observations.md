@@ -583,3 +583,19 @@ Deploy schema 2 together with the matching Fiber release after closing the old
 Find admissions. The Fiber integration migration removes the retired format
 field from saved connector configurations. The tracked allow-list remains in
 [the robot's Fiber integration configuration](../config/fiber_perception_integration.json).
+
+
+## Evidence used for decisions
+
+Preparation requires a camera binding, a recognizer operating point and an
+explicit confirmation window. Only usable stationary captures with distinct
+exposures can form a pair. The producer selects the pair and reports the exact
+retained IDs and size. A regional Search binds its coordinates to the approved
+map identity and epoch. Image detections, inspected space and qualified metric
+positions remain distinct evidence.
+
+Physical skill qualification queries each pinned before and after phase by the
+original capture IDs and its frozen predicate. The collector checks physical
+clock, camera, query provenance, quality, image region and optional metric
+volume. Promotion re-reads the same receipts and recomputes the pass threshold.
+A missing, expired or disputed receipt blocks promotion.

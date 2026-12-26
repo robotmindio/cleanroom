@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Odometry
 from nav2_msgs.msg import CollisionMonitorState
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
@@ -77,6 +78,8 @@ class Peers(Node):
         self.permission = True
         self.collision_stop = False
         self.navigation_stopped = True
+        self.publish_stationary_odom = False
+        self.odom = self.create_publisher(Odometry, "/odom", 1)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.explore_defaults = self.create_publisher(String, '/robot/explore/defaults', latched)
         self.search_defaults = self.create_publisher(String, '/robot/search/defaults', latched)
@@ -105,6 +108,11 @@ class Peers(Node):
         return super().destroy_node()
 
     def safety(self):
+        if self.publish_stationary_odom:
+            message = Odometry()
+            message.header.frame_id = 'odom'
+            message.header.stamp = self.get_clock().now().to_msg()
+            self.odom.publish(message)
         self.permission_pub.publish(Bool(data=self.permission))
         self.collision_pub.publish(CollisionMonitorState(
             action_type=CollisionMonitorState.STOP if self.collision_stop else CollisionMonitorState.DO_NOTHING,
@@ -831,9 +839,8 @@ def test_replacement_server_reconciles_forgotten_task_without_replay(system, cap
     ('old', 'new', True, False, 'explore', True, False), ('old', 'new', True, False, 'navigate', True, True),
     ('', 'new', True, False, 'explore', False, False), ('old', 'new', False, False, 'explore', True, False),
     ('old', 'new', True, True, 'explore', True, False),
-    # The same server denying the goal proves termination only once the sending process is gone,
-    # and never for navigation, whose lease the owner guard releases.
-    ('same', 'same', True, False, 'reach', False, True), ('same', 'same', True, False, 'skill', False, False),
+    # An absent goal does not prove that MoveGroup stopped its controller child.
+    ('same', 'same', True, False, 'reach', False, False), ('same', 'same', True, False, 'skill', False, False),
     ('same', 'same', True, False, 'explore', False, False), ('old', 'new', True, False, 'search', True, False),
     ('old', 'new', True, False, 'skill', True, False),
     ('same', 'same', True, False, 'explore', True, False), ('same', 'same', True, False, 'navigate', False, False),
@@ -1251,6 +1258,9 @@ def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
     assert rmf.submits == [('bench', 'test/robot-task-gateway')]
 
     rmf.states['rmf-1'] = 'succeeded'
+    wait(lambda: status()['state'] == 'unknown')
+    assert status()['holding_resources']
+    peers.publish_stationary_odom = True
     wait(lambda: status()['state'] == 'succeeded')
     assert status()['effect']['source'] == 'rmf'
     assert not rmf.states.get('rmf-1')
@@ -1277,6 +1287,7 @@ def test_rmf_cancel_retries_and_waits_for_terminal_proof_after_restart(system):
     assert len(rmf.submits) == 1
     assert rmf.cancels[-1][0] == 'rmf-1'
 
+    peers.publish_stationary_odom = True
     rmf.states['rmf-1'] = 'canceled'
     wait(lambda: status()['state'] == 'canceled')
     assert status()['stop'] == 'confirmed'
@@ -1312,6 +1323,7 @@ def test_rmf_late_submission_receipt_is_used_for_the_original_cancel(system):
     wait(lambda: bool(rmf.cancels))
     assert len(rmf.submits) == 1 and rmf.cancels[0][0] == 'rmf-1'
     assert status()['holding_resources']
+    peers.publish_stationary_odom = True
     rmf.states['rmf-1'] = 'canceled'
     wait(lambda: status()['stop'] == 'confirmed')
 

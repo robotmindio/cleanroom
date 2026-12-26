@@ -6,6 +6,9 @@ string query
 float64 region_x
 float64 region_y
 float64 region_radius_m
+# The exact map context for a region resolved from a named place.
+string map_id
+string map_epoch
 # Zero limits select the tracked defaults; positive limits may only reduce them.
 float64 max_duration_sec
 float64 max_travel_m

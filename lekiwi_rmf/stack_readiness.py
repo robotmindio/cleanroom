@@ -51,17 +51,20 @@ def _data_reply(reply, schema, *, current=False):
     return data.get('schema') == schema and (not current or data.get('ready') is True)
 
 
-def _observation_reply(reply):
+def _observation_reply(reply, cameras):
     if not _data_reply(reply, 1):
         return 'observation query unavailable'
     streams = json.loads(reply.response_json).get('streams', {})
-    if not any(stream.get('evidence_ready') is True for stream in streams.values()):
+    usable = {name for name, stream in streams.items() if stream.get('evidence_ready') is True}
+    if missing := set(cameras) - usable:
+        return f'no fresh usable observations for {", ".join(sorted(missing))}'
+    if not usable:
         return 'configured cameras have no fresh usable observations'
     return True
 
 
 class StackReadiness(Node):
-    def __init__(self, *, stores=(), **kwargs):
+    def __init__(self, *, stores=(), cameras=(), **kwargs):
         super().__init__('stack_readiness', **kwargs)
         self.inputs = {}
         self.states = {}
@@ -86,7 +89,7 @@ class StackReadiness(Node):
             self._store_queries['observations'] = (
                 self.create_client(QueryObservations, '/robot/observations/query'),
                 QueryObservations.Request(request_json='{"limit":1}'),
-                _observation_reply,
+                lambda reply: _observation_reply(reply, cameras),
             )
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
@@ -167,15 +170,15 @@ def main(args=None):
         parser.error('--timeout must be finite and positive')
     if bool(options.launch_contract) != bool(options.launcher_pid):
         parser.error('--launch-contract and --launcher-pid must be used together')
-    stores, exploration = (), options.exploration
+    stores, cameras, exploration = (), (), options.exploration
     if options.launch_contract:
         try:
             contract = read_contract(options.launch_contract, options.launcher_pid)
         except (OSError, TypeError, ValueError) as error:
             parser.error(str(error))
-        stores, exploration = contract['stores'], contract['exploration']
+        stores, cameras, exploration = contract['stores'], contract['required_cameras'], contract['exploration']
     rclpy.init(args=[])
-    node = StackReadiness(stores=stores)
+    node = StackReadiness(stores=stores, cameras=cameras)
     ready = False
     reason = 'waiting for ROS discovery'
     until = time.monotonic() + options.timeout

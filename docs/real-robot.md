@@ -352,8 +352,10 @@ remain available. `previous` records the previously selected release, which may
 not have passed runtime verification; `~/.ros/lekiwi/deployed-revision` on each
 host records the last verified deployment. Inspect service logs and those markers
 before recovery. If a data restore was interrupted, use `scripts/robot-data.py recover`
-under the stopped-stack procedure before selecting a release. If returning to a
-release with the earlier data layout, use its associated opening backup and run
+under the stopped-stack procedure before selecting a release. Pass the opening
+launch's `--rtabmap <tracked-db-path>` to recovery and restore when it owns a
+graph. The activation record supplies that path. To restore the opening data
+generation, use its associated backup and run
 `scripts/robot-data.py restore <opening-backup> --release <previous-release-sha> --sealed-release <compute-release>`.
 Use the new release's data tool for this offline step. It verifies the old
 compute release and opens disposable copies with its owning readers before
@@ -584,8 +586,9 @@ python3 scripts/rtabmap-db-maintenance.py --backup \
 
 Repeat into another new destination after the old SLAM process has shut down
 cleanly, so its saved in-memory graph is included. Keep the original database
-and both snapshots for rollback. `scripts/robot-data.py backup` separately
-preserves journals, observation evidence, spatial memory and arm calibration.
+and both snapshots for rollback. Managed releases capture the graph, journals,
+observation evidence, spatial memory and arm calibration together through
+`scripts/robot-data.py backup --rtabmap <tracked-db-path>`.
 
 Use a new database filename for the first mapping run. Start the workstation side
 (the robot address comes from `LEKIWI_ROBOT_HOST`; on a wired robot use

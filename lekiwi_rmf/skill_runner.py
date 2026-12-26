@@ -477,22 +477,24 @@ class SkillRunner(Node):
                 self.get_logger().error(f'Skill {request.skill_id!r} ended without a confirmed arm stop: {error}')
             goal_handle.abort()
         finally:
+            skill = self._registry.get(request.skill_id)
+            result.detail = detail
+            result.result_json = json.dumps({
+                'skill_id': request.skill_id, 'version': skill.version if skill else None,
+                'artifact_sha256': skill.artifact_sha256 if skill else None, 'chunks_executed': chunks,
+                'elapsed_sec': time.monotonic() - started, 'last_targets': last, 'late_chunks': late,
+                # False: the arm controller never reported the last chunk terminal; the arm may still be moving.
+                'arm_stopped': stopped,
+                # False: the base stream, zero command or measured stop lacked confirmation.
+                'base_stopped': base_ok,
+                'verification': 'not performed by the runner'}, sort_keys=True)
+            state = {'finished': 'succeeded', 'canceled': 'canceled', 'failed': 'failed'}.get(result.outcome, '')
             with self._lock:
-                self._stop_receipts.record(goal_id, finished=True, arm_stopped=stopped, base_stopped=base_ok)
+                self._stop_receipts.record(goal_id, finished=True, native_state=state, result=result,
+                                           arm_stopped=stopped, base_stopped=base_ok)
                 if not self._stop_receipts.confirmed(goal_id, 'arm_stopped', 'base_stopped'):
                     self._uncertain_goal = goal_id
                 self._busy = False
-        skill = self._registry.get(request.skill_id)
-        result.detail = detail
-        result.result_json = json.dumps({
-            'skill_id': request.skill_id, 'version': skill.version if skill else None,
-            'artifact_sha256': skill.artifact_sha256 if skill else None, 'chunks_executed': chunks,
-            'elapsed_sec': time.monotonic() - started, 'last_targets': last, 'late_chunks': late,
-            # False: the arm controller never reported the last chunk terminal; the arm may still be moving.
-            'arm_stopped': stopped,
-            # False: the base stream, zero command or measured stop lacked confirmation.
-            'base_stopped': base_ok,
-            'verification': 'not performed by the runner'}, sort_keys=True)
         return result
 
 

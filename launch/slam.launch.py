@@ -6,6 +6,7 @@ sensor dropping off USB never holds the map (and Nav2) back.
 """
 
 from pathlib import Path
+from shlex import quote
 
 import yaml
 
@@ -60,6 +61,7 @@ def _slam(context):
         ))
     rtabmap = Node(
         package="rtabmap_slam", executable="rtabmap", name="rtabmap",
+        prefix=f"/usr/bin/python3 -m lekiwi_rmf.store_lock {quote(database.perform(context))} --",
         ros_arguments=["--log-level", "warn"],
         parameters=[PathJoinSubstitution([package, "config", "rtabmap.yaml"]), {
             "use_sim_time": topology.sim,

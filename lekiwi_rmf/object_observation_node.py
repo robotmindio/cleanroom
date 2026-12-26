@@ -298,7 +298,7 @@ class ObjectObservations(Node):
 
     def _query(self, request, response):
         try:
-            result = self._store.query(request.request_json)
+            result = self._store.query(request.request_json, closed_labels=self._closed_labels)
             result['streams'] = self._readiness()
             result['stream_ready'] = all(value['ready'] for value in result['streams'].values())
             result['map_context'] = self._map_context

@@ -702,6 +702,7 @@ PREPARE_BINDING = 'c' * 64
 
 
 def preparable(record):
+    record['stationary'] = True
     record.update(clock_domain='ros_system_time', camera_sha256=PREPARE_BINDING)
     record['input_quality']['flags'] = []
     return record
@@ -716,7 +717,7 @@ def preparation_request(**changes):
     return json.dumps({'request_id': 'goal-test-1', 'camera_id': 'astra_color',
                        'camera_sha256': PREPARE_BINDING, 'label': 'cup',
                        'recognizers': [[MODEL_SHA256, PROFILE.revision]],
-                       'after': 98.0, 'max_age_sec': 2.0, **changes})
+                       'after': 98.0, 'confirmation_window_sec': 2.0, 'max_age_sec': 2.0, **changes})
 
 
 def test_preparation_returns_newest_distinct_captures_with_owned_hash_checked_receipt(tmp_path):

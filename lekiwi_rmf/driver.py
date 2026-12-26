@@ -25,6 +25,8 @@ from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker
 
+from lekiwi_rmf.arm_start_guard import ArmStartGuard
+from lekiwi_rmf.execution_stop import CONTROLLER_ACTION, ExecutionStops
 from lekiwi_rmf.arm_trajectory import (
     ARM_JOINTS, STOP_UNCONFIRMED, action_positions, joint_positions,
     raw_joint_positions, load_calibration,
@@ -287,6 +289,7 @@ class ArmTrajectoryBridge:
             )
             return GoalResponse.REJECT
         try:
+            node.arm_start_guard.deadline(goal.trajectory)
             points = trajectory_rows(goal.trajectory)
             with node.trajectory_lock:
                 start_positions = node.arm_positions.copy()
@@ -306,6 +309,12 @@ class ArmTrajectoryBridge:
     async def execute(self, goal_handle):
         node = self.driver
         names = goal_handle.request.trajectory.joint_names
+        try:
+            deadline = node.arm_start_guard.deadline(goal_handle.request.trajectory)
+        except (IndexError, ValueError) as error:
+            goal_handle.abort()
+            return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                                                error_string=str(error))
         requested_points = trajectory_rows(goal_handle.request.trajectory)
         path_tolerances, goal_tolerances, goal_time_tolerance = self.requested_tolerances(
             goal_handle.request, names
@@ -386,12 +395,17 @@ class ArmTrajectoryBridge:
                 with node.trajectory_lock:
                     current = node.trajectory is goal
                 if current:
+                    if deadline is not None and (
+                        time.time() >= deadline or node.arm_start_guard.deadline(goal_handle.request.trajectory) != deadline
+                    ):
+                        raise RuntimeError("bounded reach authorization expired before upload")
                     response = node.torque.trajectory_request(
                         TorqueCommand.TRAJECTORY_START, session=goal.host_session, trajectory={
                             "id": goal.host_id, "names": list(names), "points": requested_points,
                             "zeros": node.arm_zero_positions, "directions": node.arm_directions,
                             "path": path_tolerances, "goal": goal_tolerances,
                             "settling": goal_time_tolerance, "delay": max(0.0, goal.start - time.monotonic()),
+                            "start_deadline_unix_sec": deadline,
                         },
                     )
                     if response.get("trajectory", {}).get("id") != goal.host_id:
@@ -665,9 +679,11 @@ class LeKiwiDriver(Node):
         self.create_timer(
             0.1, self.auto_arm_tick, callback_group=self.transition_callback_group
         )
+        self.arm_start_guard = ArmStartGuard(self, callback_group=self.safety_callback_group)
+        self.arm_stops = ExecutionStops(self, CONTROLLER_ACTION, self.safety_callback_group)
         self.trajectory_server = ActionServer(
-            self, FollowJointTrajectory, "arm_controller/follow_joint_trajectory",
-            execute_callback=self.arm_trajectories.execute, goal_callback=self.arm_trajectories.accept,
+            self, FollowJointTrajectory, CONTROLLER_ACTION,
+            execute_callback=self._execute_arm, goal_callback=self.arm_trajectories.accept,
             cancel_callback=lambda _: CancelResponse.ACCEPT,
             callback_group=ReentrantCallbackGroup(),
         )
@@ -675,6 +691,11 @@ class LeKiwiDriver(Node):
         self.get_logger().info(f"Connected to LeKiwi host at {remote_ip}")
         self.get_logger().info(f"Accepting guarded base commands from {self.cmd_vel_topic}")
         self.publish_safety("DISARMED")
+
+    async def _execute_arm(self, goal):
+        result = await self.arm_trajectories.execute(goal)
+        self.arm_stops.record_terminal(goal, result, arm_stopped=result.error_code != STOP_UNCONFIRMED)
+        return result
 
     def _init_state(self, settings, *, robot, torque, arm_calibration_file, initial_pose, now):
         """Set the plain runtime state: no ROS entities, so tests reuse it unchanged."""

@@ -107,6 +107,26 @@ def store_paths(policy, home, domain=0, sim=False):
         for name, store in policy['stores'].items()}
 
 
+def _with_navigation_graph(policy, home, database):
+    if database is None:
+        return policy
+    home, path = Path(home).resolve(), Path(database).expanduser()
+    if not path.is_absolute() or not path.resolve().is_relative_to(home):
+        raise ValueError('the managed RTAB-Map path must be absolute and within the robot home')
+    if path.is_symlink():
+        raise ValueError('the managed RTAB-Map path cannot be a symlink')
+    relative = path.resolve().relative_to(home)
+    if '{' in str(relative) or '}' in str(relative):
+        raise ValueError('RTAB-Map path cannot contain format fields')
+    if relative in (Path('.'), Path('.ros')) or path.suffix != '.db':
+        raise ValueError('the managed RTAB-Map path must name a .db file')
+    if any(relative.match(store['path'].replace('{suffix}', '*')) for store in policy['stores'].values()):
+        raise ValueError('the RTAB-Map path overlaps a robot store')
+    return {**policy, 'stores': {
+        **policy['stores'], 'rtabmap': {'path': str(relative), 'kind': 'sqlite', 'lock': True},
+    }}
+
+
 def digest(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -132,8 +152,8 @@ def artifact_manifest(directory):
             for path in sorted(directory.rglob('*')) if path.is_file() and not path.is_symlink()}
 
 
-def backup(home, destination, *, domain=0, sim=False, policy=None, now=None, revision=None):
-    policy = policy or load_policy()
+def backup(home, destination, *, domain=0, sim=False, policy=None, now=None, revision=None, rtabmap=None):
+    policy = _with_navigation_graph(policy or load_policy(), home, rtabmap)
     home, destination = Path(home), Path(destination)
     paths = store_paths(policy, home, domain, sim)
     with ExitStack() as locks:
@@ -162,6 +182,7 @@ def _backup(home, destination, paths, policy, domain, sim, now, revision):
         'domain': domain, 'sim': sim,
         'deployed_revision': revision or (deployed.read_text().strip() if deployed.is_file() else None),
         'stores': files, 'absent': absent,
+        'rtabmap_path': policy['stores']['rtabmap']['path'] if 'rtabmap' in paths else None,
         'artifacts': {name: artifact_manifest(home / directory) for name, directory in policy['artifact_manifests'].items()}}
     for entry in files.values():
         _sync(destination / entry['file'])
@@ -419,7 +440,7 @@ def _finish_restore(home, paths, record, policy):
     _sync(intent.parent)
 
 
-def recover(home, *, policy=None):
+def recover(home, *, policy=None, rtabmap=None):
     """Complete a committed restore or roll back an interrupted activation."""
     policy = policy or load_policy()
     home = Path(home)
@@ -432,6 +453,10 @@ def recover(home, *, policy=None):
             or type(record.get('sim')) is not bool or record.get('phase') not in ('preparing', 'applying', 'finished')
             or not isinstance(record.get('members'), dict)):
         raise ValueError('invalid robot data restore recovery record')
+    policy = _with_navigation_graph(policy, home, rtabmap)
+    expected_graph = policy['stores'].get('rtabmap', {}).get('path')
+    if record.get('rtabmap_path') != expected_graph:
+        raise ValueError('recovery requires the RTAB-Map path of the interrupted restore')
     paths = store_paths(policy, home, record['domain'], record['sim'])
     if any(name not in paths or not isinstance(saved, list)
            or any(value not in ('', '-wal', '-shm') for value in saved)
@@ -449,7 +474,8 @@ def recover(home, *, policy=None):
 def _activate(home, paths, staged, policy, domain, sim, stamp):
     members = _restore_members(paths, staged, policy)
     kept = {}
-    record = {'phase': 'preparing', 'stamp': stamp, 'members': members, 'domain': domain, 'sim': sim}
+    record = {'phase': 'preparing', 'stamp': stamp, 'members': members, 'domain': domain, 'sim': sim,
+              'rtabmap_path': policy['stores'].get('rtabmap', {}).get('path')}
     intent = _transaction(home)
     _write_record(intent, record)
     try:
@@ -498,11 +524,13 @@ def _qualify_rollback(staged, release_path, revision):
         raise ValueError('the sealed rollback release could not qualify the opening data') from error
 
 
-def restore(directory, home, *, policy=None, stamp=None, release=None, release_path=None):
+def restore(directory, home, *, policy=None, stamp=None, release=None, release_path=None, rtabmap=None):
     """Restore one validated generation while all database owners are fenced."""
     directory, home = Path(directory), Path(home)
-    policy = policy or load_policy()
+    policy = _with_navigation_graph(policy or load_policy(), home, rtabmap)
     manifest = read_backup(directory)
+    if manifest.get('rtabmap_path') != policy['stores'].get('rtabmap', {}).get('path'):
+        raise ValueError('restore requires the tracked RTAB-Map path from the opening backup')
     domain, sim = manifest['domain'], manifest['sim']
     paths = store_paths(policy, home, domain, sim)
     if set(manifest['stores']) | set(manifest['absent']) != set(paths):
@@ -560,7 +588,7 @@ def restore(directory, home, *, policy=None, stamp=None, release=None, release_p
             if policy['stores'][name]['kind'] == 'sqlite':
                 with closing(sqlite3.connect(staging)) as database:
                     database.execute('PRAGMA journal_mode=DELETE')
-                    if release is None:
+                    if release is None and name != 'rtabmap':
                         database.execute('REINDEX')
             _sync(staging)
         verification = _verify_paths(staged, policy, required=set(staged), release=release)
@@ -745,11 +773,19 @@ def _verify_paths(paths, policy, *, required, release=None, thorough=True):
     return report
 
 
-def verify(home, *, policy=None, domain=0, sim=False, required=None, thorough=True, selected=None):
+def verify(home, *, policy=None, domain=0, sim=False, required=None, thorough=True, selected=None, rtabmap=None):
     """Read-only check of the stores selected by the topology and their format and cursor."""
     home = Path(home)
     policy = policy or load_policy()
     paths = store_paths(policy, home, domain, sim)
+    if rtabmap is not None:
+        graph = Path(rtabmap).expanduser()
+        if not graph.is_absolute() or graph.is_symlink() or graph.resolve() in {
+            path.resolve() for path in paths.values()
+        }:
+            raise ValueError('RTAB-Map must name a distinct absolute database path')
+        paths['rtabmap'] = graph
+        policy = {**policy, 'stores': {**policy['stores'], 'rtabmap': {'kind': 'sqlite', 'lock': True}}}
     if selected is not None:
         if not set(selected) <= paths.keys():
             raise ValueError('verification selected an unknown store')

@@ -707,7 +707,7 @@ def test_deployment_failure_trap_preserves_the_original_failure_status():
                 if line.startswith("trap ") and "deployment failed" in line)
     result = subprocess.run(["bash", "-c", trap + "\nexit 42"], capture_output=True, text=True)
     assert result.returncode == 42
-    assert "previous releases and bootstrap installation are retained" in result.stderr
+    assert "previous releases are retained" in result.stderr
 
 
 def test_release_check_rejects_a_stale_safety_acceptance(tmp_path):
@@ -764,6 +764,7 @@ driver_state() { echo DISARMED; }
 wait_for() { [[ $1 == 30 ]] || [[ $LEKIWI_TEST_ARM == true ]]; }
 PROJECT_ROOT=/unused
 record_remote() { touch "$LEKIWI_TEST_REMOTE"; }
+finalize_activation() { :; }
 ssh_command=(record_remote)
 marker=$LEKIWI_TEST_MARKER
 remote_home=/unused
@@ -790,6 +791,7 @@ def test_same_revision_shortcut_checks_operational_readiness_before_success(tmp_
 set -e
 ros_setup() { :; }
 operational_ready() { [[ $1 == 30 && $2 == true && $READY == true ]]; }
+finalize_activation() { :; }
 log() { echo recovery; }
 target=abcdef0123456789
 ''' + block + '\necho continued\n'
