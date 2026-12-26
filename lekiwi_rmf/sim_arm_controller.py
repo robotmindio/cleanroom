@@ -289,9 +289,13 @@ class SimArmController(Node):
                         FollowJointTrajectory.Result.INVALID_GOAL,
                         "trajectory canceled or safety permission withdrawn before dispatch",
                     )
-            if deadline is not None and time.time() >= deadline:
+            try:
+                if self._start_guard.authorize_start(goal_handle) != deadline:
+                    raise ValueError("arm authorization changed before start")
+            except (IndexError, ValueError, sqlite3.Error) as error:
+                self._hold(names)
                 goal_handle.abort()
-                return self._result(FollowJointTrajectory.Result.INVALID_GOAL, "bounded reach expired")
+                return self._result(FollowJointTrajectory.Result.INVALID_GOAL, str(error))
             execution_start_ns = self.get_clock().now().nanoseconds
             final_time = points[-1].time
             if goal_time <= 0.0:
