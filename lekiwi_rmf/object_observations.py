@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+from collections import deque
 from pathlib import Path
 import sqlite3
 import threading
@@ -115,9 +116,12 @@ def query_parameters(text):
     filters = query_filters(values)
     if filters and ids is not None:
         raise ValueError('recall filters apply to cursor queries, not to observation_ids')
-    if 'criterion' in values and (ids is None or len(ids) > 20 or len(set(ids)) != len(ids) or limit < len(ids)):
-        raise ValueError('a criterion requires up to 20 distinct observation IDs within the query limit')
-    return cursor, ids, limit, epoch, filters, latest
+    criterion = None
+    if 'criterion' in values:
+        if ids is None or len(ids) > 20 or len(set(ids)) != len(ids) or limit < len(ids):
+            raise ValueError('a criterion requires up to 20 distinct observation IDs within the query limit')
+        criterion = success_predicate(values['criterion'])
+    return cursor, ids, limit, epoch, filters, latest, request, criterion
 
 
 def valid_id(value):
@@ -512,7 +516,7 @@ class ObservationStore:
 
         now = time.time() if now is None else now
         lower = max(after, now - age)
-        pending, captures, selected = [], set(), []
+        pending, captures, selected = deque(), set(), []
         rows = self._db.execute("""SELECT document FROM observations
             WHERE stored_at >= ? AND json_extract(document, '$.camera_id') = ?
                 AND json_extract(document, '$.camera_sha256') = ?
@@ -538,8 +542,10 @@ class ObservationStore:
             current = record['id'], size, record['evidence']['size']
             # Rows are descending by exposure. Keep an eligible older frame
             # rather than pinning consecutive frames the verifier cannot pair.
+            while pending and pending[0][0] - stamp > window:
+                pending.popleft()
             later = next((candidate for date, candidate in pending
-                          if 0.25 <= date - stamp <= window and candidate[1] + size <= QUERY_DOCUMENT_BYTES), None)
+                          if date - stamp >= 0.25 and candidate[1] + size <= QUERY_DOCUMENT_BYTES), None)
             if later is not None:
                 selected = [current, later]
                 break
@@ -595,15 +601,12 @@ class ObservationStore:
 
     @_serialized
     def query(self, text, now=None, *, closed_labels=None):
-        cursor, ids, limit, epoch, filters, latest = query_parameters(text)
+        cursor, ids, limit, epoch, filters, latest, request, criterion = query_parameters(text)
         if epoch is not None and epoch != self.epoch:
             raise ObservationEpochChanged('observation store epoch changed; restart from cursor zero')
         with self._db:
             self._prune(time.time() if now is None else now)
-        values = json.loads(text)
-        if 'criterion' in values:
-            predicate = success_predicate(values['criterion'])
-            request = values.get('pin_request_id')
+        if criterion is not None:
             pins = {} if request is None else dict(self._db.execute(
                 'SELECT observation_id,expires_at FROM pins WHERE request_id=?', (request,)))
             judgments, captures = [], set()
@@ -613,7 +616,7 @@ class ObservationStore:
                 record = json.loads(row[0])
                 if request is not None and record['id'] not in pins:
                     continue
-                fact = qualified_judgment(record, predicate, closed_labels or {})
+                fact = qualified_judgment(record, criterion, closed_labels or {})
                 if fact is not None and fact['capture_id'] not in captures:
                     captures.add(fact['capture_id'])
                     # Return bounded facts, without a second copy of the detection document.
@@ -662,7 +665,6 @@ class ObservationStore:
             size += len(row['document'].encode())
         if latest:
             records.reverse()
-        request = values.get('pin_request_id')
         pins = {} if request is None else {row[0]: row[1] for row in self._db.execute(
             'SELECT observation_id,expires_at FROM pins WHERE request_id=?', (request,))}
         # A filtered page resumes after everything it examined, unless the metadata cap cut it short.
