@@ -38,7 +38,8 @@ from lekiwi_rmf.object_detector import ObjectDetector
 from lekiwi_rmf.perception_query import make_query
 from lekiwi_rmf.spatial_memory_node import SpatialMemory
 from lekiwi_rmf.srv import QuerySpatial, SetPerceptionQuery, TaskApi
-from lekiwi_rmf.task_gateway import BODY_PROFILE, OBJECT_MAP_SCHEMA, TASK_API, TaskGateway
+from lekiwi_rmf.task_capabilities import TASK_API
+from lekiwi_rmf.task_gateway import BODY_PROFILE, OBJECT_MAP_SCHEMA, TaskGateway
 from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, Refused, TaskJournal
 from ros_test_utils import release_graph
 from test_spatial_memory_ros import graph, rtabmap_database
@@ -399,7 +400,11 @@ def test_t47_lost_reply_after_admission_reconciles_without_a_second_command(robo
     assert not conflict.ok and conflict.error == 'identity_conflict'
     events = robot.api('events', task_id='task-1').data['events']
     assert [event['kind'] for event in events].count('dispatched') == 1
-    time.sleep(0.5)
+    cancel = robot.api('cancel', task_id='task-1', generation=first.data['task']['generation'])
+    assert cancel.ok and cancel.data['accepted']
+    wait(lambda: robot.status('task-1')['stop'] == 'confirmed')
+    final = robot.status('task-1')
+    assert final['state'] == 'canceled' and final['cancel'] == cancel.data['receipt']
     assert len(robot.peers.received) == 1
 
 
@@ -657,7 +662,6 @@ def test_reserved_perception_query_refuses_direct_changes():
 EXAMPLES = {
     'navigate': [{'x': 1.0, 'y': 2.0, 'yaw': 0.5, 'deadline_unix_sec': 60, 'max_travel_m': 5},
                  {'waypoint': 'bench'},
-                 {'target': {'pose': {'x': 1, 'y': 2, 'yaw': 0.1}}},
                  {'target': {'anchored': {'map_pose': {'x': 1, 'y': 2, 'yaw': 0.1}, 'site_ref': 'home',
                                           'map_ref': 'map-1', 'revision': 'revision-1'}}},
                  {'target': {'point': {'x': 1, 'y': 2}, 'standoff_m': 0.6}},
@@ -853,7 +857,6 @@ def arrived(robot, task_id):
     wait(lambda: robot.status(task_id)['state'] == 'succeeded')
     view = robot.status(task_id)
     assert view['reason_code'] == 'succeeded' and view['effect']['kind'] == 'pose_reached'
-    assert view['effective_parameters']['resolved']['target'] in ('pose', 'point', 'anchored', 'object')
 
 
 def localize(robot, x=-1.0):
@@ -899,15 +902,15 @@ def test_an_exploration_region_needs_a_map_pose_within_reach_of_the_motion_bound
     assert robot.journal_rows() == []
 
 
-def test_a_pose_target_runs_as_the_pose_it_names(robot):
+def test_navigation_accepts_only_the_top_level_pose(robot):
     wait(lambda: robot.gateway._action_clients['navigate'].server_is_ready())
-    both = robot.submit('both', 'navigate', {'x': 0, 'y': 0, 'target': {'pose': {'x': 1, 'y': 2}}})
-    assert both.error == 'invalid_request' and robot.journal_rows() == []
-    reply = robot.submit('go', 'navigate', {'target': {'pose': {'x': 1, 'y': 2, 'yaw': 0.5}}})
+    nested = robot.submit('nested', 'navigate', {'target': {'pose': {'x': 1, 'y': 2}}})
+    assert nested.error == 'invalid_request' and robot.journal_rows() == []
+    parameters = {'x': 1, 'y': 2, 'yaw': 0.5}
+    reply = robot.submit('go', 'navigate', parameters)
     assert reply.ok, reply.detail
-    assert reply.data['task']['parameters'] == {'target': {'pose': {'x': 1, 'y': 2, 'yaw': 0.5}}}
-    assert reply.data['task']['effective_parameters'] == {
-        'x': 1, 'y': 2, 'yaw': 0.5, 'max_duration_sec': 180.0, 'resolved': {'target': 'pose'}}
+    assert reply.data['task']['parameters'] == parameters
+    assert reply.data['task']['effective_parameters'] == {**parameters, 'max_duration_sec': 180.0}
     wait(lambda: len(robot.peers.requests) == 1)
     pose = robot.peers.requests[0].pose
     assert pose.header.frame_id == 'map' and (pose.pose.position.x, pose.pose.position.y) == (1.0, 2.0)
@@ -1019,10 +1022,11 @@ CUP = 'c' * 32
 
 def cup(**changes):
     """An object-map entry as /robot/objects/query documents it."""
+    stamp = time.time()
     return {'object_id': CUP, 'label': 'cup', 'state': 'present', 'site_ref': 'home', 'map_ref': 'm',
             'revision': 'r2', 'position': {'x': 1.0, 'y': 0.0, 'z': 0.1}, 'bearings': [],
-            'method': 'ray_octomap_hit', 'sigma_m': 0.09, 'qualified': False,
-            'last_seen_unix_sec': 1700000000.0, **changes}
+            'method': 'rgbd_surface', 'sigma_m': 0.09, 'qualified': True,
+            'last_seen_unix_sec': stamp, 'metric_observation': {'id': 'a' * 64, 'stamp_unix_sec': stamp}, **changes}
 
 
 def object_answer(*entries, **changes):
@@ -1031,7 +1035,7 @@ def object_answer(*entries, **changes):
             'objects': list(entries), **changes}
 
 
-def test_an_object_target_approaches_its_last_observed_estimate_and_says_what_it_is(robot):
+def test_an_object_target_requires_a_recent_qualified_sighting_in_the_active_map(robot):
     wait(lambda: robot.gateway._action_clients['navigate'].server_is_ready())
     target = {'target': {'object': {'object_id': CUP, 'standoff_m': 0.6}}}
 
@@ -1063,6 +1067,12 @@ def test_an_object_target_approaches_its_last_observed_estimate_and_says_what_it
              {'retryable': False, 'next_condition': 'query_objects', 'field': 'target.object.object_id'}),
             (object_answer(cup(state='absent_at_last_place')), 'precondition_failed',
              {**again, 'object_state': 'absent_at_last_place'}),
+            (object_answer(cup(state='unconfirmed')), 'precondition_failed', {**again, 'object_state': 'unconfirmed'}),
+            (object_answer(cup(qualified=False, method='ray_octomap_hit')), 'precondition_failed',
+             {**again, 'method': 'ray_octomap_hit'}),
+            (object_answer(cup(metric_observation=None)), 'precondition_failed', {**again, 'method': 'rgbd_surface'}),
+            (object_answer(cup(metric_observation={'id': 'a' * 64, 'stamp_unix_sec': time.time() - 3600})),
+             'precondition_failed', again),
             (object_answer(cup(position=None, method='bearing_only', sigma_m=None)), 'precondition_failed',
              {**again, 'method': 'bearing_only'}),
             (object_answer(cup(position=None, revision=None, position_unavailable_reason='revision_unknown')),
@@ -1070,6 +1080,7 @@ def test_an_object_target_approaches_its_last_observed_estimate_and_says_what_it
             (object_answer(cup(position=None, revision=None, position_unavailable_reason='anchor_unknown')),
              'precondition_failed', {**stale, 'spatial_code': 'anchor_unknown'}),
             (object_answer(cup(map_ref='another-map')), 'map_unaligned', stale),
+            (object_answer(cup(revision='r1')), 'revision_unknown', stale),
             (object_answer(cup(), localized=False, map=None), 'precondition_failed',
              {'retryable': True, 'next_condition': 'needs_localization', 'field': 'target.object'}),
             # Uncertain by more than half the standoff: a wider standoff admits 0.4 m, nothing admits 2 m.
@@ -1083,8 +1094,8 @@ def test_an_object_target_approaches_its_last_observed_estimate_and_says_what_it
         refused = validate()
         assert (refused.error, refused.data) == (code, data), refused.detail
     assert robot.journal_rows() == [] and robot.peers.requests == []
-    # An unconfirmed entry is still the best estimate; the caller is told its state.
-    answer[0] = object_answer(cup(object_id='d' * 32), cup(state='unconfirmed'))
+    measured = cup()
+    answer[0] = object_answer(cup(object_id='d' * 32), measured)
     reply = robot.submit('cup', 'navigate', target)
     assert reply.ok, reply.detail
     assert asked[-1] == {'object_id': CUP, 'limit': 1}
@@ -1093,9 +1104,9 @@ def test_an_object_target_approaches_its_last_observed_estimate_and_says_what_it
     assert (effective['x'], effective['y'], effective['yaw']) == pytest.approx((0.4, 0.0, 0.0), abs=1e-9)
     assert effective['resolved'] == {
         'target': 'object', 'point': [1.0, 0.0], 'standoff_m': 0.6, 'robot': [-1.0, 0.0],
-        'object_id': CUP, 'label': 'cup', 'state': 'unconfirmed', 'method': 'ray_octomap_hit', 'sigma_m': 0.09,
-        'qualified': False, 'last_seen_unix_sec': 1700000000.0, 'map_ref': 'm', 'revision': 'r2',
-        'verification': 'last_observed'}
+        'object_id': CUP, 'label': 'cup', 'state': 'present', 'method': 'rgbd_surface', 'sigma_m': 0.09,
+        'qualified': True, 'last_seen_unix_sec': measured['last_seen_unix_sec'], 'map_ref': 'm', 'revision': 'r2',
+        'verification': 'last_observed', 'metric_observation': measured['metric_observation']}
     assert effective['max_duration_sec'] == 180.0 and 'target' not in effective
     wait(lambda: len(robot.peers.requests) == 1)
     sent = robot.peers.requests[0].pose.pose

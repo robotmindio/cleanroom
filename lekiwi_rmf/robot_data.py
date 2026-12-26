@@ -21,6 +21,7 @@ from tempfile import NamedTemporaryFile
 import yaml
 
 from lekiwi_rmf.object_cameras import config_directory
+from lekiwi_rmf.spatial_anchors import SCHEMA_VERSION as SPATIAL_VERSION, initialize_spatial
 from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES
 from lekiwi_rmf.task_journal import SCHEMA as JOURNAL_SCHEMA
 from lekiwi_rmf.task_journal import current_journal_id, empty_journal, initialize_journal, seal_journal_layout
@@ -28,8 +29,10 @@ from lekiwi_rmf.task_journal import current_journal_id, empty_journal, initializ
 SCHEMA = 'lekiwi.robot_data_backup/1'
 CLASSES = ('transient_buffer', 'pinned_evidence', 'training_samples', 'model_artifacts')
 KINDS = ('sqlite', 'file')
-# Schema versions the owners open (TaskJournal, ObservationStore); test_robot_data ties these to them.
-SUPPORTED_VERSIONS = {'task_journal': (JOURNAL_SCHEMA,), 'observations': (0, 1)}
+# Installed schemas the owners accept after offline restore.
+SUPPORTED_VERSIONS = {
+    'task_journal': (JOURNAL_SCHEMA,), 'observations': (0, 1), 'spatial_memory': (SPATIAL_VERSION,),
+}
 
 
 def _relative(text):
@@ -233,6 +236,64 @@ def _restore_lock(path, cleanup):
         raise RuntimeError(f'{path.name} is open by its node; stop the robot services before restoring') from error
 
 
+def _prepare_spatial_snapshot(staging):
+    """Preserve retained map identities and create only the new tables and indexes."""
+    with closing(sqlite3.connect(staging)) as database:
+        version = database.execute('PRAGMA user_version').fetchone()[0]
+        if version not in (0, 1, 2, SPATIAL_VERSION):
+            raise ValueError(f'unsupported spatial database version {version} in backup')
+        if version < SPATIAL_VERSION:
+            initialize_spatial(database)
+
+
+def _prepare_observation_snapshot(staging):
+    """Record the vocabulary on a verified, offline copy without changing capture identity."""
+    with closing(sqlite3.connect(staging)) as database, database:
+        if database.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'"
+        ).fetchone() is None:
+            return
+        unmarked = database.execute(
+            """SELECT sequence, id, document FROM observations
+               WHERE json_type(document, '$.vocabulary') IS NULL ORDER BY sequence"""
+        )
+        for sequence, observation_id, raw in unmarked:
+            document = json.loads(raw)
+            # The original closed-proposal writer bound the model and proposal revision
+            # into the inference ID. Open captures also bind the query revision.
+            try:
+                capture = json.dumps(
+                    [document['camera_id'], document['frame_id'], document['stamp']],
+                    sort_keys=True,
+                ).encode()
+                capture_id = hashlib.sha256(capture).hexdigest()
+                inference = f"{capture_id}:{document['model_sha256']}:{document['profile']['revision']}"
+                if (document.get('query') is not None or document['capture_id'] != capture_id
+                        or document['id'] != observation_id
+                        or hashlib.sha256(inference.encode()).hexdigest() != observation_id):
+                    raise ValueError('capture identity does not identify a closed proposal')
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(
+                    f'observation sequence {sequence} lacks a provable vocabulary marker'
+                ) from error
+            document['vocabulary'] = 'closed'
+            marked = json.dumps(document, allow_nan=False, sort_keys=True)
+            database.execute(
+                'UPDATE observations SET document=?, bytes=bytes+? WHERE sequence=?',
+                (marked, len(marked.encode()) - len(raw.encode()), sequence),
+            )
+        if database.execute(
+            """SELECT 1 FROM observations WHERE
+               CASE json_extract(document, '$.vocabulary')
+                 WHEN 'closed' THEN json_type(document, '$.query') IS NULL
+                                 OR json_type(document, '$.query') = 'null'
+                 WHEN 'open' THEN json_type(document, '$.query') IS 'object'
+                 ELSE 0
+               END IS NOT TRUE LIMIT 1"""
+        ).fetchone():
+            raise ValueError('observation snapshot has an invalid vocabulary or query')
+
+
 def restore(directory, home, *, policy=None, stamp=None):
     """Replace the stores from a verified backup; each replaced file is kept beside it, never deleted."""
     with ExitStack() as cleanup:
@@ -266,6 +327,10 @@ def restore(directory, home, *, policy=None, stamp=None):
             _verify_backup_file(name, entry, staging)
             if name == 'task_journal':
                 _prepare_task_journal_snapshot(staging)
+            elif name == 'observations':
+                _prepare_observation_snapshot(staging)
+            elif name == 'spatial_memory':
+                _prepare_spatial_snapshot(staging)
             staged[name] = staging
         kept = {}
         for name, staging in staged.items():
@@ -315,7 +380,7 @@ def verify(home, *, policy=None, domain=0, sim=False):
             try:
                 entry['integrity'] = database.execute('PRAGMA integrity_check').fetchone()[0]
                 entry['schema_version'] = database.execute('PRAGMA user_version').fetchone()[0]
-                if name == 'task_journal' and entry['schema_version'] != JOURNAL_SCHEMA:
+                if name in SUPPORTED_VERSIONS and entry['schema_version'] not in SUPPORTED_VERSIONS[name]:
                     entry['indexes_rebuilt'] = False
                 else:
                     if name == 'task_journal':

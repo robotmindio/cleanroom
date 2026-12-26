@@ -15,13 +15,30 @@ source scripts/lib/runtime-common.sh
 load_lekiwi_env
 # By default the robot stays armed after a failure; only the strict opt-in is passed on.
 [[ ${LEKIWI_DISARM_ON_FAILURE:-false} != true ]] || set -- safety_policy:=strict "$@"
-if [[ -n ${LEKIWI_ROBOT_HOST:-} ]]; then
-  use_env_host=true
-  for arg in "$@"; do
-    case $arg in remote_ip:=*|camera_source:=local|profile:=wired) use_env_host=false ;; esac
-  done
-  $use_env_host && set -- "remote_ip:=$LEKIWI_ROBOT_HOST" "$@"
-fi
+profile=wired
+launch_args=()
+remote_ip_set=false
+for arg in "$@"; do
+  case $arg in
+    profile:=*) profile=${arg#profile:=} ;;
+    mode:=*|camera_source:=*|lidar_source:=*)
+      echo "$0: use profile to select deployment topology instead of ${arg%%:=*}" >&2
+      exit 2
+      ;;
+    remote_ip:=*) remote_ip_set=true; launch_args+=("$arg") ;;
+    *) launch_args+=("$arg") ;;
+  esac
+done
+case $profile in
+  wired|wired-lidar-service) ;;
+  split)
+    if ! $remote_ip_set && [[ -n ${LEKIWI_ROBOT_HOST:-} ]]; then
+      launch_args+=("remote_ip:=$LEKIWI_ROBOT_HOST")
+    fi
+    ;;
+  *) echo "$0: expected profile wired, wired-lidar-service, or split" >&2; exit 2 ;;
+esac
+set -- "${launch_args[@]}"
 # Exec preserves this PID through the ROS launcher.
 runtime_dir="${LEKIWI_RUNTIME_DIR:-${LEKIWI_LOGS:-$HOME/.ros/lekiwi}/runtime}"
 mkdir -p "$runtime_dir"
@@ -37,20 +54,6 @@ set -u
 # /dev/videoN shifts on every USB re-enumeration and on a laptop video0 is the built-in
 # webcam, so resolve the front camera by its device name -- same glob as ros-cameras.sh.
 # A workstation using a remote LeKiwi host has no local camera at all.
-camera_source=""
-for arg in "$@"; do
-  case "$arg" in
-    camera_source:=remote) camera_source=remote ;;
-    camera_source:=local) camera_source=local ;;
-    profile:=split) camera_source=remote ;;
-    profile:=wired) camera_source=local ;;
-    remote_ip:=*) [[ -n $camera_source ]] || camera_source=remote ;;
-  esac
-done
-: "${camera_source:=local}"
-profile="wired"
-[[ $camera_source == local ]] || profile="split"
-
 # The writer, launcher and motor host share the same validated calibration reader.
 calibration_args=()
 calibration_output=$(python3 -m lekiwi_rmf.launch_calibration "$@")
@@ -58,9 +61,9 @@ if [[ -n $calibration_output ]]; then
   mapfile -t calibration_args <<< "$calibration_output"
 fi
 
-if [[ $camera_source == local ]]; then
+if [[ $profile != split ]]; then
   FRONT="${LEKIWI_FRONT:-$(first_match '/dev/v4l/by-id/*WEBCAM*-video-index0')}"
-  [ -n "$FRONT" ] || { echo "$0: no front camera found -- set LEKIWI_FRONT or pass camera_source:=remote" >&2; exit 1; }
+  [ -n "$FRONT" ] || { echo "$0: no front camera found -- set LEKIWI_FRONT or select profile:=split for service-owned cameras" >&2; exit 1; }
   # The wrist camera is optional: unplugged, or LEKIWI_WRIST=none, and the stack runs without it.
   WRIST="${LEKIWI_WRIST:-$(first_match '/dev/v4l/by-id/*JYU2C*-video-index0')}"
   require_camera_calibration

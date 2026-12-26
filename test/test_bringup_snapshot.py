@@ -16,11 +16,7 @@ from pathlib import Path
 import pytest
 
 from launch_snapshot import declared_arguments, resolve_bringup
-
-LD06_PORTS = (
-    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0",
-    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if0-port0",
-)
+from lekiwi_rmf.launch_validation import LD06_SERIAL_PORT
 
 SNAPSHOTS = Path(__file__).parent / "bringup_snapshots"
 CASES = {
@@ -32,19 +28,18 @@ CASES = {
         "start_rosbridge": "true", "start_foxglove": "false", "map_bundle_approved": True,
     },
     "wired": {"profile": "wired"},
-    "wired_ld06_detected": {"profile": "wired", "serial_devices": [LD06_PORTS[0]]},
+    "wired_ld06_detected": {"profile": "wired", "serial_devices": [LD06_SERIAL_PORT]},
     "wired_ld06_bounded_strict": {
         "profile": "wired", "laser_source": "ld06", "publish_astra": "false",
         "bounded_base_test": "true", "safety_policy": "strict",
         "wrist_camera_device": "/dev/wrist",
     },
-    "wired_remote_camera": {"profile": "wired", "camera_source": "remote", "laser_source": "camera"},
+    "wired_lidar_service": {"profile": "wired-lidar-service"},
     "split": {"profile": "split"},
-    # An installed service from before profiles existed: explicit topology, no profile.
-    "service_without_profile": {
-        "mode": "real", "camera_source": "remote", "camera_device": "none", "wrist_camera_device": "none",
+    "split_service": {
+        "profile": "split", "camera_device": "none", "wrist_camera_device": "none",
         "camera_height": "0.101259", "camera_pitch": "0.056677", "remote_ip": "192.0.2.66",
-        "laser_source": "ld06", "lidar_source": "remote", "start_moveit": "true",
+        "start_moveit": "true",
     },
     "split_amcl_rmf": {
         "profile": "split", "localization": "amcl", "slam_mode": "localization",

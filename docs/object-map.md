@@ -61,8 +61,8 @@ only measurements.
 Because the position is stored relative to an anchor, an entry needs no
 revision to stay placeable: it follows a loop closure without being seen again,
 follows a relinked anchor and a map merge, and outlives the pruning of the
-revision it was made in. The tables are version 2 of the spatial database;
-opening a version 1 store adds them and keeps its cartography.
+revision it was made in. The tables are version 3 of the spatial database;
+offline restore prepares older databases while preserving their cartography.
 
 ## Association
 
@@ -182,15 +182,15 @@ region and near nothing.
 - `ingestion` says how far the map has read the observation store, so a stale
   map is distinguishable from an empty one.
 
-An entry with a point position is a navigation target: `navigate` with
-`target: {object: {object_id, standoff_m}}` stands that far from the entry's
-position in the newest revision and faces it, and reports the entry's `state`,
-`method`, `sigma_m`, `qualified` and `last_seen_unix_sec` with the pose. An
-`absent_at_last_place` entry, a bearing, an entry that cannot be placed and one
-whose `sigma_m` is too large for the standoff are refused: see
-[navigation targets](robot-tasks.md#navigation-targets). The query has no
-lookup by `object_id`, so the task API finds an entry only among the 100 most
-recently seen.
+`navigate` resolves an object ID to a standoff pose only for a `present`
+entry with recent qualified metric evidence in the active map revision. The
+`metric_observation` field records the observation ID and capture time that
+support the position. An inferred sighting can update `last_seen_unix_sec`
+without refreshing the metric evidence. Retained landmarks with no recorded
+metric provenance need a new measurement before becoming motion targets. The
+object query resolves `object_id` directly. See
+[navigation targets](robot-tasks.md#navigation-targets) for the full set of
+refusals and recovery hints.
 
 `/robot/spatial/query` with `{"op": "pose"}` returns where the robot is, for
 remembering a spot: see [spatial memory](spatial-memory.md).

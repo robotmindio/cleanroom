@@ -156,8 +156,10 @@ The compute installer picks the topology:
 - without arguments it assumes the device side is this same machine and
   orders itself after the host, starting only once its ZMQ port answers. If a
   `lekiwi-cameras.service` is installed here too, the stack takes that
-  service's compressed frames over loopback (`camera_source:=remote`) — v4l2
-  allows one reader per camera, and the service already holds them;
+  service's compressed frames over loopback (`profile:=split`) — v4l2
+  allows one reader per camera, and the service already holds them. If only
+  the lidar service is installed, the installer selects `profile:=wired-lidar-service`
+  so the stack opens the cameras locally and consumes the lidar stream;
 - with `--remote <device-address>` it reaches a host on another machine;
   rate-limited compressed camera previews, the compact Astra cloud, and the
   device LD06's `/pi/lidar/scan` arrive through the zenoh bridge; image relays

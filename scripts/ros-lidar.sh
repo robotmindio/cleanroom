@@ -10,14 +10,10 @@ source scripts/lib/self-heal.sh
 load_lekiwi_env
 source_device_ros_env
 
-default_port=/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
-legacy_port=/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if0-port0
-PORT=${LEKIWI_LIDAR_PORT:-$default_port}
-if [ ! -e "$PORT" ] && [ -e "$legacy_port" ]; then PORT=$legacy_port; fi
-if [ ! -e "$PORT" ]; then
+PORT=${LEKIWI_LIDAR_PORT:-$(python3 -c 'from lekiwi_rmf.launch_validation import LD06_SERIAL_PORT; print(LD06_SERIAL_PORT)')}
+if [[ ! -e $PORT ]]; then
   echo "$0: waiting for LD06 serial port: $PORT" >&2
-  while [ ! -e "$PORT" ]; do
-    if [ -z "${LEKIWI_LIDAR_PORT:-}" ] && [ -e "$legacy_port" ]; then PORT=$legacy_port; break; fi
+  until [[ -e $PORT ]]; do
     sleep 2
   done
 fi

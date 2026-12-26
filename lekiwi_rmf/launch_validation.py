@@ -35,11 +35,13 @@ def _is_tailscale_address(address: str) -> bool:
         return False
 
 
-# Each deployment profile fills in topology arguments the operator did not
-# pass explicitly, so previously installed service arguments keep working.
+# Deployment profiles assign ownership of the devices and sensor streams.
 PROFILES = {
     "sim": {"mode": "sim", "camera_source": "local", "lidar_source": "local", "laser_source": "auto"},
     "wired": {"mode": "real", "camera_source": "local", "lidar_source": "local", "laser_source": "auto"},
+    "wired-lidar-service": {
+        "mode": "real", "camera_source": "local", "lidar_source": "remote", "laser_source": "ld06",
+    },
     "split": {"mode": "real", "camera_source": "remote", "lidar_source": "remote", "laser_source": "ld06"},
 }
 CHOICES = {
@@ -51,25 +53,12 @@ CHOICES = {
     "lidar_source": ("local", "remote"),
     "safety_policy": ("hold", "strict"),
 }
-LD06_SERIAL_PORTS = (
-    # CP2102's usual Linux interface suffix. This is the device presently
-    # attached to this robot (ID_SERIAL_SHORT=0001).
-    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0",
-    # Kept for an earlier udev naming variant seen on the same adapter family.
-    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if0-port0",
+# The stable USB identity of the installed CP2102. An explicit lidar_port
+# selects a different device, including when the laser source is auto.
+LD06_SERIAL_PORT = (
+    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"
 )
 _TOPOLOGY_KEY = "lekiwi_topology"
-
-
-def lidar_serial_present() -> bool:
-    # /dev/ttyUSB0 is only a kernel-assigned slot: it can just as easily be a
-    # console cable or another USB-UART.  Auto mode is deliberately conservative.
-    return any(os.path.exists(path) for path in LD06_SERIAL_PORTS)
-
-
-def lidar_default_port() -> str:
-    """Select the stable serial name that actually exists at launch time."""
-    return next((path for path in LD06_SERIAL_PORTS if os.path.exists(path)), LD06_SERIAL_PORTS[0])
 
 
 ARGUMENT_NAMES = (
@@ -412,7 +401,14 @@ def validate_context(context, *_args, **_kwargs):
     """
     from launch.substitutions import LaunchConfiguration
 
-    values = {name: LaunchConfiguration(name).perform(context) for name in ARGUMENT_NAMES}
+    profile = PROFILES[LaunchConfiguration("profile").perform(context)]
+    ownership = {key: value for key, value in profile.items() if key != "laser_source"}
+    if overrides := ownership.keys() & context.launch_configurations.keys():
+        raise ValueError(f"use profile to select deployment topology instead of {', '.join(sorted(overrides))}")
+    values = {
+        name: ownership[name] if name in ownership else LaunchConfiguration(name).perform(context)
+        for name in ARGUMENT_NAMES
+    }
     bundle = validate_launch_arguments(
         values, trusted_rosbridge_addresses=_tailscale_ipv4_addresses()
     )
@@ -436,7 +432,7 @@ def validate_context(context, *_args, **_kwargs):
     # Resolve the topology once, from exactly the values just validated and
     # one look at the serial bus; every bringup launch file reads this copy.
     context.extend_globals({_TOPOLOGY_KEY: resolve_topology(
-        values, lidar_detected=lidar_serial_present())})
+        values, lidar_detected=os.path.exists(LaunchConfiguration("lidar_port").perform(context)))})
     from launch.actions import SetLaunchConfiguration
 
     selected = [SetLaunchConfiguration("astra_serial", astra_serial)]

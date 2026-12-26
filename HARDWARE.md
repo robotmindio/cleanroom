@@ -32,7 +32,8 @@ can also run `scripts/install.sh` for occasional self-contained debugging, but N
 especially RTAB-Map are memory-constrained there.
 
 For the **wired** LeKiwi variant there is no Pi: run both installers on the
-workstation, use `remote_ip:=127.0.0.1`, and leave `camera_source:=local`.
+workstation, use `remote_ip:=127.0.0.1`, and let the compute installer select
+the profile from the local sensor services.
 
 ## Choosing the Pi image
 

@@ -8,6 +8,7 @@ import pytest
 
 from lekiwi_rmf.coverage_search import Profile, pose_from_transform
 from lekiwi_rmf.object_map import Absence, Limits, ObjectMap, parse_query
+from lekiwi_rmf.robot_data import backup, load_policy, restore, store_paths
 from lekiwi_rmf.spatial_anchors import SCHEMA_VERSION, SpatialStore, Transform
 from test_object_estimates import CAMERA, HEIGHT, WIDTH, box, octree, voxel
 from test_spatial_anchors import NODE_CAMERA, corridor, yaw
@@ -243,6 +244,8 @@ def test_a_measured_position_replaces_an_inference_and_is_not_diluted_by_one(sto
     assert objects.ingest(record(store, revision, 3, [A], sequence=3, stamp=30), CAMERA, tree, epoch=EPOCH)['updated'] == 1
     later = ask(objects)['objects'][0]
     assert later['position'] == entry['position'] and later['qualified'] is True and later['sightings'] == 3
+    assert later['last_seen_unix_sec'] == 30
+    assert later['metric_observation'] == {'id': measured['id'], 'stamp_unix_sec': 20}
     assert objects.history(entry['object_id'])[-1]['event'] == 'confirmed'
 
 
@@ -401,8 +404,10 @@ VERSION_1 = '''
     PRAGMA user_version=1;'''
 
 
-def test_a_version_1_store_gains_the_object_tables_and_keeps_its_cartography(tmp_path):
-    path = tmp_path / 'spatial.db'
+def test_restore_preserves_version_1_cartography_and_enables_object_memory(tmp_path):
+    home = tmp_path / 'robot'
+    path = store_paths(load_policy(), home)['spatial_memory']
+    path.parent.mkdir(parents=True)
     database = sqlite3.connect(path)
     database.executescript(VERSION_1)
     pose = json.dumps(yaw(0.0, (3.0, 0.0, 0.0)).to_dict())
@@ -414,8 +419,14 @@ def test_a_version_1_store_gains_the_object_tables_and_keeps_its_cartography(tmp
     database.commit()
     database.close()
 
+    with pytest.raises(ValueError, match='prepare it through robot-data.py restore'):
+        SpatialStore(path, site_ref='home', observer_ref='robot-a')
+    snapshot = tmp_path / 'backup'
+    backup(home, snapshot)
+    assert restore(snapshot, home)['verification']['healthy']
+
     store = SpatialStore(path, site_ref='home', observer_ref='robot-a')
-    assert store.connection.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION == 2
+    assert store.connection.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION
     revision = store.latest()
     assert revision.revision == 'r1' and store.anchor_pose(revision, 'rtabmap:test:3')[0].t == (3.0, 0.0, 0.0)
     objects = ObjectMap(store)
@@ -426,7 +437,7 @@ def test_a_version_1_store_gains_the_object_tables_and_keeps_its_cartography(tmp
     # Reopening is idempotent; a store written by newer software is refused, not misread.
     SpatialStore(path, site_ref='home', observer_ref='robot-a').close()
     database = sqlite3.connect(path)
-    database.execute('PRAGMA user_version=3')
+    database.execute(f'PRAGMA user_version={SCHEMA_VERSION + 1}')
     database.close()
-    with pytest.raises(ValueError, match='newer than this software'):
+    with pytest.raises(ValueError, match='unsupported spatial database version'):
         SpatialStore(path, site_ref='home', observer_ref='robot-a')

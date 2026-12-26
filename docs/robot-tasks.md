@@ -88,7 +88,6 @@ entry of its own [object map](object-map.md), into a pose.
 
 | `target` | Meaning | Resolved by |
 | --- | --- | --- |
-| `{pose: {x, y, yaw}}` | a map-frame pose, the same as `x`, `y`, `yaw` | nothing |
 | `{anchored: {map_pose: {x, y, yaw}, site_ref, map_ref, revision}}` | a pose remembered under an earlier map revision | `/robot/spatial/query`: `current`, then `project` into the current revision |
 | `{point: {x, y}, standoff_m}` | stand `standoff_m` (0.3 to 3 m, default 0.6) from a map point and face it | the latched `/map` occupancy grid and the robot's pose in `map` |
 | `{object: {object_id, standoff_m}}` | stand `standoff_m` (the same range and default) from an object-map entry's estimate and face it | `/robot/objects/query` for the entry, then the point resolution at its current-revision `x`, `y` |
@@ -122,20 +121,18 @@ unmapped, `change_standoff` when all of it is mapped and blocked,
 `needs_localization` without a `map` to `base_footprint` transform younger than
 the explorer's `data_timeout_sec`. Nav2 still plans and validates the route.
 
-An object target is the point target of an entry's position in the current map
-revision. The entry is what the robot last observed, not a verified place:
-`resolved` repeats its `object_id`, `label`, `state`, `method`, `sigma_m`,
-`qualified`, `last_seen_unix_sec`, `map_ref`, `revision` and the map's
-`verification` (`last_observed`), so the caller knows it is navigating to an
-estimate, unqualified for every deployed method. A `present` or `unconfirmed`
-entry is accepted. The request is refused, with `field` `target.object` unless
-stated:
+An object target is the point target of a `present` entry with qualified metric
+geometry in the active map revision. Its metric observation must fall within the
+tracked `search_max_age_sec` evidence window. The result carries the object ID,
+method, uncertainty, measurement ID and time, map revision and `last_observed`
+verification label. Inferred sightings cannot refresh that measurement. The
+request is refused with `field` `target.object` unless specified below.
 
 | Refusal | `next_condition` | When |
 | --- | --- | --- |
 | `precondition_failed` | `wait_object_map` (retryable) | the object map is not answering |
 | `not_found` | `query_objects` | no entry has this `object_id` (`target.object.object_id`) |
-| `precondition_failed` | `run_search` (retryable) | the entry is `absent_at_last_place` (`object_state`), or is only a direction without a point (`method`) |
+| `precondition_failed` | `run_search` (retryable) | the entry is unconfirmed or absent, lacks qualified metric geometry, or its sighting is stale |
 | `site_mismatch`, `revision_unknown`, `map_unaligned` or `precondition_failed` | `refresh_reference` | the entry cannot be placed in the current map (`spatial_code` is the map's `position_unavailable_reason`), or lives in a map without alignment to the one the robot is in |
 | `precondition_failed` | `needs_localization` (retryable) | the robot is not localized in a known map |
 | `precondition_failed` | `change_standoff` (`target.object.standoff_m`), or `run_search` (retryable) when no permitted standoff is wide enough | `sigma_m` exceeds `object_target_max_sigma_ratio` × `standoff_m`; `sigma_m` and `max_sigma_m` are stated |
@@ -229,10 +226,10 @@ robot's memory, each with `available` (its service is discovered), `service`,
 
 ## Self-describing capabilities
 
-`task_gateway.py` holds one descriptor per capability (`CAPABILITIES`). Request
-validation, the manifest entry and execution read the same descriptor, so the
-manifest states exactly what is enforced. A client needs no prior knowledge of a
-capability: its entry carries
+The [capability descriptors](../lekiwi_rmf/task_capabilities.py) define request
+validation, manifest entries and native goal/result adapters. The gateway uses
+the descriptors to admit and journal work, dispatch native actions, and
+reconcile their results. Each capability entry carries
 
 - `schema.properties`: per parameter `type` (`number`, `integer`, `boolean`,
   `string`, `object`), `unit`, `min`, `max`, `exclusive_min`, `default`,

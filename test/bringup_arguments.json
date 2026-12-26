@@ -117,6 +117,7 @@
   "choices": [
    "sim",
    "wired",
+   "wired-lidar-service",
    "split"
   ],
   "default": "sim"

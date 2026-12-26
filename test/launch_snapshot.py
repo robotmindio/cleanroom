@@ -286,8 +286,10 @@ def _patched_environment(tmp: Path, serial_devices, map_bundle_approved: bool):
     real_exists = os.path.exists
 
     def exists(path):
+        if path in serial_devices:
+            return True
         if isinstance(path, str) and path.startswith(LD06_PREFIX):
-            return path in serial_devices
+            return False
         return real_exists(path)
 
     def symbolic_command(self, context):

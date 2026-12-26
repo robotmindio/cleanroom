@@ -75,7 +75,7 @@ before using them; the robot runtime does not require it.
 - `pi-up.sh` starts the device half of a split robot: motor host, cameras, LD06, Astra and zenoh bridge.
 - `workstation-up.sh [DEVICE] [launch args]` starts the ROS stack (remote sensors, MoveIt) and RViz, refusing while a recorded stack or `lekiwi-stack.service` runs.
 - `sim-up.sh [launch args]` checks the renderer and starts a managed headless simulation.
-- `ros-start.sh [launch args]` runs `bringup.launch.py` against the real robot; `up.sh`, `workstation-up.sh` and `lekiwi-stack.service` execute it.
+- `ros-start.sh [launch args]` runs the real stack with `profile:=wired` by default. `workstation-up.sh` chooses `profile:=split` and the compute installer records the service profile.
 - `inhibit-robot-sleep.py COMMAND...` takes logind's sleep inhibitor and execs the command, so `ros-start.sh` keeps the machine awake while the stack runs.
 - `ros-stop.sh` stops the process groups the launchers recorded and leaves systemd units alone.
 - `robot-host.sh [calibrate]` runs the camera-less LeRobot motor host or its motor calibration; `lekiwi-host.service` executes it.

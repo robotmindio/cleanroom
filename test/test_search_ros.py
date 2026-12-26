@@ -150,7 +150,8 @@ class Perception(Node):
             sequence = len(self.records) + 1
             identity = hashlib.sha256(f'{sequence}:{stamp.sec}:{stamp.nanosec}'.encode()).hexdigest()
             self.records.append({
-                **({'vocabulary': 'open', 'query': {'labels': query}} if query is not None else {}),
+                **({'vocabulary': 'open', 'query': {'labels': query}} if query is not None
+                   else {'vocabulary': 'closed'}),
                 'schema': 1, 'id': identity, 'sequence': sequence, 'camera_id': 'front',
                 'frame_id': 'front_camera_optical_frame', 'stamp': {'sec': stamp.sec, 'nanosec': stamp.nanosec},
                 'model_sha256': self.model, 'profile': {'revision': PROFILE_REVISION},

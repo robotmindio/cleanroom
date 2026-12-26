@@ -68,42 +68,39 @@ def test_static_map_does_not_enable_search_geometry_when_exploration_is_disabled
     assert not find_node(records, name='robot_explorer')['parameters']['allow_search']
 
 
-@pytest.mark.parametrize("profile,mode,source,laser", [
-    ("sim", "sim", "local", "auto"), ("wired", "real", "local", "auto"),
-    ("split", "real", "remote", "ld06"),
+@pytest.mark.parametrize("profile,slam,laser,cameras,relay", [
+    ("sim", "mapping", "auto", False, False),
+    ("wired", "localization", "auto", True, False),
+    ("wired-lidar-service", "localization", "ld06", True, False),
+    ("split", "localization", "ld06", False, True),
 ])
-def test_deployment_profiles_resolve_coherent_defaults(profile, mode, source, laser):
-    _, values = resolve_launch(profile=profile)
-    assert (values["mode"], values["camera_source"], values["lidar_source"], values["laser_source"]) == (
-        mode, source, source, laser,
-    )
+def test_deployment_profiles_resolve_coherent_defaults(profile, slam, laser, cameras, relay):
+    records, values = resolve_launch(profile=profile)
+    assert {"mode", "camera_source", "lidar_source"}.isdisjoint(values)
+    assert values["laser_source"] == laser
     assert values["safety_policy"] == "hold"
-    assert values["slam_mode"] == ("mapping" if mode == "sim" else "localization")
-    validate_launch_arguments(values)
+    assert values["slam_mode"] == slam
+    assert bool(find_nodes(records, name="astra_cloud_filter")) == cameras
+    assert bool(find_nodes(records, name="camera_relay")) == relay
+    assert not find_nodes(records, name="ld06_lidar")
+    assert bool(find_nodes(records, name="scan_self_filter")) == (profile == "sim" or laser == "ld06")
 
 
-def test_profiles_preserve_installed_explicit_topology_arguments():
-    _, values = resolve_launch(
-        profile="wired", mode="real", camera_source="remote",
-        lidar_source="remote", laser_source="ld06",
-    )
-    assert values["camera_source"] == "remote"
-    assert values["lidar_source"] == "remote"
-    validate_launch_arguments(values)
+@pytest.mark.parametrize("argument,value", [
+    ("mode", "real"), ("camera_source", "remote"), ("lidar_source", "remote"),
+])
+def test_bringup_rejects_topology_overrides(argument, value):
+    with pytest.raises(ValueError, match="use profile to select deployment topology"):
+        resolve_launch(profile="wired", **{argument: value})
 
 
-@pytest.mark.parametrize('profile', ['wired', 'split'])
+@pytest.mark.parametrize('profile', ['wired', 'wired-lidar-service', 'split'])
 def test_real_mapping_remains_an_explicit_operator_choice(profile):
     _, values = resolve_launch(profile=profile, slam_mode='mapping')
     assert values['slam_mode'] == 'mapping'
     mapper = find_node(resolve_bringup(profile=profile, slam_mode='mapping'), name='rtabmap')
     assert mapper['parameters']['Mem/IncrementalMemory'] == 'True'
     assert mapper['parameters']['Rtabmap/StartNewMapOnLoopClosure'] == 'false'
-
-
-def test_legacy_real_topology_also_reuses_the_saved_map():
-    _, values = resolve_launch(mode='real')
-    assert values['slam_mode'] == 'localization'
 
 
 @pytest.mark.parametrize("profile,publish_astra,strategy,visual,rgb,depth,rgbd,cameras", [

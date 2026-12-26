@@ -61,6 +61,28 @@ rate with the provider loaded). A budget never widens an age gate.
   without a validated calibration) and each object-map entry its `method` and
   `qualified`.
 
+## Supported path for attended tasks
+
+Use the split device/compute profile for the attended robot and the repository's
+managed Gazebo profile for software verification. The device owns motor and
+sensor services. The compute stack owns the task journal, mapping, Nav2,
+MoveIt, perception, and the local safety supervisor. Fiber owns goal admission,
+the operator view, and outcome verification. The supported operator routes
+submit motion to the same `/robot/tasks/v2/submit` service.
+
+| Surface | Operator or maintainer use |
+| --- | --- |
+| Fiber dashboard, MCP, and deployed connector | Managed tasks, cancellation receipts, and evidence-backed results |
+| `scripts/sim-up.sh` and managed ROS tests | Reproduce the task lifecycle with the native executors and local guards |
+| Direct arm jog, episode recording, and standalone calibration tools | Commissioning and acquisition under the owning procedure and safety profile |
+| Wired launch, optional MQTT TaskApi bridge, and RMF navigation | Separately configured integrations with their own deployment and acceptance |
+
+Use the source and installed-artifact manifest from the
+[split deployment procedure](real-robot.md#coordinated-split-deployment)
+with the role, build evidence, compatible task schema, and applicable site
+acceptance when recording a release. Keep discovered service readiness,
+permission to move, and physical qualification visible as separate observations.
+
 ## Learned code and model loading
 
 Recognizers load only files pinned by size and SHA-256 in
@@ -156,7 +178,7 @@ timer runs once a day, and `stage-release.sh` refuses to start under 1 GB
 | `/robot/tasks/v2/*`, `/robot/capabilities` | `robot_tasks` | Fiber robot connector | Schema 2 task requests and original task IDs for status and cancellation |
 | Observation store (`user_version` 1), documents and `/robot/observations/*` (`schema` 1) | `object_observations` | Fiber sighting importer, search evidence | IDs are content digests; a reused ID with other content is refused |
 | `robotmind.spacetime/1` | `spatial_memory` | Knowledge spacetime memory, search | Shared conventions in [spatial memory](spatial-memory.md) |
-| `lekiwi.object_map/1` (`/robot/objects/query`; tables of spatial database version 2) | `spatial_memory` | `robot_tasks` object targets; allow-listed for Fiber | `robot_tasks` refuses an answer under another schema; a version 1 database gains the tables on opening |
+| `lekiwi.object_map/1` (`/robot/objects/query`; tables of spatial database version 3) | `spatial_memory` | `robot_tasks` object targets; allow-listed for Fiber | `robot_tasks` refuses an answer under another schema; versioned offline restore prepares older spatial databases |
 | `/robot/perception/profile` (`schema` 1) | `object_detector` | search, Fiber | Every frame records the model and query revision it ran under |
 | Perception provider `/v1/infer` (`schema` 1) | RobotMind perception-provider | `object_recognition` | A response outside the pinned operating point is refused; `timings_ms` is optional |
 | Skill registry | `config/robot_skills.yaml` | `skill_runner`, `robot_tasks` | Exact field set; a malformed entry rejects the registry |
@@ -171,3 +193,18 @@ The task journal's v0–v4 migrations belong to `scripts/robot-data.py restore`
 while retained backups contain those versions. `scripts/robot-data.py verify`
 reports the installed schema and qualifies it for gateway startup. Retire an
 offline migration after the oldest supported backup passes without it.
+
+Prepare a spatial database older than version 3 offline before activating this
+release. With the stack stopped according to [the real-robot runbook](real-robot.md),
+use the staged release's `scripts/robot-data.py backup` and `restore`. Restore
+creates the current layout on a verified copy and retains the original files.
+Existing landmarks still need a fresh qualified metric observation for motion.
+
+Restore observations from a verified backup before activating a Fiber image that
+requires an explicit vocabulary on archived captures. With the observation writer
+stopped, `robot-data.py backup` and `robot-data.py restore` mark a retained closed
+proposal only when its existing capture and inference IDs establish that operating
+point. Restore preserves the observation epoch, cursor sequence, pins, JPEGs and
+original backup. If provenance is incomplete, restore reports the sequence and
+leaves the destination untouched. Qualify the supported backup and the rollback
+writer before reopening observation ingestion and Fiber's archival sync.

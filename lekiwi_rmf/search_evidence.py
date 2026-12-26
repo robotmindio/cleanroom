@@ -31,6 +31,7 @@ from lekiwi_rmf.object_cameras import camera_bindings
 from lekiwi_rmf.search_octomap import MAX_MAP_BYTES, SearchOctomap
 from lekiwi_rmf.motion_guards import FUTURE_STAMP_TOLERANCE_NS
 from lekiwi_rmf.object_observations import valid_id
+from lekiwi_rmf.perception_query import observation_query_labels
 from lekiwi_rmf.spatial_anchors import Transform, valid_ref
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA
 from lekiwi_rmf.srv import QueryObservations, QuerySpatial
@@ -65,25 +66,6 @@ def parse_profile(text):
 
 def models(profile):
     return {item['model_sha256'] for item in profile['recognizers']}
-
-
-def query_labels(record):
-    """The labels an open-vocabulary frame was asked for; None for a closed catalogue frame.
-
-    A frame counts as evidence only for labels its own query asked for, whichever
-    way its pose was obtained.
-    """
-    if record.get('vocabulary') != 'open':
-        return None
-    query = record.get('query')
-    labels = query.get('labels') if isinstance(query, dict) else None
-    # Matched learned concepts report their names, so a concept is a label this frame could answer.
-    concepts = query.get('concepts', []) if isinstance(query, dict) else []
-    if isinstance(labels, list) and isinstance(concepts, list):
-        labels = labels + [item.get('name') for item in concepts if isinstance(item, dict)]
-    if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
-        raise ValueError('open-vocabulary frame without a valid query')
-    return tuple(labels)
 
 
 def profile_revision(record):
@@ -428,7 +410,7 @@ class SearchEvidence:
             self._reject('no_intrinsics_or_binding')
             return None
         try:
-            query_labels(record)
+            observation_query_labels(record)
         except ValueError:
             self._reject('invalid_query')
             return None
@@ -488,7 +470,7 @@ class SearchEvidence:
             for index, (detection, point) in enumerate(zip(detections_from_record(record, camera), points)))
         stamp = record['stamp']['sec'] + record['stamp']['nanosec'] / 1e9
         return Capture(record['id'], record['camera_id'], record['model_sha256'], stamp, camera_pose, camera,
-                       record.get('stationary') is True, detections, query_labels(record),
+                       record.get('stationary') is True, detections, observation_query_labels(record),
                        profile_revision(record))
 
     def _tf_capture(self, record):
@@ -514,7 +496,7 @@ class SearchEvidence:
             return None  # Without a pose a capture proves nothing about any cell.
         self._reject('unanchored_capture')
         return Capture(record['id'], record['camera_id'], record['model_sha256'], stamp, pose, camera,
-                       record.get('stationary') is True, detections, query_labels(record),
+                       record.get('stationary') is True, detections, observation_query_labels(record),
                        profile_revision(record))
 
     def snapshot(self):

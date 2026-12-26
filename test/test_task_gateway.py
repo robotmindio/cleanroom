@@ -26,7 +26,8 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from lekiwi_rmf.action import Explore, Search
 from lekiwi_rmf.exploration_owner_guard import ExplorationOwnerGuard
 from lekiwi_rmf.srv import TaskApi
-from lekiwi_rmf.task_gateway import TASK_API, TaskGateway, task_goal
+from lekiwi_rmf.task_capabilities import TASK_API, task_goal
+from lekiwi_rmf.task_gateway import TaskGateway
 from lekiwi_rmf.task_journal import TASK_API_SCHEMA
 
 
@@ -1206,7 +1207,7 @@ def test_rmf_missing_submit_reply_holds_resources_and_never_resubmits(system):
 
 
 def test_arm_goals_plan_at_conservative_scaling():
-    from lekiwi_rmf.task_gateway import ARM_STATES, GROUP, REACH_JOINTS, _reach_goal
+    from lekiwi_rmf.task_capabilities import ARM_STATES, GROUP, REACH_JOINTS, _reach_goal
 
     goal = _reach_goal({'named': 'home'})
     assert goal.request.group_name == GROUP

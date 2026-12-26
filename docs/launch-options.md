@@ -6,22 +6,22 @@ Arguments of `launch/bringup.launch.py`. The repository scripts pass extra
 `name:=value` arguments straight through (`scripts/sim-up.sh`, `scripts/up.sh`,
 `scripts/workstation-up.sh`, `scripts/ros-start.sh`).
 
-Use `profile:=sim`, `profile:=wired`, or `profile:=split` for the supported
-deployment layouts. The repository startup scripts select the matching profile.
-Split uses the device's camera and LD06 services; wired opens local devices.
-Previously installed explicit `mode`, `camera_source`, and `lidar_source`
-arguments remain compatible, including a local stack using the lidar service.
+The profile assigns device ownership. `sim` uses Gazebo, `wired` opens local
+cameras and lidar, `wired-lidar-service` opens local cameras and consumes the
+lidar service, and `split` consumes both camera and lidar services. The compute
+service installer writes the selected profile to `/etc/default/lekiwi-stack`.
+Reinstall compute services as part of deployment to regenerate that file.
 Static mapper tuning lives in `config/rtabmap.yaml`; front-camera scan offsets,
 yaw and roll live in `config/camera_scan.yaml`. Height and pitch still use the
 shared saved calibration, including negative pitch.
 
 | Argument | Values | Default | Purpose |
 | --- | --- | --- | --- |
-| `profile` | `sim`, `wired`, `split` | `sim` | Select simulation, local hardware, or device-service streams |
+| `profile` | `sim`, `wired`, `wired-lidar-service`, `split` | `sim` | Select simulation, local hardware, or device-service streams |
 | `headless` | `true`, `false` | `true` | Run Gazebo server-only with offscreen rendering; set false to open its GUI |
 | `localization` | `visual_slam`, `amcl` | `visual_slam` | Select the sole `map -> odom` provider; `visual_slam` is RTAB-Map, registering RGB-D visually and refining with ICP on the range cloud when both camera and lidar are on |
 | `slam_mode` | `mapping`, `localization` | real: `localization`; sim: `mapping` | Reuse the saved map on hardware; explicit mapping or exploration extends it |
-| `remote_ip` | IPv4/hostname | `127.0.0.1` | Address of the LeKiwi ZMQ host and of the device zenoh bridge (`scripts/ros-start.sh` takes it from `LEKIWI_ROBOT_HOST`) |
+| `remote_ip` | IPv4/hostname | `127.0.0.1` | Address of the LeKiwi ZMQ host and device Zenoh bridge. The split launcher uses `LEKIWI_ROBOT_HOST` when the address is omitted. |
 | `curve_client_secret_key_file`, `curve_server_public_key_file` | file paths | empty | Optional CURVE identity for the ZMQ link; set both or neither |
 | `safety_policy` | `hold`, `strict` | `hold` | `hold` (domestic robot) stays armed through failures and re-arms itself. `strict` (larger robots): every failure disarms, cuts torque and waits for `/safety/arm`, startup included, and the safety supervisor denies motion. See [Arming and recovery](#arming-and-recovery). `scripts/ros-start.sh` passes `strict` when `LEKIWI_DISARM_ON_FAILURE=true` |
 | `qualification_mode` | `true`, `false` | `false` | **Test only.** Layers `config/safety_qualification.yaml`, which drops the `/scan` and depth freshness gates so the robot keeps working while a test battery runs. The supervisor marks the run on `/safety/test_mode` and in `/diagnostics` (`test_mode=true`) and logs a startup warning. Never enable it for a production launch |
@@ -31,14 +31,14 @@ shared saved calibration, including negative pitch.
 | `static_map` | `true`, `false` | `false` | Serve the checked-in floor plan on `/map` and move RTAB-Map's own grid to `/rtabmap/map` |
 | `map_bundle` | YAML path | `maps/bundles/cleanroom-development.yaml` | Immutable map bundle used for the map, graph and fleet config when `amcl`, `static_map` or RMF is selected |
 | `publish_camera` | `true`, `false` | `true` | Enable the front-camera pipeline (local V4L2 or the remote relay) |
-| `publish_astra` | `true`, `false` | `true` | Start the Astra Pro driver on this machine (real mode, `camera_source:=local`); with `camera_source:=remote` the device's `lekiwi-astra.service` supplies it |
+| `publish_astra` | `true`, `false` | `true` | Start the Astra Pro driver on this machine in either wired profile. The split profile uses the device's `lekiwi-astra.service`. |
 | `hardware_config` | YAML path | `config/hardware.yaml` | Tracked hardware identities, including the required Astra serial when the Astra is launched |
 | `camera_info_url` | ROS camera URL | `file://~/.ros/camera_info/lekiwi_front.yaml` | V4L2 front-camera calibration (not used by Astra Pro) |
 | `wrist_camera_info_url` | ROS camera URL | `file://~/.ros/camera_info/lekiwi_wrist.yaml` | Optional wrist-camera calibration |
 | `camera_device` | V4L2 path | `/dev/video0` | Existing front V4L2 camera |
 | `wrist_camera_device` | V4L2 path, `none` | `none` | Wrist camera; `scripts/ros-start.sh` passes the detected JYU2C, or `none` when `LEKIWI_WRIST=none` |
-| `laser_source` | `auto`, `camera`, `ld06`, `none` | `auto` | Select camera fallback or LD06 on real hardware; Gazebo supplies `/scan` in sim |
-| `lidar_port` | serial path | CP2102 `/dev/serial/by-id/...` | LD06 device when `laser_source:=ld06` |
+| `laser_source` | `auto`, `camera`, `ld06`, `none` | `ld06` for service-owned lidar, otherwise `auto` | Select camera fallback or LD06 on real hardware; Gazebo supplies `/scan` in sim |
+| `lidar_port` | serial path | CP2102 `/dev/serial/by-id/...` | Local LD06 device, also used for `laser_source:=auto` detection |
 | `urdf/lekiwi.urdf.xacro` sensor-calibration properties | metres, radians | Astra `0 0 0.0155`, `-8°`; others `0.0` | Astra's CAD compact-mount contact pose plus measured wrist and LD06 corrections, shared by RViz, MoveIt, and robot_state_publisher |
 | `camera_height` | metres | `0.093` | Measured front-camera height used by the camera scan |
 | `camera_pitch` | radians | `0.031` | Measured front-camera pitch used by the camera scan |
@@ -248,10 +248,9 @@ Astra colour frames stay on the device.
 With a Pi on the robot, `ros-cameras.sh` reads each USB camera there and publishes a
 compressed `/pi/camera/...` stream. The device zenoh bridge carries it to the
 workstation, which expands it onto the canonical `/camera/...` topics when
-`camera_source:=remote`; camera frames never pass through the LeRobot motor host.
+`profile:=split`; camera frames never pass through the LeRobot motor host.
 
-On a wired robot, use the default `camera_source:=local`; the existing
-`camera_device` continues to identify the front V4L2 camera.
+The wired profiles use `camera_device` to identify the front V4L2 camera.
 
 The known JYU2C wrist camera is auto-detected unless `LEKIWI_WRIST=none`. It publishes on `/camera/wrist/image_raw` for watching the gripper. Run `scripts/calibrate.sh wrist` **on the machine the wrist camera is plugged into** before using its `camera_info` for calibrated perception; the camera-scan fallback uses only the front camera. In remote mode the camera node publishes its compressed wrist stream to the workstation. Both cameras share one USB 2.0 hub, so the wrist feed stays small.
 

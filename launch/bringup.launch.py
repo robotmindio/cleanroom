@@ -1,4 +1,4 @@
-"""Bring up the LeKiwi stack for one deployment profile: sim, wired, or split.
+"""Bring up the LeKiwi stack for one deployment profile.
 
 Arguments are validated as a whole and the started topology is resolved once
 (``lekiwi_rmf.launch_validation``); simulation, real sensors and visual SLAM
@@ -26,7 +26,7 @@ from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from lekiwi_rmf.geometry import polygon
 from lekiwi_rmf.launch_gates import gated
 from lekiwi_rmf.launch_validation import (
-    CHOICES, PROFILES, launch_topology, lidar_default_port, permission_timeout, validate_context)
+    CHOICES, LD06_SERIAL_PORT, PROFILES, launch_topology, permission_timeout, validate_context)
 from lekiwi_rmf.motion_guards import load_base_speed_limits, load_base_test_profile
 from lekiwi_rmf.odometry import BASE_XY_SCALE, BASE_YAW_SCALE
 
@@ -37,14 +37,16 @@ RMF_DOMAIN = "0"
 
 
 def _profile_defaults(context):
-    defaults = PROFILES[LaunchConfiguration("profile").perform(context)]
-    # Retain explicit topology values from previously installed service arguments.
-    values = {key: value for key, value in defaults.items() if key not in context.launch_configurations}
-    if "slam_mode" not in context.launch_configurations:
-        # Real navigation reloads the saved pose; explicit exploration enables mapping.
-        mode = context.launch_configurations.get("mode", defaults["mode"])
-        values["slam_mode"] = "mapping" if mode == "sim" else "localization"
-    return [SetLaunchConfiguration(key, value) for key, value in values.items()]
+    profile = PROFILES[LaunchConfiguration("profile").perform(context)]
+    # Real navigation reloads the saved pose; explicit exploration enables mapping.
+    defaults = {
+        "laser_source": profile["laser_source"],
+        "slam_mode": "mapping" if profile["mode"] == "sim" else "localization",
+    }
+    return [
+        SetLaunchConfiguration(key, value)
+        for key, value in defaults.items() if key not in context.launch_configurations
+    ]
 
 
 def _navigation_params(source_file, bounded_test, linear_limit, angular_limit, qualification=None):
@@ -593,7 +595,7 @@ def generate_launch_description():
                 # it produces the first simulated grid.
                 default_value=PythonExpression([
                     "('", EnvironmentVariable("HOME"), "/.ros/lekiwi_rtabmap_sim.db' "
-                    "if '", LaunchConfiguration("mode"), "' == 'sim' else '",
+                    "if '", LaunchConfiguration("profile"), "' == 'sim' else '",
                     EnvironmentVariable("HOME"), "/.ros/lekiwi_rtabmap_floor_v2.db')",
                 ]),
             ),
@@ -623,7 +625,7 @@ def generate_launch_description():
             # Prefer a /dev/serial/by-id/... path for the same reason as camera_device.
             DeclareLaunchArgument(
                 "lidar_port",
-                default_value=lidar_default_port(),
+                default_value=LD06_SERIAL_PORT,
             ),
             # Camera-as-laser obstacle detection, and the geometry it stands on.
             # Measured with the checkerboard on the floor, not taken from the URDF: the

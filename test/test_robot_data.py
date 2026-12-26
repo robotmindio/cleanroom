@@ -14,7 +14,7 @@ from lekiwi_rmf import robot_data
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.object_observations import ObservationStore, observation
 from lekiwi_rmf.robot_data import CLASSES, SUPPORTED_VERSIONS, audit, backup, load_policy, read_backup, restore, store_paths, verify
-from lekiwi_rmf.spatial_anchors import SpatialStore
+from lekiwi_rmf.spatial_anchors import SpatialStore, Transform
 from lekiwi_rmf.task_journal import TaskJournal
 from test_object_observations import MODEL_SHA256, PROFILE, QUALITY, capture
 
@@ -116,6 +116,78 @@ def test_backup_restore_round_trip_rebuilds_indexes_and_reconciles_evidence(tmp_
         assert store.evidence(documents[0]['id'])
     finally:
         store.close()
+
+
+@pytest.mark.parametrize('provable', [True, False])
+def test_restore_marks_closed_observations_without_rewriting_the_source(tmp_path, provable):
+    home, target = tmp_path / 'robot', tmp_path / 'replacement'
+    paths, documents = populated(home)
+    original = documents[0]
+    unmarked = original.copy()
+    del unmarked['vocabulary']
+    if not provable:
+        unmarked['profile'] = {**unmarked['profile'], 'revision': '0' * 64}
+    raw = json.dumps(unmarked, sort_keys=True)
+    with closing(sqlite3.connect(paths['observations'])) as database, database:
+        before = database.execute(
+            'SELECT sequence, id, stored_at, evidence FROM observations WHERE id=?',
+            (original['id'],),
+        ).fetchone()
+        epoch = database.execute('SELECT epoch FROM metadata').fetchone()
+        database.execute(
+            'UPDATE observations SET document=?, bytes=? WHERE id=?',
+            (raw, len(raw.encode()) + len(before[3]), original['id']),
+        )
+    snapshot = tmp_path / 'backup'
+    backup(home, snapshot)
+    restored = store_paths(load_policy(), target)
+    if not provable:
+        with pytest.raises(ValueError, match='lacks a provable vocabulary marker'):
+            restore(snapshot, target)
+        assert not any(path.exists() for path in restored.values())
+        return
+
+    result = restore(snapshot, target)
+    assert result['verification']['visual_evidence'] == 'verified'
+    with closing(sqlite3.connect(restored['observations'])) as database:
+        sequence, identity, stored_at, evidence, document, size = database.execute(
+            'SELECT sequence, id, stored_at, evidence, document, bytes FROM observations WHERE id=?',
+            (original['id'],),
+        ).fetchone()
+        assert (sequence, identity, stored_at, evidence) == before
+        assert json.loads(document) == original
+        assert size == len(document.encode()) + len(evidence)
+        assert database.execute('SELECT epoch FROM metadata').fetchone() == epoch
+    with closing(sqlite3.connect(snapshot / 'observations.sqlite3')) as database:
+        assert database.execute('SELECT document FROM observations WHERE id=?',
+                                (original['id'],)).fetchone() == (raw,)
+
+
+def test_restore_prepares_version_2_spatial_metric_evidence(tmp_path):
+    home, target = tmp_path / 'robot', tmp_path / 'replacement'
+    path = store_paths(load_policy(), home)['spatial_memory']
+    store_options = {'site_ref': 'home', 'observer_ref': 'lekiwi'}
+    with closing(SpatialStore(path, **store_options)) as store:
+        store.start_session(now=1.0)
+        revision = store.ingest({'test:1': Transform((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))},
+                                created_at=2.0)
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute('DROP TABLE object_metric_evidence')
+        database.execute('PRAGMA user_version=2')
+    with pytest.raises(ValueError, match='prepare it through robot-data.py restore'):
+        SpatialStore(path, **store_options)
+    assert not verify(home)['healthy']
+
+    snapshot = tmp_path / 'backup'
+    backup(home, snapshot)
+    assert restore(snapshot, target)['verification']['healthy']
+    restored = store_paths(load_policy(), target)['spatial_memory']
+    with closing(SpatialStore(restored, **store_options)) as store:
+        assert store.latest() == revision
+        assert store.connection.execute('SELECT * FROM object_metric_evidence').fetchall() == []
+
+    with closing(sqlite3.connect(snapshot / 'spatial_memory.sqlite3')) as database:
+        assert database.execute('PRAGMA user_version').fetchone() == (2,)
 
 
 @pytest.mark.parametrize('evidence', [b'\x00', 'not a binary image', 42])
