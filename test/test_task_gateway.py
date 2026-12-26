@@ -404,7 +404,8 @@ def test_lost_cancel_reply_is_retried_without_claiming_termination(completed_lat
     client = Mock()
     client.service_is_ready.return_value = True
     client.call_async.return_value = retry
-    row = {'id': 'task-1', 'capability': 'explore', 'goal_id': bytes(16), 'cancel_requested': 1, 'state': 'canceling', 'navigation_stopped': 0}
+    row = {'id': 'task-1', 'capability': 'explore', 'goal_id': bytes(16), 'cancel_requested': 1,
+           'state': 'canceling', 'navigation_stopped': 0, 'result': '{}'}
     gateway = SimpleNamespace(
         _replies=SimpleQueue(), _active=lambda: [row], _row=lambda _: row, _recovering={'task-1'},
         _pending={('cancel', 'task-1'): old},
@@ -413,6 +414,7 @@ def test_lost_cancel_reply_is_retried_without_claiming_termination(completed_lat
         _reconcile=Mock(return_value=False), _unknown_results={}, _pausing=set(), _server_id=lambda _: 'server',
         _queue_reply=Mock(), _lookup_result=Mock(), _result=Mock(), _accepted=Mock(), _canceled=Mock(),
     )
+    gateway._recover_base_scope = lambda task, now: TaskGateway._recover_base_scope(gateway, task, now)
     TaskGateway._tick(gateway)
     assert old.cancelled() == (not completed_late)
     client.remove_pending_request.assert_called_once_with(old)
