@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import OccupancyGrid
 import pytest
@@ -29,18 +30,19 @@ from rtabmap_msgs.msg import MapGraph
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
+from trajectory_msgs.msg import JointTrajectoryPoint
 import yaml
 
 from lekiwi_rmf.action import Explore, RunSkill
+from lekiwi_rmf.arm_start_guard import ArmStartGuard, SKILL_SCOPE_PREFIX
 from lekiwi_rmf.exploration_owner_guard import ExplorationOwnerGuard
 from lekiwi_rmf import object_map, robot_data
 from lekiwi_rmf.object_detector import ObjectDetector
 from lekiwi_rmf.perception_query import make_query
 from lekiwi_rmf.spatial_memory_node import SpatialMemory
 from lekiwi_rmf.srv import QuerySpatial, SetPerceptionQuery, TaskApi
-from lekiwi_rmf.task_capabilities import TASK_API
 from lekiwi_rmf.task_gateway import BODY_PROFILE, OBJECT_MAP_SCHEMA, TaskGateway
-from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, Refused, TaskJournal
+from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES, TASK_API, Refused, TaskJournal
 from ros_test_utils import release_graph
 from test_spatial_memory_ros import graph, rtabmap_database
 from test_task_gateway import Peers, wait as gateway_wait
@@ -52,8 +54,8 @@ def wait(predicate, timeout=20):
     gateway_wait(predicate, timeout)
 
 
-SKILL = {'skill_id': 'insert_peg', 'parameters': {}}
 ARTIFACT = 'a' * 64
+SKILL = {'skill_id': 'insert_peg', 'parameters': {}, 'version': 2, 'artifact_sha256': ARTIFACT}
 REGISTRY = {name: {
     'version': 2, 'description': 'test double', 'status': status, 'kind': 'lerobot_policy',
     'checkpoint': f'{name}/2', 'artifact_sha256': ARTIFACT, 'action_names': ['arm_shoulder_pan'], 'cameras': [],
@@ -65,10 +67,11 @@ REGISTRY = {name: {
 class ExecutionPeers(Peers):
     """The gateway test doubles plus a skill runner."""
 
-    def __init__(self, context):
+    def __init__(self, context, arm_store):
         super().__init__(context)
+        self._arm_scope = ArmStartGuard(self, path=arm_store)
         self.reject_skill = False
-        self.skill_report = '{}'
+        self.skill_report = '{"arm_stopped":true,"base_stopped":true}'
         self.skilling = ActionServer(self, RunSkill, '/robot/skills/run', self.skill,
                                      goal_callback=lambda _: GoalResponse.REJECT if self.reject_skill
                                      else GoalResponse.ACCEPT,
@@ -76,12 +79,24 @@ class ExecutionPeers(Peers):
                                      callback_group=ReentrantCallbackGroup())
 
     def skill(self, goal):
-        return self.execute(goal, RunSkill.Result(outcome='finished', detail='ran to its end',
-                                                  result_json=self.skill_report),
-                            lambda: RunSkill.Feedback(stage='chunk'))
+        child = SimpleNamespace(goal_id=SimpleNamespace(uuid=list(uuid4().bytes)), request=FollowJointTrajectory.Goal())
+        child.request.trajectory.header.frame_id = SKILL_SCOPE_PREFIX + bytes(goal.goal_id.uuid).hex()
+        child.request.trajectory.points = [JointTrajectoryPoint()]
+        self._arm_scope.begin(child)
+        result = self.execute(goal, RunSkill.Result(outcome='finished', detail='ran to its end',
+                                                    result_json=self.skill_report),
+                              lambda: RunSkill.Feedback(stage='chunk'))
+        try:
+            stopped = json.loads(result.result_json).get('arm_stopped') is True
+        except ValueError:
+            stopped = False
+        if stopped:
+            self._arm_scope.finish(child)
+        return result
 
     def destroy_node(self):
         self.skilling.destroy()
+        self._arm_scope.close()
         return super().destroy_node()
 
 
@@ -92,7 +107,7 @@ class Robot:
         self.path = str(tmp_path / 'tasks.sqlite3')
         self.registry = tmp_path / 'skills.yaml'
         self.registry.write_text(yaml.safe_dump({'skills': REGISTRY}))
-        self.peers = ExecutionPeers(self.context)
+        self.peers = ExecutionPeers(self.context, tmp_path / 'arm-scopes.db')
         self.guard = ExplorationOwnerGuard(context=self.context)
         self.client = Node('execution_client', context=self.context)
         self.extra_nodes = []
@@ -119,7 +134,8 @@ class Robot:
         self.gateway_executor.add_node(self.gateway)
         self.gateway_thread = threading.Thread(target=self.gateway_executor.spin, daemon=True)
         self.gateway_thread.start()
-        wait(lambda: all(client.service_is_ready() for client in self.api_clients.values()))
+        wait(lambda: all(client.service_is_ready() for client in self.api_clients.values())
+             and self.gateway._exploration_defaults is not None and self.gateway._search_defaults is not None)
 
     def stop_gateway(self):
         gateway, self.gateway = self.gateway, None
@@ -205,7 +221,8 @@ def test_capabilities_declare_resources_effects_and_the_task_schema(robot):
     assert catalog['spatial']['service'] == '/robot/spatial/query' and not catalog['spatial']['available']
     assert catalog['spatial']['pose'] == {'request': {'op': 'pose'}}
     assert entries['navigate']['targets']['object'] == {
-        'available': False, 'service': '/robot/objects/query', 'map': '/map', 'max_sigma_ratio': 0.5}
+        'available': False, 'service': '/robot/objects/query', 'map': '/map', 'max_sigma_ratio': 0.5,
+        'max_age_sec': 5.0}
     assert entries['navigate']['effects']['reversibility'] == 'reversible'
     assert entries['skill']['effects']['undeclared']['reversibility'] == 'irreversible'
     assert entries['navigate']['units']['yaw'] == 'rad' and entries['navigate']['frame'] == 'map'
@@ -230,13 +247,14 @@ def test_t40_incompatible_requests_are_refused_before_dispatch(robot, capability
 
 
 @pytest.mark.parametrize('parameters,code', [
-    ({'skill_id': 'unknown_skill'}, 'competence_insufficient'),
-    ({'skill_id': 'trial'}, 'competence_insufficient'),
-    ({'skill_id': 'insert_peg', 'version': 1}, 'competence_insufficient'),
-    ({'skill_id': 'insert_peg', 'artifact_sha256': 'b' * 64}, 'competence_insufficient'),
-    ({'skill_id': 'insert_peg', 'parameters': {'depth_m': 0.5}}, 'invalid_request'),
-    ({'skill_id': 'insert_peg', 'parameters': {'speed': 1}}, 'invalid_request'),
-    ({'skill_id': 'insert_peg', 'version': '2'}, 'invalid_request'),
+    ({**SKILL, 'skill_id': 'unknown_skill'}, 'competence_insufficient'),
+    ({**SKILL, 'skill_id': 'trial'}, 'competence_insufficient'),
+    ({**SKILL, 'version': 1}, 'competence_insufficient'),
+    ({**SKILL, 'artifact_sha256': 'b' * 64}, 'competence_insufficient'),
+    ({**SKILL, 'parameters': {'depth_m': 0.5}}, 'invalid_request'),
+    ({**SKILL, 'parameters': {'speed': 1}}, 'invalid_request'),
+    ({**SKILL, 'version': '2'}, 'invalid_request'),
+    ({'skill_id': 'insert_peg'}, 'invalid_request'),
 ])
 def test_a_skill_the_runner_would_reject_is_refused_before_anything_is_held(robot, parameters, code):
     for operation in ('validate', 'submit'):
@@ -252,7 +270,9 @@ def test_a_qualified_skill_is_admitted_with_the_pins_its_plan_was_made_for(robot
     assert reply.ok and reply.data['valid'], reply.detail
     assert robot.submit('peg', 'skill', pinned).ok
     running(robot, 'peg')
-    assert json.loads(robot.peers.requests[0].parameters_json) == {'depth_m': 0.01}
+    sent = robot.peers.requests[0]
+    assert (sent.skill_id, sent.version, sent.artifact_sha256) == ('insert_peg', 2, ARTIFACT)
+    assert json.loads(sent.parameters_json) == {'depth_m': 0.01}
     assert robot.status('peg')['detail'] == 'chunk'
 
 
@@ -266,35 +286,36 @@ def test_a_goal_the_runner_rejects_leaves_nothing_to_compensate(robot):
     assert not view['holding_resources'] and robot.peers.received == []
 
 
-@pytest.mark.parametrize('report,abort', [('{"arm_stopped": false}', False), ('{"arm_stopped": false}', True),
-                                          ('not json', False)])
-def test_a_skill_that_ends_without_a_confirmed_arm_stop_keeps_its_resources(robot, report, abort):
+@pytest.mark.parametrize('report,arm,base,abort', [
+    ('{"arm_stopped":false,"base_stopped":true}', False, True, True),
+    ('{"arm_stopped":true,"base_stopped":false}', True, False, False),
+    ('{"arm_stopped":true}', True, False, False), ('not json', False, False, False),
+])
+def test_a_skill_that_ends_without_both_stop_proofs_keeps_its_resources(robot, report, arm, base, abort):
     robot.peers.skill_report, robot.peers.abort, robot.peers.finish = report, abort, True
     assert robot.submit('weld', 'skill', SKILL).ok
     wait(lambda: robot.status('weld')['state'] == 'unknown')
     view = robot.status('weld')
-    assert 'did not confirm the arm stopped' in view['detail'] and view['result']['arm_stopped'] is False
-    assert view['reason_code'] == 'arm_stop_unconfirmed'
+    assert view['result']['arm_stopped'] is arm and view['result']['base_stopped'] is base
+    assert view['reason_code'] == ('base_stop_unconfirmed' if arm else 'arm_stop_unconfirmed')
     assert view['stop'] == 'uncertain' and view['execution']['phase'] == 'uncertain' and view['holding_resources']
     assert robot.capability_catalog()['task_api']['resources']['arm']['task_id'] == 'weld'
     for capability, parameters in (('skill', SKILL), ('navigate', {'x': 0, 'y': 0})):
         assert robot.submit('next', capability, parameters).error == 'execution_uncertain'
     # Neither a cancel, the server's repeated answer nor a gateway restart turns it into a stop.
-    assert robot.api('cancel', task_id='weld').data['stop'] in ('stopping', 'uncertain')
+    assert robot.api('cancel', task_id='weld').data['stop'] == 'uncertain'
     robot.restart()
-    time.sleep(4.5)
     view = robot.status('weld')
-    assert view['state'] in ('unknown', 'canceling') and view['stop'] != 'confirmed' and view['holding_resources']
-    assert robot.submit('next', 'navigate', {'x': 0, 'y': 0}).error in ('execution_uncertain', 'resource_busy')
+    assert view['state'] == 'unknown' and view['stop'] == 'uncertain' and view['holding_resources']
+    assert robot.submit('next', 'navigate', {'x': 0, 'y': 0}).error == 'execution_uncertain'
 
 
-def test_a_skill_whose_runner_confirms_or_omits_the_arm_stop_releases_on_its_terminal_result(robot):
-    for task_id, report in (('old-runner', '{}'), ('confirmed', '{"arm_stopped": true}')):
-        robot.peers.skill_report, robot.peers.finish = report, True
-        assert robot.submit(task_id, 'skill', SKILL).ok
-        wait(lambda: robot.status(task_id)['state'] == 'succeeded')
-        view = robot.status(task_id)
-        assert view['stop'] == 'confirmed' and not view['holding_resources']
+def test_a_skill_releases_on_a_terminal_result_with_both_measured_stop_proofs(robot):
+    robot.peers.finish = True
+    assert robot.submit('confirmed', 'skill', SKILL).ok
+    wait(lambda: robot.status('confirmed')['state'] == 'succeeded')
+    view = robot.status('confirmed')
+    assert view['stop'] == 'confirmed' and not view['holding_resources']
 
 
 def test_t40_validate_does_not_admit_and_schema_is_negotiated(robot):
@@ -501,7 +522,7 @@ def test_restore_before_receipts_preserves_cancel_intent_and_stop_proof(restored
     assert robot.peers.received == original_goals
 
 
-@pytest.mark.parametrize('capability,parameters', [('explore', {}), ('skill', SKILL)])
+@pytest.mark.parametrize('capability,parameters', [('explore', {}), ('search', {'query': 'cup'}), ('skill', SKILL)])
 def test_t48_restart_between_journal_and_dispatch_never_invents_an_outcome(robot, capability, parameters):
     for timer in robot.gateway.timers:
         timer.cancel()
@@ -516,16 +537,10 @@ def test_t48_restart_between_journal_and_dispatch_never_invents_an_outcome(robot
     assert view['stop'] == 'uncertain' and view['holding_resources']
     blocked = robot.submit('task-2', 'navigate', {'x': 0, 'y': 0})
     assert blocked.error == 'execution_uncertain'
-    # The server that would have run it denies the goal to its result and cancel services, and the
-    # process that might have sent it is gone: termination is proven, the outcome is not, nothing is replayed.
-    wait(lambda: robot.status()['state'] == 'failed')
-    view = robot.status()
-    assert view['result'] == {'outcome_known': False, 'termination_confirmed': True,
-                              'reason_code': 'outcome_unknown'}
-    assert view['execution']['outcome'] == 'unknown' and not view['holding_resources']
-    assert view['times']['finished_at'] - view['times']['dispatched_at'] >= 3.0
+    # A denied parent goal leaves the child controller's stop unproven.
+    time.sleep(3.5)
+    assert robot.status()['state'] == 'unknown' and robot.status()['holding_resources']
     assert robot.peers.received == []
-    assert robot.submit('task-2', 'navigate', {'x': 0, 'y': 0}).ok
 
 
 def test_t50_stale_generation_and_late_callback_cannot_overwrite_the_new_execution(robot):
@@ -612,8 +627,9 @@ def test_t42_t52_handoff_reconciles_then_compensation_does_not_hide_failure(robo
         for operation in ('validate', 'submit'):
             other = robot.api(operation, task_id='elsewhere', capability=capability, parameters=parameters,
                               owner='agent-b', compensates=compensates)
+            proof = {'accepted': False} if operation == 'submit' else {}
             assert other.error == 'precondition_failed' and other.data == {
-                'step': 0, 'retryable': False, 'next_condition': 'fix_request'}, other.detail
+                'step': 0, 'retryable': False, 'next_condition': 'fix_request', **proof}, other.detail
     # A failed step leaves the plan open: a new task runs the same step again.
     assert robot.submit('away-1', 'navigate', {'x': 0, 'y': 0}, owner='agent-b', compensates=compensates).ok
     wait(lambda: robot.status('weld')['compensation']['status'] == 'failed')
@@ -641,20 +657,26 @@ def test_t42_t52_handoff_reconciles_then_compensation_does_not_hide_failure(robo
 def test_reserved_perception_query_refuses_direct_changes():
     holder = {'task_id': 'search', 'owner': 'agent-a', 'generation': 3, 'state': 'running'}
     query = make_query(['cup'])
-    detector = SimpleNamespace(_query_lock=threading.Lock(), _query=query, _query_holder=None, _reserved=None,
-                               get_logger=lambda: SimpleNamespace(warning=print, info=print, error=print),
-                               _detector=SimpleNamespace(default_query=query), _publish_profile=lambda: None)
+    detector = object.__new__(ObjectDetector)
+    detector._query_lock = threading.Lock()
+    detector._query = detector._manual_query = query
+    detector._query_holder = detector._reserved = detector._lease = None
+    detector._released_leases = {}
+    detector._detector = SimpleNamespace(default_query=query)
+    detector._publish_profile = lambda: None
+    detector.get_logger = lambda: SimpleNamespace(warning=print, info=print, error=print)
+    omitted = detector._set_query(SetPerceptionQuery.Request(labels=['mug']), SetPerceptionQuery.Response())
+    assert not omitted.success and not omitted.retryable and detector._query is query
+    request = SetPerceptionQuery.Request(operation=SetPerceptionQuery.Request.SET, labels=['mug'])
     message = String(data=json.dumps({'schema': 1, 'resources': {'base': holder, 'perception_query': holder}}))
     ObjectDetector._resources_message(detector, message)
-    response = ObjectDetector._set_query(detector, SetPerceptionQuery.Request(labels=['mug']),
-                                         SetPerceptionQuery.Response())
-    assert not response.success and 'resource_busy' in response.detail and detector._query is query
+    response = detector._set_query(request, SetPerceptionQuery.Response())
+    assert not response.success and response.retryable and detector._query is query
     ObjectDetector._resources_message(detector, String(data='not json'))
     assert detector._query_holder == {'task_id': 'unknown'}
     ObjectDetector._resources_message(detector, String(data=json.dumps(
         {'schema': 1, 'resources': {'base': None, 'perception_query': None}})))
-    response = ObjectDetector._set_query(detector, SetPerceptionQuery.Request(labels=['mug']),
-                                         SetPerceptionQuery.Response())
+    response = detector._set_query(request, SetPerceptionQuery.Response())
     assert response.success and list(response.labels) == ['mug']
 
 
@@ -662,6 +684,7 @@ def test_reserved_perception_query_refuses_direct_changes():
 EXAMPLES = {
     'navigate': [{'x': 1.0, 'y': 2.0, 'yaw': 0.5, 'deadline_unix_sec': 60, 'max_travel_m': 5},
                  {'waypoint': 'bench'},
+                 {'place': 'bench', 'map_id': 'a' * 64, 'map_epoch': 'c' * 32},
                  {'target': {'anchored': {'map_pose': {'x': 1, 'y': 2, 'yaw': 0.1}, 'site_ref': 'home',
                                           'map_ref': 'map-1', 'revision': 'revision-1'}}},
                  {'target': {'point': {'x': 1, 'y': 2}, 'standoff_m': 0.6}},
@@ -669,11 +692,16 @@ EXAMPLES = {
     'explore': [{'revisit_known': True, 'max_duration_sec': 5, 'max_radius_m': 2,
                  'region': {'x': 0, 'y': 0, 'radius_m': 1}}, {'resume_task_id': 'a' * 32}],
     'search': [{'query': 'cup', 'region': {'x': 0, 'y': 0, 'radius_m': 1}, 'max_duration_sec': 5,
-                'max_travel_m': 2, 'target_coverage': 0.5, 'minimum_score': 0.6, 'minimum_blue_fraction': 0.4}],
+                'max_travel_m': 2, 'target_coverage': 0.5, 'minimum_score': 0.6, 'minimum_blue_fraction': 0.4,
+                'deadline_unix_sec': 60, 'camera_id': 'front', 'camera_sha256': 'e' * 64,
+                'map_id': 'a' * 64, 'map_epoch': 'c' * 32,
+                'recognizers': [['a' * 64, 'b' * 64]]}],
     'skill': [{'skill_id': 'insert_peg', 'parameters': {}, 'version': 2, 'artifact_sha256': ARTIFACT}],
     'reach': [{'joints': {'arm_shoulder_pan': 0.2, 'arm_shoulder_lift': 0.5, 'arm_elbow_flex': -0.4,
-                          'arm_wrist_flex': 0.3, 'arm_wrist_roll': 0.0}}, {'named': 'home'}],
+                          'arm_wrist_flex': 0.3, 'arm_wrist_roll': 0.0},
+               'deadline_unix_sec': 60}, {'named': 'home'}],
     'gripper': [{'state': 'open'}, {'position_rad': 0.5}],
+    'arm_jog': [{'joint': 'arm_elbow_flex', 'position_rad': -0.3, 'duration_sec': 0.4}],
     'capture': [{'camera': 'front', 'label': 'evidence', 'max_age_sec': 1.0}],
 }
 ABSENT = object()
@@ -711,7 +739,8 @@ def boundaries(item):
     """What a parameter descriptor promises: (value, accepted) at and just past each bound it states."""
     cases = [(wrong, False) for wrong in {
         'number': ('1', True, None, float('nan')), 'integer': (1.5, True, '1'), 'boolean': (1, 'true'),
-        'string': (7, None), 'object': ([], 'x')}[item['type']]]
+        'string': (7, None), 'object': ([], 'x'),
+        'recognizer_pairs': ([], 'x', [['a' * 64]], [['a' * 64, 'b' * 64]] * 2)}[item['type']]]
     ahead = item.get('max_ahead_sec')
     if 'min' in item:
         cases += [(item['min'], True), (math.nextafter(item['min'], -math.inf), False)]
@@ -739,6 +768,11 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
     rclpy.init(context=context)
     gateway = TaskGateway(context=context, parameter_overrides=[
         Parameter('database_path', value=str(tmp_path / 'tasks.sqlite3'))])
+    # This test probes wire boundaries, before checking live instruments and localization.
+    from lekiwi_rmf.task_capabilities import CAPABILITIES
+    saved_checks = {name: CAPABILITIES[name].pop('check') for name in ('navigate', 'search', 'arm_jog')
+                    if 'check' in CAPABILITIES[name]}
+    gateway._enabled['arm_jog'] = False
     # Tracked limits of this deployment are part of the published schema.
     gateway._exploration_defaults = {'max_duration_sec': 60.0, 'max_radius_m': 3.0}
     gateway._search_defaults = {'max_duration_sec': 60.0, 'max_travel_m': 20.0, 'target_coverage': 0.9}
@@ -777,7 +811,9 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
                     chosen = next((group['required'] for group in parent.get('alternatives', [])
                                    if set(group['required']) <= set(siblings)), [])
                     omitted = refusal(capability, changed(example, path, ABSENT))
-                    required = bool(item.get('required')) or path[-1] in chosen
+                    paired = any(path[-1] in names and set(names) <= siblings.keys()
+                                 for names in parent.get('together', ()))
+                    required = bool(item.get('required')) or path[-1] in chosen or paired
                     assert (omitted.code == 'invalid_request') == required, field
                     unknown = refusal(capability, changed(example, (*path[:-1], 'unexpected'), 1))
                     assert unknown.code == 'invalid_request', field
@@ -792,10 +828,15 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
         assert regional.code == 'invalid_request' and regional.data['field'] == 'region'
         # The region's radius is bounded by the same tracked limit as the motion bound.
         assert entries['explore']['schema']['properties']['region']['properties']['radius_m']['max'] == 3.0
-        # The legacy keys are views of the same descriptor.
+        # Required fields apply to all requests. Each alternative declares its own required fields.
         navigate = entries['navigate']
-        assert navigate['parameters'] == ['x', 'y', 'yaw', 'waypoint', 'deadline_unix_sec', 'max_travel_m', 'target']
-        assert navigate['required_parameters'] == ['x', 'y'] and navigate['defaults'] == {'yaw': 0.0}
+        assert navigate['parameters'] == [
+            'x', 'y', 'yaw', 'place', 'map_id', 'map_epoch', 'waypoint', 'deadline_unix_sec', 'max_travel_m', 'target',
+        ]
+        assert navigate['required_parameters'] == [] and navigate['defaults'] == {'yaw': 0.0}
+        assert navigate['schema']['alternatives'] == [
+            {'required': ['x', 'y'], 'optional': ['yaw']}, {'required': ['waypoint']}, {'required': ['target']},
+            {'required': ['place', 'map_id', 'map_epoch']}]
         assert navigate['schema']['properties']['max_travel_m'] == {
             'type': 'number', 'unit': 'm', 'exclusive_min': 0.5, 'max': 10}
         assert navigate['schema']['properties']['deadline_unix_sec']['max_ahead_sec'] == 300
@@ -810,6 +851,8 @@ def test_validation_enforces_exactly_the_schema_the_manifest_publishes(tmp_path)
         assert {'collision_stop', 'executor_paused'} <= set(manifest['reason_codes']['paused'])
         assert {'found', 'goal_rejected', 'outcome_unknown'} <= set(manifest['reason_codes']['terminal'])
     finally:
+        for name, check in saved_checks.items():
+            CAPABILITIES[name]['check'] = check
         gateway.destroy_node()
         context.try_shutdown()
 
@@ -1026,7 +1069,9 @@ def cup(**changes):
     return {'object_id': CUP, 'label': 'cup', 'state': 'present', 'site_ref': 'home', 'map_ref': 'm',
             'revision': 'r2', 'position': {'x': 1.0, 'y': 0.0, 'z': 0.1}, 'bearings': [],
             'method': 'rgbd_surface', 'sigma_m': 0.09, 'qualified': True,
-            'last_seen_unix_sec': stamp, 'metric_observation': {'id': 'a' * 64, 'stamp_unix_sec': stamp}, **changes}
+            'last_seen_unix_sec': stamp, 'metric_observation': {
+                'id': 'a' * 64, 'stamp_unix_sec': stamp, 'model_sha256': 'b' * 64,
+                'profile_revision': 'd' * 64, 'camera_id': 'front'}, **changes}
 
 
 def object_answer(*entries, **changes):
@@ -1045,10 +1090,12 @@ def test_an_object_target_requires_a_recent_qualified_sighting_in_the_active_map
     silent = validate()
     assert (silent.error, silent.data) == ('precondition_failed', {
         'retryable': True, 'next_condition': 'wait_object_map', 'field': 'target.object'})
-    answer, asked = [object_answer()], []
+    answer, asked, revised_on = [object_answer()], [], []
 
     def serve(request, response):
         asked.append(json.loads(request.request_json))
+        if revised_on and len(asked) >= revised_on[0]:
+            answer[0] = object_answer(cup(revision='r3'), map={'map_ref': 'm', 'revision': 'r3'})
         response.success, response.response_json = True, json.dumps(answer[0])
         return response
 
@@ -1071,7 +1118,7 @@ def test_an_object_target_requires_a_recent_qualified_sighting_in_the_active_map
             (object_answer(cup(qualified=False, method='ray_octomap_hit')), 'precondition_failed',
              {**again, 'method': 'ray_octomap_hit'}),
             (object_answer(cup(metric_observation=None)), 'precondition_failed', {**again, 'method': 'rgbd_surface'}),
-            (object_answer(cup(metric_observation={'id': 'a' * 64, 'stamp_unix_sec': time.time() - 3600})),
+            (object_answer(cup(metric_observation={**cup()['metric_observation'], 'stamp_unix_sec': time.time() - 3600})),
              'precondition_failed', again),
             (object_answer(cup(position=None, method='bearing_only', sigma_m=None)), 'precondition_failed',
              {**again, 'method': 'bearing_only'}),
@@ -1105,10 +1152,18 @@ def test_an_object_target_requires_a_recent_qualified_sighting_in_the_active_map
     assert effective['resolved'] == {
         'target': 'object', 'point': [1.0, 0.0], 'standoff_m': 0.6, 'robot': [-1.0, 0.0],
         'object_id': CUP, 'label': 'cup', 'state': 'present', 'method': 'rgbd_surface', 'sigma_m': 0.09,
-        'qualified': True, 'last_seen_unix_sec': measured['last_seen_unix_sec'], 'map_ref': 'm', 'revision': 'r2',
+        'qualified': True, 'last_seen_unix_sec': measured['last_seen_unix_sec'], 'site_ref': 'home',
+        'map_ref': 'm', 'revision': 'r2',
         'verification': 'last_observed', 'metric_observation': measured['metric_observation']}
     assert effective['max_duration_sec'] == 180.0 and 'target' not in effective
     wait(lambda: len(robot.peers.requests) == 1)
     sent = robot.peers.requests[0].pose.pose
     assert (sent.position.x, sent.position.y) == pytest.approx((0.4, 0.0), abs=1e-9)
     arrived(robot, 'cup')
+
+    # The admission resolves r2. The dispatch query sees r3 before a goal can reach Nav2.
+    answer[0] = object_answer(measured)
+    revised_on.append(len(asked) + 2)
+    assert robot.submit('cup-after-loop-closure', 'navigate', target).ok
+    wait(lambda: robot.status('cup-after-loop-closure')['state'] == 'failed')
+    assert len(robot.peers.requests) == 1

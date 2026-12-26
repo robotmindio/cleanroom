@@ -18,6 +18,8 @@ fi
   echo "usage: $0 [robot-host] [extra ROS launch args...] (or set LEKIWI_ROBOT_HOST in .env)" >&2
   exit 2
 }
+reject_launch_override profile "$@"
+reject_launch_override remote_ip "$@"
 launcher_init workstation-up
 
 # Only this launcher's recorded processes count: another robot's stack on a

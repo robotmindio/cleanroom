@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import dataclasses
 import math
+import sqlite3
 import os
 import signal
 import threading
@@ -25,8 +26,10 @@ from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker
 
+from lekiwi_rmf.arm_start_guard import ArmStartGuard
+from lekiwi_rmf.execution_stop import CONTROLLER_ACTION, ExecutionStops
 from lekiwi_rmf.arm_trajectory import (
-    ARM_JOINTS, action_positions, joint_positions,
+    ARM_JOINTS, STOP_UNCONFIRMED, action_positions, joint_positions,
     raw_joint_positions, load_calibration,
     duration_seconds, position_tolerances, prepare_trajectory, sample_trajectory,
     stamp_nanoseconds, trajectory_rows,
@@ -287,6 +290,7 @@ class ArmTrajectoryBridge:
             )
             return GoalResponse.REJECT
         try:
+            node.arm_start_guard.deadline(goal.trajectory)
             points = trajectory_rows(goal.trajectory)
             with node.trajectory_lock:
                 start_positions = node.arm_positions.copy()
@@ -306,6 +310,12 @@ class ArmTrajectoryBridge:
     async def execute(self, goal_handle):
         node = self.driver
         names = goal_handle.request.trajectory.joint_names
+        try:
+            deadline = node.arm_start_guard.deadline(goal_handle.request.trajectory)
+        except (IndexError, ValueError) as error:
+            goal_handle.abort()
+            return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                                                error_string=str(error))
         requested_points = trajectory_rows(goal_handle.request.trajectory)
         path_tolerances, goal_tolerances, goal_time_tolerance = self.requested_tolerances(
             goal_handle.request, names
@@ -379,6 +389,7 @@ class ArmTrajectoryBridge:
                 node.trajectory = goal
             node._zero_command()
 
+        upload_attempted = False
         try:
             # Serialize uploads with torque transitions. A preempted callback
             # must never upload its older goal after the replacement's upload.
@@ -386,12 +397,16 @@ class ArmTrajectoryBridge:
                 with node.trajectory_lock:
                     current = node.trajectory is goal
                 if current:
+                    if node.arm_start_guard.authorize_start(goal_handle, goal.host_session, goal.host_id) != deadline:
+                        raise RuntimeError("arm authorization changed before upload")
+                    upload_attempted = True
                     response = node.torque.trajectory_request(
                         TorqueCommand.TRAJECTORY_START, session=goal.host_session, trajectory={
                             "id": goal.host_id, "names": list(names), "points": requested_points,
                             "zeros": node.arm_zero_positions, "directions": node.arm_directions,
                             "path": path_tolerances, "goal": goal_tolerances,
                             "settling": goal_time_tolerance, "delay": max(0.0, goal.start - time.monotonic()),
+                            "start_deadline_unix_sec": deadline,
                         },
                     )
                     if response.get("trajectory", {}).get("id") != goal.host_id:
@@ -402,21 +417,27 @@ class ArmTrajectoryBridge:
                     goal.finish(f"local arm upload failed: {error}", FollowJointTrajectory.Result.INVALID_GOAL)
                     node.trajectory = None
 
+        host_terminal = not upload_attempted
         while not goal.done.is_set():
             if goal_handle.is_cancel_requested:
                 with node.trajectory_lock:
                     if node.trajectory is goal:
                         node.trajectory = None
                     goal.finish("canceled")
-                goal_handle.canceled()
-                self._cancel_on_host(goal)
-                return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.SUCCESSFUL)
+                if self._cancel_on_host(goal):
+                    goal_handle.canceled()
+                    return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.SUCCESSFUL)
+                goal_handle.abort()
+                return FollowJointTrajectory.Result(error_code=STOP_UNCONFIRMED,
+                                                    error_string="motor host cancellation unconfirmed")
             status = node.robot.arm_trajectory_status
-            if status is not None and status["id"] == goal.host_id:
+            token = node.last_observation_token
+            if status is not None and token is not None and token[1] == goal.host_session and status["id"] == goal.host_id:
                 goal.host_elapsed = status["elapsed"]
                 if status["state"] in {"succeeded", "aborted", "canceled"}:
                     with node.trajectory_lock:
                         if node.trajectory is goal and not goal.done.is_set():
+                            host_terminal = True
                             goal.finish(
                                 "succeeded" if status["state"] == "succeeded" else status["detail"],
                                 status["code"],
@@ -436,7 +457,10 @@ class ArmTrajectoryBridge:
                     ).items()})
             goal_handle.succeed()
             return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.SUCCESSFUL)
-        self._cancel_on_host(goal)
+        if not host_terminal and not self._cancel_on_host(goal):
+            goal_handle.abort()
+            return FollowJointTrajectory.Result(error_code=STOP_UNCONFIRMED,
+                                                error_string="motor host cancellation unconfirmed")
         goal_handle.abort()
         return FollowJointTrajectory.Result(
             error_code=(
@@ -451,10 +475,12 @@ class ArmTrajectoryBridge:
             self.driver.torque.trajectory_request(
                 TorqueCommand.TRAJECTORY_CANCEL, id=goal.host_id, session=goal.host_session,
             )
+            return True
         except Exception as error:
             # The bounded Pi lease has already stopped advancement; report the
             # failed cancellation rather than assuming its retained goal is gone.
             self.driver.get_logger().error(f"Local arm cancellation was not confirmed: {error}")
+            return False
 
     def requested_tolerances(self, goal, names):
         node = self.driver
@@ -654,16 +680,39 @@ class LeKiwiDriver(Node):
         self.create_timer(
             0.1, self.auto_arm_tick, callback_group=self.transition_callback_group
         )
+        self.arm_start_guard = ArmStartGuard(self, callback_group=self.safety_callback_group)
+        self.arm_stops = ExecutionStops(self, CONTROLLER_ACTION, self.safety_callback_group)
         self.trajectory_server = ActionServer(
-            self, FollowJointTrajectory, "arm_controller/follow_joint_trajectory",
-            execute_callback=self.arm_trajectories.execute, goal_callback=self.arm_trajectories.accept,
+            self, FollowJointTrajectory, CONTROLLER_ACTION,
+            execute_callback=self._execute_arm, goal_callback=self.arm_trajectories.accept,
             cancel_callback=lambda _: CancelResponse.ACCEPT,
             callback_group=ReentrantCallbackGroup(),
         )
+        self.create_timer(0.05, self._observe_arm_stop, callback_group=self.safety_callback_group)
         self.create_timer(0.05, self.update)
         self.get_logger().info(f"Connected to LeKiwi host at {remote_ip}")
         self.get_logger().info(f"Accepting guarded base commands from {self.cmd_vel_topic}")
         self.publish_safety("DISARMED")
+
+    async def _execute_arm(self, goal):
+        try:
+            self.arm_start_guard.begin(goal)
+        except (IndexError, ValueError, sqlite3.Error) as error:
+            goal.abort()
+            return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                                                error_string=str(error))
+        result = await self.arm_trajectories.execute(goal)
+        stopped = result.error_code != STOP_UNCONFIRMED
+        if stopped:
+            self.arm_start_guard.finish(goal)
+        self.arm_stops.record_terminal(goal, result, arm_stopped=stopped)
+        return result
+
+    def _observe_arm_stop(self):
+        token = self.last_observation_token
+        age = (self.get_clock().now() - self.last_fresh).nanoseconds / 1e9
+        if token is not None and 0 <= age <= self.link_timeout:
+            self.arm_start_guard.observe_host(token[1], self.robot.arm_trajectory_status)
 
     def _init_state(self, settings, *, robot, torque, arm_calibration_file, initial_pose, now):
         """Set the plain runtime state: no ROS entities, so tests reuse it unchanged."""
@@ -1521,6 +1570,7 @@ class LeKiwiDriver(Node):
                     raise
         finally:
             self.trajectory_server.destroy()
+            self.arm_start_guard.close()
             self.robot.disconnect()
         return super().destroy_node()
 

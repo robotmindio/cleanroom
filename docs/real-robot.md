@@ -297,15 +297,33 @@ rebuilds and requalifies it from Git. `prune-release-builds.py WORKSPACE
 --retain` prints what the policy would remove without changing anything. Do not
 delete releases or overlays by hand.
 
-After qualification, the deployer confirms torque-off, stops both stacks, and
-atomically selects each host's `current` symlink. Services use `current/source`
+After qualification, the deployer checks for client tasks that are still queued
+or executing. Settle those tasks through the running gateway before deployment. The deployer confirms
+torque-off and stops the compute stack before preparing any old data formats. It
+prints the opening backup directory and the release SHA that owns its layout.
+The activation record at `~/.ros/lekiwi/deployment-activation.json` records both
+opening pointers, the target, the data backup, and the last durable checkpoint.
+Older attempts are retained under `deployment-history`. When the opening
+launch supplies its active graph path, the archive includes a stopped RTAB-Map
+snapshot. For a release that predates the launch record, capture the graph
+separately before a format change.
+Once both stacks are stopped, it atomically selects each host's `current` symlink.
+Services use `current/source`
 and `current/install`; the initial migration needs administrator authentication
 to reinstall their paths. Stale service configuration is reinstalled with
 `--no-start` while both stacks are stopped. The host, Astra, cameras, LD06, and
 zenoh bridge then start before the compute stack. The deployer verifies release
 hashes, motor health, attached cameras, the Astra cloud, and the LD06 scan with
-the driver disarmed. It retains the existing verified-deployment re-arm unless
+the driver disarmed. Readiness also checks the task journal and the enabled spatial
+and observation services using their native query interfaces. The resolved launch
+supplies these requirements and the exploration setting, including any effective
+systemd drop-in arguments. It retains the existing verified-deployment re-arm unless
 `LEKIWI_DISARM_ON_FAILURE=true`, which keeps the robot disarmed for an operator.
+The deployer requires an effective `KillMode=mixed` on the compute unit before
+changing robot state. The compute installer with `--no-start` installs and
+reloads the tracked unit without starting or restarting the stack. Verify the
+effective unit before deploying so RTAB-Map receives the intended shutdown
+sequence.
 
 When the target release, service configuration, deployed revision markers, and
 running services already match, deployment exits without stopping the robot.
@@ -328,12 +346,26 @@ markers; after a guarded return to accepted `travel_stow`, finish with
 planner recovery remains unverified and does not automatically roll back or
 resume motion.
 
-A cutover or runtime verification failure does not automatically roll back or
-resume motion. Both release directories and the original bootstrap installation
+A cutover or runtime verification failure requires an operator to choose recovery.
+Both release directories and the original bootstrap installation
 remain available. `previous` records the previously selected release, which may
 not have passed runtime verification; `~/.ros/lekiwi/deployed-revision` on each
 host records the last verified deployment. Inspect service logs and those markers
-before recovery. A deployment retry requires the compute stack and motor host
+before recovery. If a data restore was interrupted, use `scripts/robot-data.py recover`
+under the stopped-stack procedure before selecting a release. Pass the opening
+launch's `--rtabmap <tracked-db-path>` to recovery and restore when it owns a
+graph. The activation record supplies that path. To restore the opening data
+generation, use its associated backup and run
+`scripts/robot-data.py restore <opening-backup> --release <previous-release-sha> --sealed-release <compute-release>`.
+Use the new release's data tool for this offline step. It verifies the old
+compute release and opens disposable copies with its owning readers before
+changing the data. Changes after the opening snapshot remain in the preserved
+pre-restore files. Inspect the activation record before starting either stack
+after an interrupted pair selection. With both stacks stopped
+and the arm supported, select the matching sealed compute and device releases
+and restore their tracked service settings with the service installers. Run the
+deployment checks and verify re-arm under the selected release. A deployment retry
+requires the compute stack and motor host
 to be running so it can confirm torque-off again. If either stopped, an operator
 must secure the robot and restore the services using the repository service
 installers with `--no-start` and the retained release workspace before retrying;
@@ -364,9 +396,11 @@ scripts/teleop.sh
 ```
 
 Keys go to the terminal running it, and only while that terminal has focus.
-Teleoperation publishes `/cmd_vel_manual`; Nav2 publishes `/cmd_vel_smoothed`.
-The mux arbitrates them before collision monitoring, but drive or send goals,
-not both at once.
+Teleoperation publishes `/cmd_vel_manual`. Nav2 and skills use
+`/cmd_vel_smoothed` and `/cmd_vel_skill`. The mux forwards only the source the
+gateway grants before collision monitoring. Stop or cancel a managed task and
+wait for its confirmed stop before taking manual control. Press space once
+when manual control returns so an earlier command cannot resume driving.
 
 Arrows drive: up and down for forward and back, left and right to strafe, `1` and `2`
 to turn, space to stop, `9` and `0` for slower and faster. Those keys send the same
@@ -513,7 +547,7 @@ The camera matrix `k` must not be all zeroes.
 
 ## 3. Calibrate wheel odometry
 
-Place LeKiwi at the RMF charger pose `[-4.0, -2.5, 0.0]`. Measure commanded versus actual straight-line travel and rotation, then tune these driver parameters if needed (`scripts/calibrate.sh wheels` shows the measurement procedure and saves the results):
+Place LeKiwi at the measured starting pose of the approved test area. Measure commanded versus actual straight-line travel and rotation, then tune these driver parameters if needed (`scripts/calibrate.sh wheels` shows the measurement procedure and saves the results):
 
 ```text
 xy_velocity_scale
@@ -552,8 +586,9 @@ python3 scripts/rtabmap-db-maintenance.py --backup \
 
 Repeat into another new destination after the old SLAM process has shut down
 cleanly, so its saved in-memory graph is included. Keep the original database
-and both snapshots for rollback. `scripts/robot-data.py backup` separately
-preserves journals, observation evidence, spatial memory and arm calibration.
+and both snapshots for rollback. Managed releases capture the graph, journals,
+observation evidence, spatial memory and arm calibration together through
+`scripts/robot-data.py backup --rtabmap <tracked-db-path>`.
 
 Use a new database filename for the first mapping run. Start the workstation side
 (the robot address comes from `LEKIWI_ROBOT_HOST`; on a wired robot use
@@ -589,7 +624,11 @@ scripts/workstation-up.sh localization:=visual_slam slam_mode:=localization \
   rtabmap_database:=$HOME/.ros/lekiwi_cleanroom.db
 ```
 
-Then dispatch Nav2 goals. RMF tasks additionally need `localization:=amcl` and an approved map bundle (see [Immutable map bundles](../README.md#immutable-map-bundles)).
+Then dispatch Nav2 goals. RMF tasks additionally need `localization:=amcl` and an
+approved map bundle with a measured `initial_pose`. It names `x`, `y`, `yaw`,
+`position_variance_m2` and `yaw_variance_rad2`. Position the robot at that site
+pose before starting AMCL. The bundle validator checks footprint clearance at
+the pose. [Immutable map bundles](../README.md#immutable-map-bundles)
 
 
 RViz camera teardown uses `lekiwi_rmf/Image` for the three tracked image panels.

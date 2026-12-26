@@ -11,12 +11,13 @@ Run it with the LeRobot virtual environment, for example:
 """
 
 import argparse
-import glob
 import json
 import os
-import subprocess
+from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from lekiwi_rmf.operator_io import motor_serial_port, require_unowned  # noqa: E402
 
 REGISTERS = (
     "Model_Number",
@@ -43,25 +44,6 @@ REGISTERS = (
     "Status",
     "Moving",
 )
-
-
-def default_port():
-    matches = sorted(glob.glob("/dev/serial/by-id/*USB_Single_Serial*"))
-    if len(matches) != 1:
-        raise RuntimeError(
-            "expected exactly one motor serial device; pass --port explicitly "
-            f"(found: {', '.join(matches) or 'none'})"
-        )
-    return matches[0]
-
-
-def require_unowned(port):
-    """Reject a shared bus rather than competing with a motor host."""
-    result = subprocess.run(["fuser", "-s", port], check=False)
-    if result.returncode == 0:
-        raise RuntimeError(f"refusing to read {port}: another process owns the motor bus")
-    if result.returncode != 1:
-        raise RuntimeError(f"could not determine whether {port} is in use (fuser={result.returncode})")
 
 
 def read_registers(port):
@@ -99,10 +81,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", help="motor serial path (default: detected /dev/serial/by-id device)")
     args = parser.parse_args()
-    port = args.port or default_port()
+    port = args.port or motor_serial_port()
     if not os.path.exists(port):
         raise RuntimeError(f"motor serial device does not exist: {port}")
-    require_unowned(os.path.realpath(port))
+    require_unowned(os.path.realpath(port), 'read')
     print(json.dumps(read_registers(port), indent=2, sort_keys=True))
 
 

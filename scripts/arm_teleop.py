@@ -7,32 +7,23 @@
     left/right  step the selected joint down, up
     9/0         smaller, larger step          Ctrl-C  quit
 
-Every step is one short FollowJointTrajectory goal on the driver's guarded action, so the
-arm permission lease, calibration, joint limits, trajectory validation and workspace stop
-all apply, and `/hardware/applied_command` records what the episode bag needs. The driver
+Every step reserves the arm and base through the native task gateway before the driver
+applies its arm permission, calibration, trajectory and workspace checks, and `/hardware/applied_command` records what the episode bag needs. The driver
 holds the reached pose after each goal, so repeated keypresses walk the arm.
 
 Arrows move and digits only select because the terminal repeats a held key: holding an
 arrow jogs the joint, holding a digit never does.
 """
-import os
-import select
 import sys
 import termios
-import time
 import tty
 
-from builtin_interfaces.msg import Duration
-from control_msgs.action import FollowJointTrajectory
 import rclpy
-from rclpy.action import ActionClient
-from rclpy.node import Node
-from sensor_msgs.msg import JointState
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
+from lekiwi_rmf.arm_jog_client import ArmJogClient
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
+from lekiwi_rmf.operator_io import read_key
 
-ACTION = '/arm_controller/follow_joint_trajectory'
 SELECT = {str(index): name for index, name in enumerate(ARM_JOINTS, 1)}
 SLOWER, FASTER = '9', '0'
 STEPS = (0.01, 0.02, 0.05, 0.10)
@@ -40,21 +31,6 @@ DEFAULT_STEP = 2
 # One step is a fraction of a second at well under the slowest joint limit.
 MIN_DURATION = 0.3
 MAX_VELOCITY = 0.2  # rad/s
-FRESH_JOINT_STATE_SEC = 1.0
-
-
-def read_key(timeout):
-    """One keypress, or None if nothing arrives within timeout seconds.
-
-    The same reader as `scripts/teleop.py`: the file descriptor rather than sys.stdin,
-    because Python's buffer would swallow the tail of an arrow key's escape sequence.
-    """
-    if not select.select([sys.stdin], [], [], timeout)[0]:
-        return None
-    key = os.read(sys.stdin.fileno(), 3).decode(errors='ignore')
-    if key.startswith('\x1bO'):  # some terminals put the cursor keys in application mode
-        key = '\x1b[' + key[2:]
-    return key
 
 
 def clamped_target(joint, position, delta):
@@ -68,47 +44,19 @@ def step_duration(delta):
     return max(MIN_DURATION, abs(delta) / MAX_VELOCITY)
 
 
-def goal_for(joint, target, duration):
-    return FollowJointTrajectory.Goal(trajectory=JointTrajectory(
-        joint_names=[joint],
-        points=[JointTrajectoryPoint(
-            positions=[target],
-            time_from_start=Duration(sec=int(duration), nanosec=int((duration % 1) * 1e9)))],
-    ))
-
-
-class ArmTeleop(Node):
+class ArmTeleop(ArmJogClient):
     def __init__(self):
         super().__init__('arm_teleop')
-        self.positions = {}
-        self.received_at = 0.0
-        self.create_subscription(JointState, '/joint_states', self._joint_state, 10)
-        self.client = ActionClient(self, FollowJointTrajectory, ACTION)
-
-    def _joint_state(self, message):
-        self.positions.update(zip(message.name, message.position))
-        self.received_at = time.monotonic()
-
-    def measured(self, joint):
-        """The measured position of `joint`, or None when the sample is stale."""
-        if joint not in self.positions or time.monotonic() - self.received_at > FRESH_JOINT_STATE_SEC:
-            return None
-        return self.positions[joint]
 
     def jog(self, joint, delta):
         position = self.measured(joint)
         if position is None:
             print('no fresh joint state; no command sent\r')
             return
-        if not self.client.server_is_ready():
-            print('arm controller unavailable; is the stack up and the driver armed?\r')
-            return
-        future = self.client.send_goal_async(goal_for(joint, clamped_target(joint, position, delta),
-                                                      step_duration(delta)))
-        rclpy.spin_until_future_complete(self, future, timeout_sec=1.0)
-        handle = future.result() if future.done() else None
-        if handle is None or not handle.accepted:
-            print('arm controller rejected the step; check that the driver is armed and permitted\r')
+        try:
+            self.submit(joint, clamped_target(joint, position, delta), step_duration(delta))
+        except RuntimeError as error:
+            print(f'arm step refused: {error}\r')
 
 
 def main():
@@ -139,6 +87,11 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            if rclpy.ok():
+                node.cancel_active()
+        except RuntimeError as error:
+            print(f'arm jog stop unconfirmed: {error}', file=sys.stderr)
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
         node.destroy_node()
         # Ctrl-C is SIGINT, so rclpy's own handler may have shut the context down already.

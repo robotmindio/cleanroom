@@ -70,6 +70,7 @@ def make_node(**overrides):
         initial_pose=(0.0, 0.0, 0.0), now=None,
     )
     node._context = None
+    node.arm_start_guard = types.SimpleNamespace(deadline=lambda _trajectory: None, authorize_start=lambda *_: None, close=lambda: None)
     for name, value in overrides.items():
         if name not in fields:
             setattr(node, name, value)

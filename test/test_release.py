@@ -16,6 +16,39 @@ import yaml
 ROOT = Path(__file__).parents[1]
 
 
+def test_split_activation_keeps_the_opening_pair_across_partial_selection(tmp_path):
+    record = tmp_path / 'deployment-activation.json'
+    compute, device = tmp_path / 'compute', tmp_path / 'device'
+    old = 'a' * 40
+    target = 'b' * 40
+    opening = [str(root / 'releases' / old) for root in (compute, device)]
+    selected = [str(root / 'releases' / target) for root in (compute, device)]
+    tool = ROOT / 'scripts/deployment-activation.py'
+
+    def activation(*arguments):
+        return subprocess.run([sys.executable, str(tool), str(record), *arguments],
+                              capture_output=True, text=True, check=False)
+
+    started = activation('begin', '--target', target, '--domain', '27', '--compute', str(compute),
+                         '--device', str(device), '--host', 'robot-device',
+                         '--opening-compute', opening[0], '--opening-device', opening[1])
+    assert started.returncode == 0, started.stderr
+    backup = tmp_path / 'opening-backup'
+    backup.mkdir()
+    (backup / 'manifest.json').write_text('{}\n')
+    assert activation('checkpoint', target, 'backed_up', '--backup', str(backup)).returncode == 0
+    assert activation('checkpoint', target, 'compute_selected').returncode == 0
+    interrupted = activation('guard', target, selected[0], opening[1])
+    assert interrupted.returncode == 1 and 'interrupted activation' in interrupted.stderr
+    assert activation('guard', target, *selected).returncode == 0
+    assert activation('finalize', target, selected[0], opening[1]).returncode == 1
+    assert activation('finalize', target, *selected).returncode == 0
+    state = json.loads(record.read_text())
+    assert state['phase'] == 'verified'
+    assert [state[role]['opening'] for role in ('compute', 'device')] == opening
+    assert state['backup']['path'] == str(backup)
+
+
 @pytest.fixture
 def pruner():
     spec = importlib.util.spec_from_file_location('prune_release', ROOT / 'scripts/prune-release-builds.py')
@@ -674,7 +707,7 @@ def test_deployment_failure_trap_preserves_the_original_failure_status():
                 if line.startswith("trap ") and "deployment failed" in line)
     result = subprocess.run(["bash", "-c", trap + "\nexit 42"], capture_output=True, text=True)
     assert result.returncode == 42
-    assert "previous releases and bootstrap installation are retained" in result.stderr
+    assert "previous releases are retained" in result.stderr
 
 
 def test_release_check_rejects_a_stale_safety_acceptance(tmp_path):
@@ -731,6 +764,7 @@ driver_state() { echo DISARMED; }
 wait_for() { [[ $1 == 30 ]] || [[ $LEKIWI_TEST_ARM == true ]]; }
 PROJECT_ROOT=/unused
 record_remote() { touch "$LEKIWI_TEST_REMOTE"; }
+finalize_activation() { :; }
 ssh_command=(record_remote)
 marker=$LEKIWI_TEST_MARKER
 remote_home=/unused
@@ -757,6 +791,7 @@ def test_same_revision_shortcut_checks_operational_readiness_before_success(tmp_
 set -e
 ros_setup() { :; }
 operational_ready() { [[ $1 == 30 && $2 == true && $READY == true ]]; }
+finalize_activation() { :; }
 log() { echo recovery; }
 target=abcdef0123456789
 ''' + block + '\necho continued\n'

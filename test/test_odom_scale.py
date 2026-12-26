@@ -95,13 +95,14 @@ def test_stale_odometry_stops_calibration_before_motion(monkeypatch):
     node = odom_scale.OdomScale.__new__(odom_scale.OdomScale)
     node.cmd_pub = types.SimpleNamespace(publish=published.append)
     node.odom_is_fresh = lambda: False
+    node.spin = lambda _timeout: None
     monkeypatch.setattr(odom_scale.rclpy, "ok", lambda: True)
 
     with pytest.raises(RuntimeError, match="motion stopped"):
         node.drive_sampling(Twist(), 1.0, [])
 
-    assert len(published) == 1
-    assert published[0].linear.x == 0.0
+    assert len(published) == 4
+    assert all(command.linear.x == 0.0 for command in published)
 
 
 def test_motion_utilities_publish_only_to_manual_source_topic():

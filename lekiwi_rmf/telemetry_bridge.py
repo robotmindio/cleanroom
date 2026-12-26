@@ -12,12 +12,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import math
+import threading
 import time
 from typing import Any
 
 from diagnostic_msgs.msg import DiagnosticArray
 from nav_msgs.msg import Odometry
 from nav2_msgs.msg import CollisionMonitorState
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import BatteryState, JointState
@@ -25,6 +27,7 @@ from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from lekiwi_rmf.srv import TaskApi
+from lekiwi_rmf.task_journal import TASK_API, TASK_API_SCHEMA
 
 try:
     import paho.mqtt.client as mqtt
@@ -32,9 +35,7 @@ except ImportError:  # pragma: no cover - a missing dependency is a deployment e
     mqtt = None
 
 SCHEMA = 'lekiwi.telemetry/1'
-TASK_API = {name: f'/robot/tasks/v2/{name}'
-            for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')}
-TERMINAL = {'succeeded', 'canceled', 'failed'}
+TASK_REPLY_TIMEOUT_SEC = 10.0
 MOVING_MPS = 0.02
 
 
@@ -104,16 +105,20 @@ class TelemetryBridge(Node):
         self._seq = 0
         self._odom: Odometry | None = None
         self._odom_at = 0.0
+        self._battery_at = 0.0
+        self._charging_at = 0.0
         self._supervisor: dict[str, Any] = {}
         self._base_permitted: bool | None = None
+        self._base_permitted_at = 0.0
         self._arm_permitted: bool | None = None
         self._obstacle = False
         self._task: dict[str, Any] = {}
-        self._last_task = ''
+        self._resources_snapshot = None
         self._health = True
         self._client = None
         self._service_clients: dict[str, Any] = {}
-        self._pending: dict[Any, tuple[str, str]] = {}
+        self._pending: dict[Any, tuple[str, str, float]] = {}
+        self._pending_lock = threading.Lock()
 
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self)
@@ -134,13 +139,14 @@ class TelemetryBridge(Node):
         if charging_topic:
             self.create_subscription(Bool, charging_topic, self._on_charging, latched)
 
-        self._connect()
         for name, service in TASK_API.items():
             self._service_clients[name] = self.create_client(TaskApi, service)
+        self._connect()
         rate = max(0.2, float(self.get_parameter('publish_rate_hz').value))
         self.create_timer(1.0 / rate, self._publish_state)
         self.create_timer(5.0, self._publish_unavailable)
         self.create_timer(5.0, self._reconnect)
+        self.create_timer(0.2, self._expire_requests, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     # --- MQTT ---
 
@@ -187,7 +193,7 @@ class TelemetryBridge(Node):
         op = suffix.rsplit('/', 1)[-1]
         try:
             request = json.loads(message.payload.decode())
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             self._reply(op, '', {'ok': False, 'error': 'invalid_request', 'detail': 'payload is not JSON'})
             return
         if not isinstance(request, dict) or not isinstance(request.get('id'), str):
@@ -200,13 +206,28 @@ class TelemetryBridge(Node):
         if not client.service_is_ready():
             self._reply(op, request['id'], {'ok': False, 'error': 'unavailable', 'detail': f'TaskApi {op} is not ready'})
             return
-        body = request.get('request') or {}
-        future = client.call_async(TaskApi.Request(schema=2, request_json=json.dumps(body, allow_nan=False)))
-        self._pending[future] = (op, request['id'])
-        future.add_done_callback(lambda done, op=op, identifier=request['id']: self._answered(op, identifier, done))
+        identifier = request['id']
+        try:
+            body = json.dumps(request.get('request', {}), allow_nan=False)
+        except (ValueError, TypeError, RecursionError):
+            self._reply(op, identifier, {'ok': False, 'error': 'invalid_request', 'detail': 'request is not finite JSON'})
+            return
+        try:
+            future = client.call_async(TaskApi.Request(schema=TASK_API_SCHEMA, request_json=body))
+        except RuntimeError as error:
+            self.get_logger().warning(f'TaskApi {op} delivery could not be confirmed: {error}')
+            self._reply(op, identifier, {'ok': False, 'error': 'unavailable', 'detail': 'TaskApi delivery unconfirmed'})
+            return
+        with self._pending_lock:
+            self._pending[future] = (op, identifier, time.monotonic() + TASK_REPLY_TIMEOUT_SEC)
+        future.add_done_callback(self._answered)
 
-    def _answered(self, op: str, identifier: str, future: Any) -> None:
-        self._pending.pop(future, None)
+    def _answered(self, future: Any) -> None:
+        with self._pending_lock:
+            request = self._pending.pop(future, None)
+        if request is None:
+            return
+        op, identifier, _ = request
         try:
             response = future.result()
             payload = {'ok': bool(response.ok), 'schema': int(response.schema), 'error': response.error,
@@ -214,6 +235,19 @@ class TelemetryBridge(Node):
         except Exception as error:  # noqa: BLE001 - a lost reply is a failed request
             payload = {'ok': False, 'error': 'unavailable', 'detail': str(error)}
         self._reply(op, identifier, payload)
+
+    def _expire_requests(self) -> None:
+        with self._pending_lock:
+            now = time.monotonic()
+            expired = [(future, op, identifier) for future, (op, identifier, deadline) in self._pending.items()
+                       if now >= deadline]
+            for future, _, _ in expired:
+                self._pending.pop(future)
+        for future, op, identifier in expired:
+            self._service_clients[op].remove_pending_request(future)
+            future.cancel()
+            self._reply(op, identifier, {'ok': False, 'error': 'unavailable',
+                                         'detail': 'TaskApi reply timed out; request outcome unconfirmed'})
 
     def _reply(self, op: str, identifier: str, payload: dict[str, Any]) -> None:
         if self._client is None or not identifier:
@@ -252,6 +286,7 @@ class TelemetryBridge(Node):
 
     def _on_base(self, message: Bool) -> None:
         self._base_permitted = bool(message.data)
+        self._base_permitted_at = time.monotonic()
         self._publish('state/safety', self._safety(), stamp_ns=self.get_clock().now().nanoseconds, retain=True)
 
     def _on_obstacle(self, message: CollisionMonitorState) -> None:
@@ -263,15 +298,22 @@ class TelemetryBridge(Node):
         self._publish('state/arm', {'permitted': self._arm_permitted}, retain=True)
 
     def _on_battery(self, message: BatteryState) -> None:
-        percentage = float(message.percentage) * 100.0 if math.isfinite(message.percentage) else None
-        quality = 'good' if not math.isnan(message.percentage) and 0.0 <= message.percentage <= 1.0 else 'unavailable'
-        self._publish('state/battery', percentage, unit='%', quality=quality, stamp_ns=_stamp_ns(message), retain=True)
+        stamp = _stamp_ns(message)
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        valid = message.present and stamp > 0 and 0 <= age <= self._stale and 0 <= message.percentage <= 1
+        self._battery_at = time.monotonic() if valid else 0.0
+        self._publish('state/battery', float(message.percentage) * 100 if valid else None, unit='%',
+                      quality='good' if valid else 'unavailable', stamp_ns=stamp, retain=True)
 
     def _on_charging(self, message: Bool) -> None:
+        self._charging_at = time.monotonic()
         self._publish('state/charging', bool(message.data), unit='bool', stamp_ns=self.get_clock().now().nanoseconds,
                       retain=True)
 
     def _on_resources(self, message: String) -> None:
+        if message.data == self._resources_snapshot:
+            return
+        self._resources_snapshot = message.data
         value = _json_text(message.data)
         self._publish('state/resources', value, retain=True)
         if isinstance(value, dict):
@@ -284,15 +326,14 @@ class TelemetryBridge(Node):
         value = _json_text(message.data)
         if not isinstance(value, dict):
             return
-        identifier = value.get('id', '')
-        if identifier != self._last_task or value.get('state') in TERMINAL:
-            self._last_task = identifier
-            self._task = {'task_id': identifier, 'capability': value.get('capability'),
-                          'state': value.get('state'), 'owner': value.get('owner'),
-                          'generation': value.get('generation'), 'detail': value.get('detail')}
-            self._publish('state/task', self._task, retain=True)
+        task = {'task_id': value.get('id', ''), 'capability': value.get('capability'),
+                'state': value.get('state'), 'owner': value.get('owner'),
+                'generation': value.get('generation'), 'detail': value.get('detail')}
+        if task != self._task:
+            self._task = task
+            self._publish('state/task', task, retain=True)
             # Scalar view for equipment entries that declare a string sensor.
-            self._publish('state/task/state', self._task['state'], retain=True)
+            self._publish('state/task/state', task['state'], retain=True)
         self._publish('task/events', value)
 
     def _on_diagnostics(self, message: DiagnosticArray) -> None:
@@ -352,15 +393,19 @@ class TelemetryBridge(Node):
             self._publish('state/velocity', {'linear_mps': 0.0, 'angular_radps': 0.0},
                           frame='base_footprint', quality='unavailable')
         self._publish('state/moving', moving, unit='bool')
+        if self._base_permitted is not None and time.monotonic() - self._base_permitted_at > self._stale:
+            self._base_permitted = None
+            self._publish('state/safety', self._safety(), retain=True)
         # Unknown permission is not permission: only a fresh supervisor "true" is ready.
         self._publish('state/ready', ready(self._health, self._base_permitted), unit='bool')
         self._publish('state/health', {'connected': self._health, 'pose_quality': quality})
 
     def _publish_unavailable(self) -> None:
         # No BMS or charging interface is fitted: state this, never a fabricated 100%.
-        if not str(self.get_parameter('battery_topic').value):
+        now = time.monotonic()
+        if now - self._battery_at > self._stale:
             self._publish('state/battery', None, unit='%', quality='unavailable', retain=True)
-        if not str(self.get_parameter('charging_topic').value):
+        if now - self._charging_at > self._stale:
             self._publish('state/charging', None, unit='bool', quality='unavailable', retain=True)
 
     def destroy_node(self):

@@ -13,6 +13,28 @@ LDLIDAR_STL_REV=cac5d3d4c15522c6126ef65cfa8a65b08531a66b
 # shellcheck disable=SC2034
 LDLIDAR_STL_REPOSITORY=https://github.com/ldrobotSensorTeam/ldlidar_stl_ros2.git
 
+# Ubuntu Noble ROS repository package. Keep version and digest together.
+ROS_APT_SOURCE_VERSION=1.3.0
+ROS_APT_SOURCE_SHA256=f31d84adf5054c7d60ded0e82c0f776a77ea33af53d08f40b9ad7c94cca55296
+
+retire_legacy_ros_apt_source() {
+  local legacy=/etc/apt/sources.list.d/ros2.list
+  if [[ -e $legacy ]]; then
+    log "Disabling the old ROS apt source"
+    as_root mv --backup=numbered -- "$legacy" "$legacy.disabled"
+  fi
+}
+
+install_ros_apt_source() (
+  [[ ! -e /etc/apt/sources.list.d/ros2.sources ]] || exit 0
+  package_dir=$(mktemp -d)
+  trap 'rm -rf -- "$package_dir"' EXIT
+  download_verified \
+    "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.noble_all.deb" \
+    "$ROS_APT_SOURCE_SHA256" "$package_dir/ros2-apt-source.deb"
+  as_root dpkg -i "$package_dir/ros2-apt-source.deb"
+)
+
 download_verified() { # download_verified <url> <sha256> <destination>
   curl -fL -o "$3" "$1"
   printf '%s  %s\n' "$2" "$3" | sha256sum --check --quiet - || {

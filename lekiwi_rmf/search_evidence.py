@@ -31,7 +31,7 @@ from lekiwi_rmf.object_cameras import camera_bindings
 from lekiwi_rmf.search_octomap import MAX_MAP_BYTES, SearchOctomap
 from lekiwi_rmf.motion_guards import FUTURE_STAMP_TOLERANCE_NS
 from lekiwi_rmf.object_observations import valid_id
-from lekiwi_rmf.perception_query import observation_query_labels
+from lekiwi_rmf.perception_query import capture_quality_usable, observation_query_labels
 from lekiwi_rmf.spatial_anchors import Transform, valid_ref
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA
 from lekiwi_rmf.srv import QueryObservations, QuerySpatial
@@ -94,7 +94,6 @@ class SearchEvidence:
         self._serial = 0
         self._cursor = self._epoch = None
         self._future, self._requested = None, 0.0
-        self._last_capture = 0.0
         self.rejected = {}
         # Spatial memory: the revision captures are expressed in, and a log generation per reprojection.
         self.revision = None
@@ -136,8 +135,9 @@ class SearchEvidence:
             self._node.get_logger().error(self.profile_reason)
             return
         with self._lock:
-            if self.profile is not None and models(self.profile) != models(profile):
+            if self.profile is not None and (models(self.profile) != models(profile) or self._bindings != bindings):
                 self._captures.clear()  # Evidence under another operating point is not this instrument's.
+                self._reprojection = None
             self.profile, self.profile_reason = profile, ''
             for name, binding in bindings.items():
                 if name not in self._bindings:
@@ -161,9 +161,22 @@ class SearchEvidence:
     def _on_map_context(self, message):
         try:
             value = json.loads(message.data)
-            self._map_context = value if isinstance(value, dict) and value.get('ready') is True else {}
+            context = value if isinstance(value, dict) and value.get('ready') is True else {}
         except (ValueError, RecursionError):
-            self._map_context = {}
+            context = {}
+        with self._lock:
+            if (context.get('map_id'), context.get('epoch')) != (
+                    self._map_context.get('map_id'), self._map_context.get('epoch')):
+                self._captures.clear()
+                self._anchors.clear()
+                self._geometry_proofs.clear()
+                self._reprojection = None
+                self.generation += 1
+            self._map_context = context
+
+    def matches_map_context(self, map_id, epoch):
+        with self._lock:
+            return (map_id, epoch) == (self._map_context.get('map_id'), self._map_context.get('epoch'))
 
     def _on_revision(self, message):
         try:
@@ -217,11 +230,18 @@ class SearchEvidence:
             self._geometry_decoded.move_to_end(key)
             while len(self._geometry_decoded) > 4:
                 self._geometry_decoded.popitem(last=False)
+            protected = {self._geometry_proofs[item.observation_id][0]
+                         for _, item in self._captures if item.observation_id in self._geometry_proofs}
             while (self._geometry_bytes > GEOMETRY_CACHE_BYTES
                    or len(self._geometry_store) > self._captures.maxlen):
-                removed, (payload, _) = self._geometry_store.popitem(last=False)
+                # A capture keeps its exact original map proof until it leaves the log.
+                removed = next(candidate for candidate in self._geometry_store if candidate not in protected)
+                payload, _ = self._geometry_store.pop(removed)
                 self._geometry_bytes -= len(payload)
                 self._geometry_decoded.pop(removed, None)
+            if key not in self._geometry_store:
+                self._reject('geometry_cache_reserved_by_captures')
+                return
             self._geometry_candidate = (key, stamp)
             self._bind_geometry()
 
@@ -246,7 +266,8 @@ class SearchEvidence:
             proof = self._geometry_proofs.get(capture.observation_id)
             if proof is None:
                 for key, stamp, revision in reversed(self._geometry):
-                    if revision == self.revision and 0 <= capture.stamp - stamp <= self._geometry_max_age:
+                    if (key in self._geometry_store and revision == self.revision
+                            and 0 <= capture.stamp - stamp <= self._geometry_max_age):
                         p = capture.pose
                         proof = (key, (p.x, p.y, p.z, p.yaw, p.pitch, p.roll))
                         self._geometry_proofs[capture.observation_id] = proof
@@ -363,8 +384,14 @@ class SearchEvidence:
         try:
             response = future.result()
             if not response.success:
-                if 'epoch changed' in response.detail:
-                    self._cursor = self._epoch = None
+                if response.error == 'epoch_changed':
+                    with self._lock:
+                        self._cursor = self._epoch = None
+                        self._captures.clear()
+                        self._anchors.clear()
+                        self._geometry_proofs.clear()
+                        self._reprojection = None
+                        self.generation += 1
                 raise ValueError(response.detail)
             result = json.loads(response.response_json)
         except (ValueError, RecursionError) as error:
@@ -377,6 +404,14 @@ class SearchEvidence:
             self._epoch = result['epoch']
             self._cursor = max(0, result['latest_sequence'] - self._captures.maxlen)
             return
+        if result.get('cursor_gap'):
+            with self._lock:
+                self._captures.clear()
+                self._anchors.clear()
+                self._geometry_proofs.clear()
+                self._reprojection = None
+                self.generation += 1
+            self._reject('observation_cursor_gap')
         entries = [entry for entry in (self._prepare(record) for record in result['observations']) if entry]
         anchored = [entry for entry in entries if entry[0].get('map_pose')]
         if anchored and self._spatial.service_is_ready():
@@ -406,8 +441,12 @@ class SearchEvidence:
             return None
         with self._lock:
             binding = self._bindings.get(record.get('camera_id'))
-        if binding is None or record.get('frame_id') != binding['optical_frame']:
+        if (binding is None or record.get('frame_id') != binding['optical_frame']
+                or record.get('camera_sha256') != binding['sha256']):
             self._reject('no_intrinsics_or_binding')
+            return None
+        if not capture_quality_usable(record):
+            self._reject('input_quality_unusable')
             return None
         try:
             observation_query_labels(record)
@@ -446,7 +485,6 @@ class SearchEvidence:
             if len(self._geometry_proofs) > 2 * self._captures.maxlen:
                 live = {item.observation_id for _, item in self._captures}
                 self._geometry_proofs = {key: value for key, value in self._geometry_proofs.items() if key in live}
-            self._last_capture = time.monotonic()
 
     def _capture(self, record, points, projected):
         """A capture placed by spatial memory in the projection's revision."""
@@ -490,8 +528,9 @@ class SearchEvidence:
             pose = pose_from_transform((t.x, t.y, t.z), (q.x, q.y, q.z, q.w))
         except (TransformException, ValueError):
             self._reject('no_capture_time_pose')
-        map_id = self._map_context.get('map_id')
-        detections = detections_from_record(record, camera, map_id)
+        with self._lock:
+            map_id, map_epoch = self._map_context.get('map_id'), self._map_context.get('epoch')
+        detections = detections_from_record(record, camera, map_id, map_epoch)
         if pose is None and not any(item.map_xyz for item in detections):
             return None  # Without a pose a capture proves nothing about any cell.
         self._reject('unanchored_capture')
@@ -499,17 +538,29 @@ class SearchEvidence:
                        record.get('stationary') is True, detections, observation_query_labels(record),
                        profile_revision(record))
 
-    def snapshot(self):
-        """Log generation, its map revision and every capture, read together."""
+    def snapshot(self, *, generation=None, after=0):
+        """Read the full log after a generation change, or only the new suffix."""
         with self._lock:
-            return self.generation, (self.revision or {}).get('revision'), list(self._captures)
+            captures = list(self._captures) if generation != self.generation else self.since(after)
+            return self.generation, (self.revision or {}).get('revision'), captures
 
     def since(self, serial):
         with self._lock:
-            return [item for item in self._captures if item[0] > serial]
+            new = []
+            for item in reversed(self._captures):
+                if item[0] <= serial:
+                    break
+                new.append(item)
+            return new[::-1]
 
-    def fresh(self, timeout):
-        return time.monotonic() - self._last_capture <= timeout
+    def serving(self, session, now, timeout, *, camera_id=''):
+        """A recent capture from the operating point and instrument the search is using."""
+        earliest = max(session.started, now - timeout)
+        with self._lock:
+            return self.profile == session.perception and any(
+                earliest <= capture.stamp <= now and (not camera_id or capture.camera_id == camera_id)
+                and session.coverage.producer_rejection(capture) is None
+                for _, capture in reversed(self._captures))
 
     def mounts(self):
         """Base-fixed cameras with their current optical pose relative to the base footprint."""

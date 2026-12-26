@@ -28,15 +28,23 @@ even when the goal is clear. Use [the guarded `explore` task](exploration.md) to
 collect observations before retrying navigation. The gateway records the native
 Nav2 failure and its terminal stop for the original task.
 
-With RMF as base authority, the gateway delegates `navigate` to the fleet
-dispatcher as a station task. Supply a `waypoint` from the loaded graph or its
-exact map coordinates. RMF owns the route and timing, so the gateway refuses
-free poses, unresolved targets, `deadline_unix_sec` and `max_travel_m` in this
-mode. After dispatch it holds the task's resources until the fleet reports a
-terminal summary. Cancel acceptance leaves the task stopping until that
-summary arrives. The journal keeps the fleet task ID for restart reconciliation.
-A lost submission reply leaves execution uncertain, holds the resources, and
-does not trigger a second submission.
+With RMF as base authority, the gateway submits a native robot task to the
+configured fleet adapter. The named waypoint must match the approved graph.
+The booking uses the existing gateway UUID and targets this robot; RMF
+retains route and traffic authority. The gateway refuses free poses,
+unresolved targets and local motion budgets in this mode.
+
+Before publication the task journal records the booking ID. The fleet
+adapter publishes booking state to the local receipt collector. Its SQLite
+store survives a gateway restart. Cancellation targets that exact native ID
+even if the submission reply was lost. Resource release requires a terminal
+booking state, fresh stationary odometry and no active navigation.
+
+Admission records the navigation backend and resolves an RMF goal to a station
+name. Journal recovery routes through that recorded owner. An unresolved row
+with a missing backend, a conflicting executor identity, or an unproven RMF
+receipt keeps its reservation. Resolve outstanding tasks on their original
+release and with their original owner before switching executors.
 
 `explore` accepts `revisit_known`, `max_duration_sec`, `max_radius_m`, an
 optional map-frame `region` `{x, y, radius_m}` and `resume_task_id`; the Explorer
@@ -55,8 +63,11 @@ can be asked for, or a label of a closed recognizer's catalogue), an optional
 map-frame `region` `{x, y, radius_m}`, and `max_duration_sec`, `max_travel_m` and
 `target_coverage`; see [active search](active-search.md). Optional `minimum_score` and
 `minimum_blue_fraction` set the candidate thresholds. A zero threshold imposes no
-restriction on that attribute. One call is enough: the
-task reserves the perception query, the detector asks for exactly its label while
+restriction on that attribute. `camera_id`, `camera_sha256` and `recognizers` are
+supplied together to select the exact camera binding and
+`[model_sha256, profile_revision]` pairs.
+`deadline_unix_sec` caps the full task, including queueing and recoverable pauses.
+The task reserves the perception query. The detector asks for exactly its label while
 it runs, and the query that was in force is back when the task is terminal,
 however it ended. While only a closed-vocabulary recognizer serves, a label
 outside its catalogue ends `incapable` with reason `closed_vocabulary` and no
@@ -124,9 +135,13 @@ the explorer's `data_timeout_sec`. Nav2 still plans and validates the route.
 An object target is the point target of a `present` entry with qualified metric
 geometry in the active map revision. Its metric observation must fall within the
 tracked `search_max_age_sec` evidence window. The result carries the object ID,
-method, uncertainty, measurement ID and time, map revision and `last_observed`
-verification label. Inferred sightings cannot refresh that measurement. The
-request is refused with `field` `target.object` unless specified below.
+method, uncertainty, measurement ID and time, camera and recognizer provenance,
+map revision and `last_observed` verification label. The gateway reads the
+current map and evidence again before sending or resuming Nav2. A changed map
+revision, stale admission evidence, or displacement beyond the admitted
+uncertainty bound ends the task before dispatch. A fresh metric measurement is
+required to renew the evidence window. The request is refused with `field`
+`target.object` unless specified below.
 
 | Refusal | `next_condition` | When |
 | --- | --- | --- |
@@ -172,28 +187,26 @@ can be sent once or canceled without sending; attempted deliveries are observed
 without resubmission. Existing version-1 rows migrate conservatively as attempted
 deliveries; version-2 rows preserve their dispatch marker. Schema 4 persists
 navigation budget, pause intent, confirmed stop and the dispatch server instance.
-A restart during a pending pause restores that intent and still waits for native
-terminal proof before resuming. Terminal results cannot be overwritten by late callbacks, and a
-repeated user cancellation preserves an earlier navigation deadline failure. Exploration can continue in its local server; navigation's
-independent owner guard cancels a lost lease, which a restarted gateway never
-revives. If ROS has forgotten the goal/result, state stays `unknown` unless the gateway
-can prove that the original action server instance was replaced. Reconciliation
-requires the unique replacement server to return UNKNOWN for both result and
-cancellation, an expired lease grace period, no observed active ROS goals and
-a fresh ready owner guard. Nav2 controller/recovery action status is also
-observed: a forgotten parent cannot release admission while a child executes.
-The owner guard reconciles its forgotten parent only after the same replacement
-server evidence and child termination. It then records `failed` with `outcome_known=false`
-and `termination_confirmed=true`; it never replays that task or claims success.
-The original server instance gives the same proof for an exploration, search,
-skill or reach task once the gateway that dispatched it has restarted: that
-server returns UNKNOWN for both result and cancellation, the sender is gone, so
-the goal ended or never arrived. The same grace period, no observed active ROS
-goals and a ready owner guard are required, and the record is the same `failed`
-with `outcome_known=false`. A goal the running gateway sent itself, any
-navigation task on its original server and legacy rows without a recorded
-server instance remain blocked until native terminal evidence becomes
-available. A canceled request alone is never proof that motion stopped.
+A restart during a pending pause restores that intent and waits for native
+terminal proof before resuming. Late callbacks cannot overwrite a terminal result,
+and repeated cancellation preserves a deadline failure. Exploration can continue
+in its local server. Navigation's independent owner guard cancels a lost lease,
+and a restarted gateway lets that lease expire.
+
+For a forgotten ROS goal, the gateway compares matching UNKNOWN replies to
+result and cancellation from the current server against the recorded dispatch
+server. Direct Nav2 requires a replacement server, an expired lease, and the
+ready navigation guard with no active native work. Explore and Search add a
+stationary odometry check. For a replaced skill runner or jog controller, the
+gateway seals the controller scope and waits for the exact stop proof. Reach
+and gripper also need terminal evidence from the original MoveIt attempt
+before the scope can be sealed. A proven stop without a native outcome is
+recorded as `failed` with `outcome_known=false` and `termination_confirmed=true`.
+
+Missing stop evidence keeps the reservation. Use task status and events to
+identify the holder and cancel the active task through the original release
+before replacing its ROS interfaces. The release scripts require queued and
+dispatched tasks to be settled before activation.
 
 ## Task API (schema 2)
 
@@ -232,24 +245,25 @@ the descriptors to admit and journal work, dispatch native actions, and
 reconcile their results. Each capability entry carries
 
 - `schema.properties`: per parameter `type` (`number`, `integer`, `boolean`,
-  `string`, `object`), `unit`, `min`, `max`, `exclusive_min`, `default`,
+  `string`, `object`, `recognizer_pairs`), `unit`, `min`, `max`, `exclusive_min`, `default`,
   `required`, `enum`, `pattern` (matches the whole string), `min_length` and
   `max_length` (of the text with its whitespace collapsed) and, for objects,
   nested `properties`. `max_ahead_sec` bounds a Unix time relative to now. Only
   the keys that apply are present, and unknown parameters are refused.
-- `schema.alternatives`: groups of parameters of which exactly one group is
-  given, each `{required, optional}`; `schema.excludes`: parameters that cannot
-  be combined with a non-default value of another.
+- `schema.alternatives` lists groups of parameters of which exactly one group is
+  given, each with `required` and optional `optional` fields. `schema.together`
+  lists groups that must be supplied together. `schema.excludes` declares
+  parameters that cannot be combined with a non-default value of another.
 - `schema.resources`, `schema.preconditions` (`capability_enabled` with its
-  `switch`, `action_server_ready` with its `action`, and for `skill`
-  `skill_registry`, each with `satisfied`;
-  `available` is their conjunction) and `schema.reason_codes`, the stable reasons
+  `switch`, `action_server_ready` with its `action`, `executor_limits` for
+  explore and search, and `skill_registry` for skill, each with `satisfied`).
+  `available` requires every precondition. `schema.reason_codes` lists the stable reasons
   a task of this capability can end with.
 
-Limits tracked by this deployment are part of the schema: the Explorer's
-exploration and search maxima and the claw's calibrated range appear as `max` and
-`min` once known. `parameters`, `required_parameters`, `defaults` and `units` are
-views of the same descriptor.
+The schema publishes the Explorer's exploration and search maxima and the
+claw's calibrated range. Explore and search admission waits for valid limits
+from the executor. `required_parameters` lists fields required in every
+request, and `schema.alternatives` supplies the requirements for each form.
 
 A refusal answers with `ok: false`, the `error` code, a readable `detail` and a
 `response_json` that always holds `retryable` (whether the unchanged request can
@@ -273,15 +287,16 @@ events. A state without one clears it. The manifest lists them under
 | --- | --- |
 | `terminal` | `succeeded`, `canceled`, `canceled_before_dispatch`, `goal_rejected`, `capability_disabled`, `executor_error` (a nonzero native error code), `executor_aborted`, `incomplete`, `outcome_unknown` (termination proven, outcome not), `budget_exhausted` (navigation deadline, active time or travel bound), and a search's own `found`, `coverage_reached`, `inaccessible`, `budget_exhausted`, `incapable`, `unmapped`, and the causes that narrow `incapable`: `closed_vocabulary`, `query_unconfirmed` (the result keeps `outcome: incapable` and states the `cause`) |
 | `paused` | `collision_stop`, `collision_settling`, `base_motion_denied`, `safety_input_stale`, `safety_inputs_unavailable`, `awaiting_navigation_stop`, `navigation_stopped`, `executor_paused` (an exploration or search pausing itself) |
-| `unknown` | `result_unconfirmed`, `acceptance_unconfirmed`, `arm_stop_unconfirmed`, `pause_stop_unconfirmed` |
+| `unknown` | `result_unconfirmed`, `acceptance_unconfirmed`, `arm_stop_unconfirmed`, `base_stop_unconfirmed`, `navigation_stop_unconfirmed`, `pause_stop_unconfirmed`, `executor_owner_unknown` |
 
-`skill` takes `skill_id`, an optional `parameters` object and optional `version`
-and `artifact_sha256` pins. `validate` and `submit` resolve the registry entry
+`skill` requires `skill_id`, `version` and `artifact_sha256`. Its `parameters`
+object is optional. `validate` and `submit` resolve the registry entry
 before anything is held: an unregistered or experimental skill, or a pin that
 differs from the registered entry, is refused with `competence_insufficient`
 (the reply carries the registered `version` and `artifact_sha256` for a pin
 mismatch); parameters outside the entry's declared names, types and ranges are
-`invalid_request`. The gateway and the skill runner read the same registry:
+`invalid_request`. The gateway passes the pins to the runner, which checks its
+installed registry before accepting or executing the goal. Both read the same registry:
 `config/robot_skills.yaml`, or the `registry_file` parameter when both nodes set
 it. Experimental skills run only through the acquisition protocol, which calls
 the runner directly.
@@ -345,11 +360,19 @@ While a task runs, `detail` is the executor's own feedback: the `stage` of an
 exploration, search or skill, MoveIt's `state` for a reach or gripper task, and
 `navigating` for Nav2. A goal the action server rejected is `failed` with `goal_rejected: true`
 in its result; it never executed, so `compensation_required` stays false.
-A skill's `result_json` carries `arm_stopped`. When it is `false` (or the report
-is unreadable) the arm controller never confirmed the last chunk terminal, so
-the task is `unknown` with `stop: uncertain` and keeps the arm and base, whatever
-terminal status the runner returned; a missing key means stopped. Only the
-replacement-server proof above releases it.
+Explore and search results carry `navigation_stopped`. A skill result carries
+`arm_stopped` and `base_stopped` in its native `result_json`, which the gateway
+also exposes as separate booleans in `result`. The runner confirms the arm after
+its last chunk is terminal and confirms the base from measured stationary
+odometry after its velocity stream ends. Each stop proof must be explicitly
+true. A missing or false proof leaves the task `unknown` with `stop: uncertain`
+and keeps its resources, including when the action has reported a terminal
+status. A server restart or an empty action result cannot clear that uncertainty.
+
+Managed Explorer tasks report `exploration_checkpoint_id` after dispatch.
+The [operator CLI](exploration.md) uses that ID for explicit continuation after
+the previous task's stop is confirmed. The executor validates the checkpoint's
+map, boot, bounds and remaining duration.
 
 Events are journaled in the same transaction as the change they describe:
 admission, dispatch, state changes (with released resources), cancel requests,
@@ -486,8 +509,12 @@ tracked single-rule `config/fiber_robot_tasks.yaml` through Fiber's
 `append_workflow` operation. Invoke `robot-task-submit` with a stable
 `task_id`, a `capability` and a `parameters` object. For a moving search,
 use `capability: search` and supply the object label in `parameters.query`.
-The connector forwards this through task schema 2. Its governed execution
-admits the local task automatically under L1. A tenant can explicitly require L2; that creates a durable
+The connector sends the supplied parameters through task schema 2. The
+gateway checks the live capability, parameters, resources and skill pins
+during admission. It resolves tracked defaults when arguments are omitted.
+Fiber uses the published catalog for planning. An identical retry uses the
+same task ID to recover its admission after an uncertain reply. The governed
+workflow permits L1 admission. A tenant can explicitly require L2; that creates a durable
 approval wait before admission. Approval notifications use the configured channel
 (e.g. Matrix); declaring a channel does not provision its connection. A human
 approver resolves the gate in Fiber's approvals UI or authenticated API. Fiber
@@ -537,3 +564,37 @@ arguments. A new task uses a new key or explicit task ID. Omission uses Fiber's
 normal execution/source identity or direct-call time-bucket deduplication; it
 does not identify a retry across unrelated execution contexts. Starting remains
 L1, so an admitted task can begin physical motion immediately.
+
+
+## Measured motion effects
+
+Use `navigate` with `place`, `map_id` and `map_epoch` for a surveyed place in an
+approved map bundle under gateway navigation. The gateway checks the map
+identity at admission and dispatch. For a static grid localizing with RTAB-Map,
+the bundle also pins the surveyed SQLite graph digest. The owner verifies that
+digest under its database lock. Regional Search on that grid uses the same
+map context and runs only while RTAB-Map is localizing.
+`/robot/tasks/v2/verify_place` checks that a
+fresh localized, stationary base is inside that place. Fiber can use native
+Explore in a live mapping profile and verify measured mapped area from the
+terminal receipt of the exact attempt. The reported area is the mapped area
+inside the task's bound. Unavailable verification blocks the effect.
+
+`arm_jog` reserves the arm and base through the same gateway as autonomous
+tasks. Only the operator owner class can submit it. The gateway checks fresh
+measured joints, limits and a bounded step again at dispatch. Bounded reaches
+recheck their deadline and target at the controller and motor host.
+
+Executor receipts bind a finished action, its result and positive stop fields
+to the original executor instance and action UUID. A replacement can serve
+the retained receipt. The arm controller acknowledges the live reservation
+before dispatch and records each trajectory before upload. A jog can use
+only its original action UUID. Managed skill chunks carry their parent skill
+UUID. Attended acquisition uses the acquisition launch profile.
+
+When the parent ends, the controller seals admission and confirms each
+recorded trajectory stopped. A replacement driver can use the original
+motor-host session and goal ID from a fresh terminal observation. Explore and
+Search reconcile a lost parent result through the independent navigation
+guard and sustained stationary odometry. An unresolved scope retains its
+resources.

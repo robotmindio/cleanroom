@@ -75,8 +75,8 @@ session.
 The same node and database hold the [object map](object-map.md): entries for
 the things the robot has seen, each stored relative to an anchor so that it is
 placed in the newest revision whenever it is asked for, without the capture
-revision. `/robot/objects/query` answers it. The database is schema version 3;
-restore older copies offline with [robot-data.py](operations.md#versioned-contracts-and-compatibility) to preserve their maps and history.
+revision. `/robot/objects/query` answers it. The database is schema version 4;
+restore older copies offline with [robot-data.py](operations.md#versioned-contracts) to preserve their maps and history.
 
 ## Limits
 

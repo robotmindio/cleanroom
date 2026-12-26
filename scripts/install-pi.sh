@@ -39,6 +39,15 @@ import sys
 raise SystemExit(0 if sys.version_info >= (3, 12) else 1)
 PY
 
+# Raspberry Pi OS has no Noble/Jazzy packages. Only Ubuntu Noble installs the ROS camera stack.
+# shellcheck disable=SC1091
+source /etc/os-release
+pi_ros_distro=
+if [[ ${ID:-} == ubuntu && ${VERSION_CODENAME:-} == noble ]]; then
+  pi_ros_distro=jazzy
+  retire_legacy_ros_apt_source
+fi
+
 # Only escalate (as_root) for the steps that still need it, so a Pi that is already
 # provisioned installs over SSH without a sudo password.
 log "Checking system prerequisites"
@@ -97,36 +106,9 @@ python -c 'import torch; assert "+cpu" in torch.__version__, f"CUDA build leaked
 log "Installing the ROS camera stack"
 # The cameras are wired to this Pi, so the ROS nodes that read them run here. Only
 # ros-base plus the camera packages -- Nav2, RTAB-Map and RMF stay on the workstation.
-# ROS 2 ships binaries for Ubuntu noble/Jazzy only;
-# Raspberry Pi OS has no ROS packages, so any other image gets the LeRobot host and
-# nothing else. Must match the workstation's distro -- see scripts/install.sh.
-# shellcheck disable=SC1091 # /etc/os-release is provided by every supported Linux host.
-codename=$(
-  . /etc/os-release
-  printf '%s\n' "${VERSION_CODENAME:-}"
-)
-case $codename in
-  noble) pi_ros_distro=jazzy ;;
-  *) pi_ros_distro="" ;;
-esac
 if [[ -n $pi_ros_distro ]]; then
-  legacy_ros_source=/etc/apt/sources.list.d/ros2.list
-  modern_ros_source=/etc/apt/sources.list.d/ros2.sources
-  # The workstation installer uses ros-apt-source (ros2.sources). Do not add
-  # the legacy list beside it: apt rejects their different Signed-By settings.
-  if [[ -e $legacy_ros_source && -e $modern_ros_source ]]; then
-    log "Disabling the duplicate legacy ROS apt source"
-    as_root mv -f "$legacy_ros_source" "$legacy_ros_source.disabled"
-  fi
-  if [[ ! -e $legacy_ros_source && ! -e $modern_ros_source ]]; then
-    as_root apt-get install -y curl gnupg
-    as_root curl -fsSL -o /usr/share/keyrings/ros-archive-keyring.gpg \
-      https://raw.githubusercontent.com/ros/rosdistro/master/ros.key
-    echo "deb [signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] \
-http://packages.ros.org/ros2/ubuntu $codename main" |
-      as_root tee /etc/apt/sources.list.d/ros2.list >/dev/null
-    as_root apt-get update
-  fi
+  install_ros_apt_source
+  as_root apt-get update
   # image-transport-plugins provides the compressed transport: raw 640x480 at 30 Hz is
   # 27 MB/s, which the robot's wifi cannot carry. cyclonedds matches the workstation.
   as_root apt-get install -y \

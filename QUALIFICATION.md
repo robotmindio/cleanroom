@@ -94,19 +94,20 @@ plus tails from the managed simulation and newest ROS launch logs, and writes
 `runtime-checklist.md`. Command success alone is not administrator review;
 complete the checklist with these observations.
 
-With a clear simulated room, check mux priority and stale-command stopping:
+With a clear simulated room, start a managed navigation and check which source
+owns the base while it runs:
 
 ```bash
-ros2 topic pub -r 5 --times 10 /cmd_vel_smoothed geometry_msgs/msg/Twist \
-  '{linear: {x: 0.10}}'
 ros2 topic pub -r 5 --times 10 /cmd_vel_manual geometry_msgs/msg/Twist \
   '{linear: {y: 0.07}}'
+ros2 topic echo /robot/resources
 ros2 topic echo /cmd_vel_muxed
 ros2 topic echo /cmd_vel_safe
 ```
 
-Manual input must preempt Nav2, guarded output must remain zero for an occupied
-path, and both outputs must return to zero after publishers stop. Then launch
+The manual input must have no effect during navigation. Guarded output must
+remain zero for an occupied path. Both outputs must return to zero after the
+command or authority lease expires. Then launch
 with `start_moveit:=true`, place an obstacle in the arm workspace, and verify
 it appears in both `move_group` and a newly launched RViz MotionPlanning panel.
 Confirm the arm-workspace gate withdraws permission and interrupts execution.

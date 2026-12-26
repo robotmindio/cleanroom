@@ -767,7 +767,7 @@ download_verified https://example.invalid/a.deb "$2" "$3"
 
     installer = (ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
     assert "api.github.com" not in installer and "/latest/" not in installer
-    assert installer.count("download_verified") == 2
+    assert installer.count("download_verified") == 1
     for package in ("nudged", "pycdr2", "rosbags"):
         assert re.search(rf"\b{package}==[0-9.]+", installer), package
 
@@ -878,7 +878,8 @@ def test_mapper_shutdown_signals_the_launcher_without_interrupting_its_save():
     assert re.search(r'try:\s+stack\.wait\(timeout=45\)', runner)
     deploy = (ROOT / 'scripts/deploy-split.sh').read_text()
     assert 'systemctl show -P KillMode lekiwi-stack.service' in deploy
-    assert deploy.index('kill -INT "$stack_pid"') < deploy.index('sudo -n /usr/bin/systemctl stop lekiwi-stack.service')
+    assert deploy.index('systemctl show -P KillMode lekiwi-stack.service') < deploy.index('\ndisarm\n')
+    assert 'systemctl stop lekiwi-stack.service' in deploy
 
 
 def test_ros_stop_interrupts_only_the_stack_launcher_so_it_can_shut_its_nodes_down(tmp_path):
@@ -1259,6 +1260,7 @@ ros_setup() { :; }
 wait_for() { shift; [[ $1 != ros2 ]] || note "waited for the driver"; [[ $1 == ros2 ]] || "$@"; }
 validate_robot() { note validated; return "$LEKIWI_TEST_VALIDATION"; }
 record_deployment() { note recorded; }
+guard_activation() { :; }
 target=0123456789abcdef device=robot-1 PROJECT_ROOT=/unused
 release_selected=$LEKIWI_TEST_SELECTED pi_reboot_needed=$LEKIWI_TEST_REBOOT
 '''
@@ -1310,8 +1312,9 @@ wait_for() { shift; [[ $1 != /release/scripts/rearm-robot.sh ]] || note rearm; }
     assert calls.read_text().splitlines() == expected
 
 
-@pytest.mark.parametrize("needs_reload", ["yes", "no"])
-def test_deploy_refreshes_a_service_that_systemd_has_not_reloaded(needs_reload):
+@pytest.mark.parametrize("needs_reload,kill_mode,expected", [
+    ("yes", "mixed", "stale"), ("no", "mixed", "current"), ("no", "control-group", "stale")])
+def test_deploy_refreshes_a_service_that_systemd_has_not_reloaded(needs_reload, kill_mode, expected):
     deploy = (ROOT / "scripts/deploy-split.sh").read_text()
     body = deploy.split("compute_configuration_current() {\n", 1)[1].split("\n}", 1)[0]
     result = _bash('''
@@ -1323,13 +1326,14 @@ grep() { return 0; }
 cat() { echo current; }
 systemctl() {
   if [[ $3 == NeedDaemonReload ]]; then echo "$LEKIWI_TEST_RELOAD";
+  elif [[ $3 == KillMode ]]; then echo "$LEKIWI_TEST_KILL_MODE";
   else echo "$workspace/current/source"; fi
 }
 compute_configuration_current() {
 ''' + body + '\n}\nif compute_configuration_current; then echo current; else echo stale; fi\n',
-                   LEKIWI_TEST_RELOAD=needs_reload)
+                   LEKIWI_TEST_RELOAD=needs_reload, LEKIWI_TEST_KILL_MODE=kill_mode)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == ("stale" if needs_reload == "yes" else "current")
+    assert result.stdout.strip() == expected
 
 
 def test_deploy_bundle_transfers_exact_revision_without_device_origin(tmp_path):
@@ -2066,6 +2070,7 @@ echo "$*" >> "{log}"
     def run(host_script: str):
         _executable(scripts / "robot-host.sh", host_script)
         _executable(scripts / "ros-stop.sh", "exit 0\n")
+        _executable(scripts / "check-travel-stow.py", "exit 0\n")
         log.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", str(scripts / "calibrate.sh"), "motor"],

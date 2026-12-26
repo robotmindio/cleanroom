@@ -2,5 +2,6 @@
 string request_json
 ---
 bool success
+string error
 string detail
 string response_json

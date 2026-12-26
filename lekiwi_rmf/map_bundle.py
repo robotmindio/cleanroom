@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,15 @@ class MapBundleError(ValueError):
 
 
 @dataclass(frozen=True)
+class InitialPose:
+    x: float
+    y: float
+    yaw: float
+    position_variance_m2: float
+    yaw_variance_rad2: float
+
+
+@dataclass(frozen=True)
 class ValidatedMapBundle:
     map_id: str
     occupancy_yaml: Path
@@ -26,6 +35,9 @@ class ValidatedMapBundle:
     navigation_graph: Path
     fleet_config: Path
     footprint_radius: float
+    initial_pose: InitialPose | None = None
+    places: dict[str, dict[str, float]] = field(default_factory=dict)
+    localization_graph_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -508,6 +520,34 @@ def validate_map_bundle(path: str | Path, require_approved: bool = True) -> Vali
     _validate_fleet_footprint(fleet, radius, footprint_tolerance)
     graph_points = _validate_graph(_load_yaml(navigation_graph))
     grid = _occupancy_map(occupancy, occupancy_image)
+    places = manifest.get('places', {})
+    if not isinstance(places, dict) or len(places) > 100:
+        raise MapBundleError('places must be a mapping of up to 100 measured regions')
+    for name, region in places.items():
+        if (not isinstance(name, str) or not 1 <= len(name) <= 64
+                or not isinstance(region, dict) or set(region) != {'x', 'y', 'radius_m'}
+                or any(type(value) not in (int, float) or not math.isfinite(value) for value in region.values())
+                or not radius <= region['radius_m'] <= 50):
+            raise MapBundleError('each place needs a name and a bounded map-frame disk')
+        _check_disk_free(grid, region['x'], region['y'], radius, f'place {name}')
+    graph_sha256 = manifest.get('localization_graph_sha256')
+    if graph_sha256 is not None and (
+            not isinstance(graph_sha256, str) or len(graph_sha256) != 64
+            or set(graph_sha256) - set('0123456789abcdef')):
+        raise MapBundleError('localization_graph_sha256 must be a SHA-256 digest of the surveyed RTAB-Map database')
+    initial_pose = None
+    if 'initial_pose' in manifest:
+        raw_pose = manifest['initial_pose']
+        fields = ('x', 'y', 'yaw', 'position_variance_m2', 'yaw_variance_rad2')
+        if not isinstance(raw_pose, dict) or set(raw_pose) != set(fields) or any(
+            type(raw_pose[name]) not in (int, float) for name in fields
+        ):
+            raise MapBundleError('initial_pose requires x, y, yaw, position_variance_m2 and yaw_variance_rad2')
+        initial_pose = InitialPose(*(_finite_float(raw_pose[name], f'initial_pose.{name}', positive=index >= 3)
+                                     for index, name in enumerate(fields)))
+        if abs(initial_pose.yaw) > math.pi:
+            raise MapBundleError('initial_pose.yaw must be in [-pi, pi] radians')
+        _check_disk_free(grid, initial_pose.x, initial_pose.y, radius, 'AMCL initial pose')
     for level, points in graph_points.items():
         for index, point in enumerate(points):
             _check_disk_free(grid, *point, radius, f"vertex {index} on {level}")
@@ -551,4 +591,7 @@ def validate_map_bundle(path: str | Path, require_approved: bool = True) -> Vali
         navigation_graph=navigation_graph,
         fleet_config=fleet_config,
         footprint_radius=radius,
+        initial_pose=initial_pose,
+        places=places,
+        localization_graph_sha256=graph_sha256,
     )

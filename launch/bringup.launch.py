@@ -23,12 +23,14 @@ from launch_ros.substitutions import FindPackageShare
 from nav2_common.launch import RewrittenYaml
 
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS
+from lekiwi_rmf.deployment_contract import admit_managed_bringup
 from lekiwi_rmf.geometry import polygon
 from lekiwi_rmf.launch_gates import gated
 from lekiwi_rmf.launch_validation import (
     CHOICES, LD06_SERIAL_PORT, PROFILES, launch_topology, permission_timeout, validate_context)
 from lekiwi_rmf.motion_guards import load_base_speed_limits, load_base_test_profile
 from lekiwi_rmf.odometry import BASE_XY_SCALE, BASE_YAW_SCALE
+from lekiwi_rmf.rmf_navigation import RECEIPTS_PORT
 
 # The fleet adapter must read this robot's map->base_footprint TF and Nav2
 # actions. Those live on the primary ROS graph (domain 0); another domain
@@ -227,10 +229,14 @@ def _stack(context):
         Node(package="rmf_traffic_ros2", executable="rmf_traffic_schedule", name="rmf_traffic_schedule_primary", additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen"),
         Node(package="rmf_traffic_ros2", executable="rmf_traffic_blockade", additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen"),
         Node(package="rmf_task_ros2", executable="rmf_task_dispatcher", parameters=[{"bidding_time_window": 2.0}], additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen"),
+        Node(package="lekiwi_rmf", executable="rmf_task_receipts", name="rmf_task_receipts",
+             parameters=[{"fleet_config": selected_fleet_config}],
+             additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen"),
         *gated(rmf_owner_guard, "RMF ownership", [Node(
             package="free_fleet_adapter", executable="fleet_adapter.py",
             arguments=["-c", selected_fleet_config, "-n", selected_nav_graph,
-                       "--zenoh-config", config("zenoh_fleet_client.json5")],
+                       "--zenoh-config", config("zenoh_fleet_client.json5"),
+                       "--server_uri", f"ws://127.0.0.1:{RECEIPTS_PORT}"],
             additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen",
         )]),
     ]
@@ -238,7 +244,7 @@ def _stack(context):
         *([ExecuteProcess(
             cmd=[
                 "ros2", "topic", "pub", "--once", "/initialpose", "geometry_msgs/msg/PoseWithCovarianceStamped",
-                "{header: {frame_id: map}, pose: {pose: {position: {x: -4.0, y: -2.5}, orientation: {w: 1.0}}, covariance: [0.25, 0, 0, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.07]}}",
+                LaunchConfiguration('selected_initial_pose'),
             ],
         )] if topology.amcl else []),
         *_include(nav2_launch("navigation_launch.py"), params_file=params_file, use_sim_time=use_sim_time,
@@ -376,10 +382,15 @@ def _stack(context):
                         {"use_sim_time": sim,
                          # RMF owns base motion when it runs; TaskApi delegates navigate to it.
                          "base_authority": "rmf" if topology.start_rmf else "gateway",
+                         **({"rmf_fleet_config": selected_fleet_config, "nav_graph_file": selected_nav_graph}
+                            if topology.start_rmf else {}),
+                         "allow_unreserved_skill_base": flag("skill_acquisition"),
                          # The footprint Nav2 runs and the claw calibration MoveIt applies (none in simulation).
                          "navigation_params_file": params_file,
                          "arm_calibration_file": "" if sim else arm_calibration_file,
-                          "map_bundle": LaunchConfiguration('map_bundle') if topology.static_map or LaunchConfiguration('localization').perform(context) == 'amcl' else '',
+                         "map_bundle": (LaunchConfiguration('map_bundle') if topology.amcl or
+                                        LaunchConfiguration('selected_localization_graph', default='').perform(context)
+                                        else ''),
                           "allow_exploration": topology.visual_slam and not (topology.static_map or topology.start_rmf)}],
             output="screen", respawn=True, respawn_delay=2.0,
         ),
@@ -400,7 +411,7 @@ def _stack(context):
             package="lekiwi_rmf", executable="skill_runner", name="skill_runner",
             parameters=[config("skill_runner.yaml"),
                         *([config("skill_acquisition.yaml")] if flag("skill_acquisition") else []),
-                        {"use_sim_time": sim}],
+                        {"use_sim_time": sim, **({"base_odometry_topic": "/odom"} if sim else {})}],
             output="screen", respawn=True, respawn_delay=2.0,
         ),
         Node(
@@ -429,8 +440,8 @@ def _stack(context):
         ])
     # Simulation keeps its scripted scene: the tracked perception deployment is a
     # real-camera operating point, and starting it there would only call the GPU provider.
-    actions.extend(_include(launch_file("object_perception.launch.py"),
-        flag("start_object_perception") and not sim, use_sim_time=use_sim_time))
+    observations = flag("start_object_perception") and not sim
+    actions.extend(_include(launch_file("object_perception.launch.py"), observations, use_sim_time=use_sim_time))
     actions.extend([
         *_include(launch_file("slam.launch.py"), topology.visual_slam, navigation_params_file=params_file),
         *gated(
@@ -481,18 +492,36 @@ def _stack(context):
                 output="screen",
             ),
         ])
+    admit_managed_bringup(
+        topology, observations=observations,
+        required_cameras=camera_requirements() if observations else [],
+        rtabmap_database=LaunchConfiguration('rtabmap_database').perform(context),
+        map_bundle=LaunchConfiguration('map_bundle').perform(context) if topology.static_map or topology.amcl else '',
+    )
     return actions
+
+
+def camera_requirements():
+    from lekiwi_rmf.object_cameras import camera_bindings
+
+    config = Path(get_package_share_directory("lekiwi_rmf")) / "config"
+    perception = yaml.safe_load((config / 'object_perception_deployment.yaml').read_text())
+    if (not isinstance(perception, dict)
+            or set(perception) != {'start', 'cameras', 'required_cameras', 'default_query'}
+            or type(perception['start']) is not bool or not isinstance(perception['cameras'], list)):
+        raise ValueError('invalid tracked object perception deployment settings')
+    camera_bindings(perception['cameras'])
+    required = perception['required_cameras']
+    if (not isinstance(required, list) or any(not isinstance(name, str) for name in required)
+            or len(set(required)) != len(required) or not set(required) <= set(perception['cameras'])):
+        raise ValueError('required cameras must be distinct configured perception cameras')
+    return required
 
 
 def generate_launch_description():
     package = FindPackageShare("lekiwi_rmf")
     config = Path(get_package_share_directory("lekiwi_rmf")) / "config"
     perception = yaml.safe_load((config / 'object_perception_deployment.yaml').read_text())
-    if (not isinstance(perception, dict) or set(perception) != {'start', 'cameras', 'default_query'}
-            or type(perception['start']) is not bool or not isinstance(perception['cameras'], list)):
-        raise ValueError('invalid tracked object perception deployment settings')
-    from lekiwi_rmf.object_cameras import camera_bindings
-    camera_bindings(perception['cameras'])
     test_linear, test_angular = load_base_speed_limits(config / "nav2_params.yaml")
     # robot_explorer's tracked quota is the default for the overridable arguments.
     mapping_quota = yaml.safe_load((config / "exploration.yaml").read_text())["robot_explorer"]["ros__parameters"]

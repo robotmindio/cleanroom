@@ -2,6 +2,7 @@
 
 import json
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -11,6 +12,7 @@ import pytest
 import yaml
 
 from lekiwi_rmf import robot_data
+from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.object_observations import ObservationStore, observation
 from lekiwi_rmf.robot_data import CLASSES, SUPPORTED_VERSIONS, audit, backup, load_policy, read_backup, restore, store_paths, verify
@@ -41,7 +43,8 @@ def populated(home, domain=0, sim=False):
         documents.append(document)
     store.close()
     SpatialStore(paths['spatial_memory'], site_ref='home', observer_ref='lekiwi').close()
-    paths['arm_calibration'].write_text('{"arm": {}}')
+    paths['arm_calibration'].write_text(json.dumps({'zero_positions': dict.fromkeys(ARM_JOINTS, 0),
+                                                    'directions': dict.fromkeys(ARM_JOINTS, 1)}))
     models = home / '.ros/lekiwi/models/yolox'
     models.mkdir(parents=True)
     (models / 'weights.onnx').write_bytes(b'weights')
@@ -157,7 +160,7 @@ def test_restore_marks_closed_observations_without_rewriting_the_source(tmp_path
         assert (sequence, identity, stored_at, evidence) == before
         assert json.loads(document) == original
         assert size == len(document.encode()) + len(evidence)
-        assert database.execute('SELECT epoch FROM metadata').fetchone() == epoch
+        assert database.execute('SELECT epoch FROM metadata').fetchone() != epoch
     with closing(sqlite3.connect(snapshot / 'observations.sqlite3')) as database:
         assert database.execute('SELECT document FROM observations WHERE id=?',
                                 (original['id'],)).fetchone() == (raw,)
@@ -309,13 +312,18 @@ def test_restore_holds_owner_locks_through_verification(tmp_path, monkeypatch):
     home = tmp_path / 'robot'
     paths, _ = populated(home)
     backup(home, tmp_path / 'backup')
-    original = robot_data.verify
+    original = robot_data._verify_paths
+    checks = []
+
     def check(*args, **kwargs):
         with pytest.raises(BlockingIOError):
             TaskJournal(paths['task_journal'])
+        checks.append(True)
         return original(*args, **kwargs)
-    monkeypatch.setattr(robot_data, 'verify', check)
+
+    monkeypatch.setattr(robot_data, '_verify_paths', check)
     assert restore(tmp_path / 'backup', home)['verification']['healthy']
+    assert checks
     TaskJournal(paths['task_journal']).close()
 
 
@@ -386,9 +394,182 @@ def test_restored_schema_versions_are_judged_as_their_owner_would(tmp_path, name
         database = sqlite3.connect(path)
         database.execute(f'PRAGMA user_version={version}')
         database.close()
-        assert verify(home)[name]['schema_supported'] is supported and verify(home)['healthy'] is supported
+        report = verify(home, required=(name,))
+        assert report[name]['schema_supported'] is supported and report['healthy'] is supported
         if supported:
             owner(path).close()
         else:
             with pytest.raises((RuntimeError, ValueError), match='unsupported'):
                 owner(path)
+
+
+def test_verify_rejects_missing_stores_layout_and_unreadable_observation_queries(tmp_path):
+    assert not verify(tmp_path / 'empty')['healthy']
+    paths, _ = populated(tmp_path)
+    with closing(sqlite3.connect(paths['spatial_memory'])) as database, database:
+        database.execute('DROP TABLE poses')
+    with closing(sqlite3.connect(paths['observations'])) as database, database:
+        database.execute("""UPDATE observations SET document=json_set(document, '$.vocabulary',
+                         'open', '$.query', json('{}'))""")
+    report = verify(tmp_path)
+    assert not report['healthy']
+    assert 'required columns, tables or indexes' in report['spatial_memory']['integrity']
+    assert 'invalid document' in report['observations']['integrity']
+    assert report['visual_evidence'] == 'unverified'
+    backup(tmp_path, tmp_path / 'backup')
+    with pytest.raises(ValueError, match='backup stores failed verification'):
+        restore(tmp_path / 'backup', tmp_path / 'target')
+
+
+@pytest.mark.parametrize('owner,name', [(TaskJournal, 'task_journal'), (ObservationStore, 'observations'),
+                                       (SpatialStore, 'spatial_memory')])
+def test_backup_acquires_every_writer_lock_before_snapshotting(tmp_path, owner, name):
+    paths, _ = populated(tmp_path)
+    options = {'site_ref': 'home', 'observer_ref': 'lekiwi'} if owner is SpatialStore else {}
+    with closing(owner(paths[name], **options)):
+        with pytest.raises(RuntimeError, match='open by its node'):
+            backup(tmp_path, tmp_path / 'backup')
+        assert not (tmp_path / 'backup').exists()
+
+
+def test_restore_rejects_an_observation_snapshot_behind_its_spatial_cursor(tmp_path):
+    paths, _ = populated(tmp_path)
+    with closing(sqlite3.connect(paths['observations'])) as database:
+        epoch = database.execute('SELECT epoch FROM metadata').fetchone()[0]
+    with closing(sqlite3.connect(paths['spatial_memory'])) as database, database:
+        database.execute('INSERT INTO object_cursor VALUES (?,?,?)', (epoch, 3, 0))
+    archive = tmp_path / 'backup'
+    backup(tmp_path, archive)
+    with pytest.raises(ValueError, match='cursor is ahead'):
+        restore(archive, tmp_path / 'target')
+
+
+def test_restoring_an_older_snapshot_rotates_public_and_spatial_cursors(tmp_path):
+    paths, _ = populated(tmp_path)
+    with closing(ObservationStore(paths['observations'])) as observations:
+        before = observations.epoch
+    with closing(sqlite3.connect(paths['spatial_memory'])) as database, database:
+        database.execute('INSERT INTO object_cursor VALUES (?,?,?)', (before, 2, 0))
+    archive = tmp_path / 'backup'
+    backup(tmp_path, archive)
+    with closing(ObservationStore(paths['observations'])) as observations:
+        document, jpeg = observation(*capture(stamp=3), MODEL_SHA256, 'front', profile=PROFILE, quality_limits=QUALITY)
+        assert observations.put(document, jpeg) == 3
+    restore(archive, tmp_path)
+    with closing(ObservationStore(paths['observations'])) as observations:
+        assert observations.epoch != before
+        with pytest.raises(ValueError, match='epoch changed'):
+            observations.query(json.dumps({'epoch': before, 'after_sequence': 3}))
+        epoch = observations.epoch
+    with closing(sqlite3.connect(paths['spatial_memory'])) as database:
+        assert database.execute('SELECT epoch, sequence FROM object_cursor').fetchone() == (epoch, 2)
+
+
+def test_a_failed_replacement_recovers_the_entire_generation(tmp_path, monkeypatch):
+    paths, _ = populated(tmp_path)
+    archive = tmp_path / 'backup'
+    backup(tmp_path, archive)
+    paths['arm_calibration'].write_text('{"arm": {"fixture": "after-backup"}}')
+    before = {name: path.read_bytes() for name, path in paths.items()}
+    replace = robot_data.os.replace
+
+    def interrupt(source, target):
+        if target == paths['observations'] and '.restoring-' in str(source):
+            raise OSError('interrupted replacement')
+        return replace(source, target)
+
+    monkeypatch.setattr(robot_data.os, 'replace', interrupt)
+    with pytest.raises(OSError, match='interrupted replacement'):
+        restore(archive, tmp_path)
+    assert {name: path.read_bytes() for name, path in paths.items()} == before
+    assert not robot_data.recover(tmp_path)['recovered']
+
+
+def test_interrupted_recovery_fences_owners_until_the_old_generation_is_recovered(tmp_path, monkeypatch):
+    paths, _ = populated(tmp_path)
+    archive = tmp_path / 'backup'
+    backup(tmp_path, archive)
+    stamp = 'interrupted'
+    original = paths['arm_calibration'].read_text()
+    paths['arm_calibration'].write_text(f'{original}\n')
+    replace = robot_data.os.replace
+
+    def interrupt(source, target):
+        if ((target == paths['observations'] and '.restoring-' in str(source))
+                or '.recovering' in str(source)):
+            raise OSError('process stopped during activation')
+        return replace(source, target)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(robot_data.os, 'replace', interrupt)
+        with pytest.raises(OSError, match='process stopped during activation'):
+            restore(archive, tmp_path, stamp=stamp)
+    assert paths['arm_calibration'].read_text() == original
+    with pytest.raises(RuntimeError, match='interrupted restore'):
+        ObservationStore(paths['observations'])
+    with pytest.raises(RuntimeError, match='interrupted restore'):
+        SpatialStore(paths['spatial_memory'], site_ref='home', observer_ref='lekiwi')
+    assert robot_data.recover(tmp_path) == {'recovered': True, 'activated': False}
+    assert paths['arm_calibration'].read_text() == f'{original}\n'
+    ObservationStore(paths['observations']).close()
+
+
+def test_opening_data_for_an_exact_release_requires_its_qualified_reader(tmp_path, monkeypatch):
+    paths, _ = populated(tmp_path)
+    with pytest.raises(RuntimeError, match='settle nonterminal robot tasks'):
+        robot_data.require_settled(tmp_path)
+    with closing(TaskJournal(paths['task_journal'])) as journal:
+        journal.update('task-1', 'canceled', 'confirmed stop', {'stopped': True})
+    robot_data.require_settled(tmp_path)
+    archive = tmp_path / 'backup'
+    release = 'b' * 40
+    backup(tmp_path, archive, revision=release)
+    sealed = tmp_path / 'sealed'
+    sealed.mkdir()
+    with pytest.raises(ValueError, match='does not belong'):
+        restore(archive, tmp_path, release='a' * 40, release_path=sealed)
+    before = paths['task_journal'].read_bytes()
+    checked = []
+
+    def qualify(staged, path, revision):
+        assert path == sealed and revision == release
+        assert set(staged) == set(paths)
+        checked.append(True)
+        if len(checked) == 1:
+            raise ValueError('opening reader refused')
+
+    monkeypatch.setattr(robot_data, '_qualify_rollback', qualify)
+    with pytest.raises(ValueError, match='opening reader refused'):
+        restore(archive, tmp_path, release=release, release_path=sealed)
+    assert paths['task_journal'].read_bytes() == before
+    assert restore(archive, tmp_path, release=release, release_path=sealed)['verification']['healthy']
+
+
+def test_rehearsal_retains_distinct_generations_within_one_clock_second(tmp_path, monkeypatch):
+    paths, _ = populated(tmp_path)
+    with closing(TaskJournal(paths['task_journal'])) as journal:
+        journal.update('task-1', 'canceled', 'confirmed stop')
+    revision = 'b' * 40
+    archive = tmp_path / 'backup'
+    backup(tmp_path, archive, revision=revision)
+    before = (archive / 'manifest.json').read_bytes()
+    sealed = tmp_path / 'sealed'
+    sealed.mkdir()
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 26, tzinfo=timezone.utc).astimezone(tz)
+
+    checked = []
+
+    def qualify(staged, path, original):
+        assert set(staged) == set(paths)
+        checked.append((path, original))
+
+    monkeypatch.setattr(robot_data.datetime, 'datetime', FixedClock)
+    monkeypatch.setattr(robot_data, '_qualify_rollback', qualify)
+    result = robot_data.rehearse(archive, sealed, revision)
+    assert all(result[stage]['healthy'] for stage in ('opening', 'candidate', 'rollback'))
+    assert checked == [(sealed, revision), (sealed, revision)]
+    assert (archive / 'manifest.json').read_bytes() == before

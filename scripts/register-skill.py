@@ -33,7 +33,7 @@ import sys
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from lekiwi_rmf.qualification import load_suites, save_suites, store_report  # noqa: E402
+from lekiwi_rmf.qualification import canonical_sha256, load_suites, save_suites, store_report  # noqa: E402
 from lekiwi_rmf.skills import SKILL_ID, TASK_CONDITIONED_POLICIES, artifact_digest, load_registry  # noqa: E402
 
 REGISTRY = Path(__file__).resolve().parents[1] / 'config/robot_skills.yaml'
@@ -176,6 +176,89 @@ def register(args):
             'artifact': str(target), 'artifact_sha256': artifact}
 
 
+def verify_retained_reports(reports):
+    """Re-read the collector's judgments and pin receipts on this robot."""
+    import math
+    from statistics import NormalDist
+
+    import rclpy
+    from rclpy.node import Node
+
+    from lekiwi_rmf.srv import QueryObservations
+
+    rclpy.init()
+    node = None
+    try:
+        node = Node('skill_registration_verifier')
+        client = node.create_client(QueryObservations, '/robot/observations/query')
+        if not client.wait_for_service(timeout_sec=5.0):
+            raise RegistrationError('the native observation store must be online to promote a skill')
+        seen = set()
+        for _, report in reports:
+            protocol = report['protocol']
+            predicate = protocol['success']
+            trials = report['trials']
+            if (predicate != report['success_predicate'] or not 1 <= len(trials) <= 1000
+                    or len(trials) != protocol['trials']
+                    or [trial['trial'] for trial in trials] != list(range(1, len(trials) + 1))):
+                raise RegistrationError('report disagrees with its frozen trial protocol')
+            successes = 0
+            for trial in trials:
+                runner = trial.get('runner') or {}
+                if runner and runner.get('stop_confirmed') is not True:
+                    raise RegistrationError('a trial has unconfirmed motion stop')
+                if trial['verdict'] != 'success':
+                    continue
+                executed = runner.get('result') or {}
+                if any(executed.get(name) != report[name] for name in ('skill_id', 'version', 'artifact_sha256')):
+                    raise RegistrationError('a claimed trial ran another implementation')
+                phases = {}
+                for phase in ('before', 'after'):
+                    claimed = trial[phase]
+                    ids = [fact['observation_id'] for fact in claimed]
+                    if not predicate['min_observations'] <= len(ids) <= 20:
+                        raise RegistrationError('too few or too many captures in a claimed success')
+                    request_id = f'{report["evaluation_id"]}-{trial["trial"]}-{phase}'
+                    future = client.call_async(QueryObservations.Request(request_json=json.dumps({
+                        'observation_ids': ids, 'limit': len(ids),
+                        'criterion': predicate, 'pin_request_id': request_id,
+                    })))
+                    rclpy.spin_until_future_complete(node, future, timeout_sec=3.0)
+                    if not future.done() or not future.result().success:
+                        raise RegistrationError('cannot read pinned qualification evidence')
+                    items = json.loads(future.result().response_json)['judgments']
+                    facts = {item['observation_id']: item for item in items}
+                    if len(items) != len(ids) or set(ids) != facts.keys():
+                        raise RegistrationError('qualification captures are unavailable or not pinned')
+                    for expected in claimed:
+                        actual = facts[expected['observation_id']]
+                        if (actual['capture_id'] in seen
+                                or any(actual[key] != expected[key]
+                                       for key in ('camera_id', 'evidence_sha256', 'satisfied'))):
+                            raise RegistrationError('qualification evidence differs from the report')
+                        seen.add(actual['capture_id'])
+                    phases[phase] = items
+                before, after = phases['before'], phases['after']
+                def stamp(item):
+                    return item['stamp']['sec'], item['stamp']['nanosec']
+                if (max(map(stamp, before)) >= min(map(stamp, after))
+                        or all(item['satisfied'] is True for item in before)
+                        or not all(item['satisfied'] is True for item in after)
+                        or len({item['evidence_sha256'] for item in before + after}) <= 1):
+                    raise RegistrationError('native captures do not show the claimed trial effect')
+                successes += 1
+            z = NormalDist().inv_cdf((1 + protocol['confidence']) / 2)
+            n = len(trials)
+            rate = successes / n
+            lower = (rate + z*z/(2*n) - z * math.sqrt(rate*(1-rate)/n + z*z/(4*n*n))) / (1 + z*z/n)
+            if lower < protocol['required_lower_bound'] or n < protocol['min_trials']:
+                raise RegistrationError('native evidence does not pass the qualification threshold')
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
+
+
 def promote(args):
     reports = [(path, json.loads(path.read_text())) for path in args.promote]
     header, document = read_registry(args.registry)
@@ -191,6 +274,8 @@ def promote(args):
         if (report.get('skill_id'), report.get('version')) != (args.skill_id, entry['version']):
             raise RegistrationError(f'the report evaluated {report.get("skill_id")} version {report.get("version")}, '
                                     f'not the registered version {entry["version"]}')
+        if canonical_sha256(report['protocol']) != report.get('protocol_sha256'):
+            raise RegistrationError('the frozen qualification protocol has changed')
         if report.get('artifact_sha256') != entry['artifact_sha256']:
             raise RegistrationError('the report evaluated a different checkpoint than the registered entry')
     if installed_digest(skill.checkpoint) != entry['artifact_sha256']:
@@ -202,6 +287,7 @@ def promote(args):
     if missing:
         raise RegistrationError(f'version {entry["version"]} has not passed the stored suites {missing}; '
                                 'run scripts/evaluate-skill.py --suite NAME for each')
+    verify_retained_reports(reports)
     known = {suite['protocol_sha256'] for suite in stored}
     updated = [{**suite, 'qualified_version': entry['version'],
                 'report_sha256': store_report(by_protocol[suite['protocol_sha256']], args.store)} for suite in stored]
@@ -230,6 +316,7 @@ def promote(args):
     os.replace(staged, args.registry)
     first = reports[0][1]
     return {'skill_id': args.skill_id, 'version': entry['version'], 'status': 'qualified',
+            'artifact_sha256': skill.artifact_sha256,
             'suites': [suite['name'] for suite in updated], 'success_rate': first.get('success_rate'),
             'wilson_interval': first.get('wilson_interval')}
 

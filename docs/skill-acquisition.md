@@ -60,12 +60,12 @@ unless `--base-actions` exports a skill that drives the base too.
   The driver also reports the three base commands; an episode in which any of them
   is not zero is refused by the export unless `--base-actions` exports all nine.
   The registry entry then lists the base commands, `resources` includes `base`,
-  and the runner streams them on `/cmd_vel_manual` while the matching arm chunk
+  and the runner streams them on `/cmd_vel_skill` while the matching arm chunk
   runs: the mux, the base-motion lease and the collision monitor apply unchanged,
   and the driver still clamps to the tracked speed limits. The runner publishes
   zero and holds it past the mux's manual timeout whenever the chunk ends, is
-  canceled or fails, and reports `base_stopped` beside `arm_stopped`. An
-  arm-only skill never touches the base.
+  canceled or fails. Fresh stationary wheel odometry confirms `base_stopped`
+  independently of `arm_stopped`. An arm-only skill never commands the base.
 - **Cameras**: `--cameras a,b` on the recorder and the export name identities of
   `config/object_cameras.yaml` (`front`, `wrist`, `astra_color`); each becomes
   `observation.images.<identity>`, and the runner subscribes to the same
@@ -205,17 +205,19 @@ scripts/sim-up.sh skill_acquisition:=true          # simulation
 scripts/workstation-up.sh skill_acquisition:=true  # split robot
 ```
 
-The runner reports `finished`, `failed` or `canceled` only after the arm controller
-reported the last chunk terminal. A cancel or a chunk that overruns cancels the
-arm goal and waits for that status; when the controller does not give it within
-5 s the run is `failed` with `arm_stopped: false` in `result_json`, meaning the
-arm may still be moving. A skill that commands the base reports `base_stopped`
-the same way: it is false when zero could not be published and held past the
-mux's manual timeout. The gateway treats either false as an unconfirmed stop. A
-chunk is cut to the steps that fit in what remains of `max_duration_sec`.
+The runner cancels an arm chunk on timeout or cancellation and waits for the arm
+controller to confirm a terminal result. A run without that confirmation is
+`failed` with `arm_stopped: false` in `result_json`. For base commands, the runner
+ends the stream and holds zero past the mux's manual timeout. It confirms
+`base_stopped` from fresh, stationary `/wheel/odometry` measurements or simulator
+odometry. A run stops issuing chunks on either unconfirmed stop and the runner
+refuses subsequent goals. The managed task retains its reservations when either
+field lacks positive proof. Each chunk is cut to the remaining `max_duration_sec`.
 
-`evaluate-skill.py` runs N trials through `/robot/skills/run`. The runner's
-outcome is recorded but never decides success. Success is a predicate over object
+`evaluate-skill.py` runs N trials through `/robot/skills/run`. Each trial requires
+both motion stops and the planned artifact identity before evaluation. An
+unconfirmed stop ends the evaluation before another reset or skill run.
+Success is a predicate over object
 observations (`/robot/observations/query`, so object perception must run): a
 label that is present (or, with `"present": false`, absent) with at least
 `min_score`, optionally from one `camera_id`, inside a normalized image `region`

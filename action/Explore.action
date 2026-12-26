@@ -13,6 +13,8 @@ string resume_task_id
 ---
 # Complete means no further accessible targets in the requested area.
 bool complete
+# True only when there is no live or unresolved child navigation goal.
+bool navigation_stopped
 string message
 uint32 visited_targets
 uint32 unreachable_targets

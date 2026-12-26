@@ -197,7 +197,7 @@ def test_the_query_service_resolves_concepts_and_refuses_recognizers_without_an_
         assert applied.success
         assert harness.detector._query.reportable == ('a cup', 'lata')
         only = harness.set_query([], concept_revisions=[concept['revision']], expected=applied.revision)
-        assert only.success and only.labels == []
+        assert only.success and only.labels == ['lata']
         assert harness.detector._query.reportable == ('lata',)
         assert harness.detector._query.prompt == 'a soda can. an aluminium can.'
         harness.detector._detector.supports_concepts = False
@@ -272,6 +272,8 @@ def test_a_stored_capture_replays_byte_exact_and_another_operating_point_is_a_ne
     assert replay(record, artifact, recognizer)['reproduced'] is False
     with pytest.raises(ValueError, match='byte-exact'):
         replay(record, artifact + b'\0', recognizer)
+    with pytest.raises(ValueError, match='vocabulary'):
+        replay({**record, 'vocabulary': None}, artifact, recognizer)
     assert replay({**record, 'evidence': {**record['evidence'], 'model_input': False}}, artifact, recognizer)['reproduced'] is None
 
 

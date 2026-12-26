@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-CAPABILITIES = ('navigate', 'explore', 'search', 'skill', 'reach', 'gripper', 'capture')
+CAPABILITIES = ('navigate', 'explore', 'search', 'skill', 'reach', 'gripper', 'arm_jog', 'capture')
 
 
 class AuthorityPolicy:
@@ -57,14 +57,17 @@ class AuthorityPolicy:
         because the policy is an explicit limit for the classes it names, not a
         registry every integration must be added to.
         """
+        owner_class = str(owner).split('/', 1)[0].split(':', 1)[0]
+        if capability == 'arm_jog' and owner_class != 'operator':
+            return False
         if not self._classes:
             return True
-        owner_class = str(owner).split('/', 1)[0].split(':', 1)[0]
         allowed = self._classes.get(owner_class)
         return True if allowed is None else capability in allowed
 
     def classes(self) -> dict[str, list[str]]:
-        return {name: sorted(allowed) for name, allowed in sorted(self._classes.items())}
+        return {name: sorted(capability for capability in allowed if self.allows(name, capability))
+                for name, allowed in sorted(self._classes.items())}
 
 
 __all__ = ['AuthorityPolicy', 'CAPABILITIES']

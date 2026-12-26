@@ -14,7 +14,9 @@
      "-n",
      "$(share lekiwi_rmf)/maps/nav_graph.yaml",
      "--zenoh-config",
-     "$(share lekiwi_rmf)/config/zenoh_fleet_client.json5"
+     "$(share lekiwi_rmf)/config/zenoh_fleet_client.json5",
+     "--server_uri",
+     "ws://127.0.0.1:18945"
     ],
     "env": {
      "ROS_DOMAIN_ID": "0"
@@ -74,7 +76,7 @@
      "--once",
      "/initialpose",
      "geometry_msgs/msg/PoseWithCovarianceStamped",
-     "{header: {frame_id: map}, pose: {pose: {position: {x: -4.0, y: -2.5}, orientation: {w: 1.0}}, covariance: [0.25, 0, 0, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.07]}}"
+     "{\"header\": {\"frame_id\": \"map\"}, \"pose\": {\"pose\": {\"position\": {\"x\": 0.25, \"y\": -0.5}, \"orientation\": {\"z\": 0.0, \"w\": 1.0}}, \"covariance\": [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.07]}}"
     ],
     "respawn": false,
     "respawn_delay": null
@@ -101,6 +103,23 @@
     "parameters": {
      "fleet_config": "$(share lekiwi_rmf)/config/fleet_config.yaml",
      "settle_seconds": 1.0
+    },
+    "remappings": [],
+    "respawn": false,
+    "respawn_delay": null,
+    "ros_arguments": []
+   },
+   {
+    "arguments": [],
+    "env": {
+     "ROS_DOMAIN_ID": "0"
+    },
+    "name": "rmf_task_receipts",
+    "namespace": "",
+    "node": "lekiwi_rmf/rmf_task_receipts",
+    "output": "screen",
+    "parameters": {
+     "fleet_config": "$(share lekiwi_rmf)/config/fleet_config.yaml"
     },
     "remappings": [],
     "respawn": false,
@@ -436,17 +455,22 @@
   "node": "lekiwi_rmf/robot_tasks",
   "output": "screen",
   "parameters": {
+   "allow_arm_jog": true,
    "allow_capture": true,
    "allow_exploration": false,
    "allow_gripper": true,
    "allow_navigation": true,
    "allow_reach": true,
    "allow_skills": true,
+   "allow_unreserved_skill_base": false,
    "arm_calibration_file": "$(env HOME)/.ros/lekiwi_arm_calibration.json",
    "base_authority": "rmf",
    "map_bundle": "$(share lekiwi_rmf)/maps/bundles/cleanroom-development.yaml",
+   "nav_graph_file": "$(share lekiwi_rmf)/maps/nav_graph.yaml",
    "navigation_params_file": "$(share lekiwi_rmf)/config/nav2_params.yaml",
+   "object_target_max_age_sec": 5.0,
    "object_target_max_sigma_ratio": 0.5,
+   "rmf_fleet_config": "$(share lekiwi_rmf)/config/fleet_config.yaml",
    "use_sim_time": false
   },
   "remappings": [],
@@ -499,7 +523,8 @@
   "output": "screen",
   "parameters": {
    "allow_experimental": false,
-   "base_command_topic": "/cmd_vel_manual",
+   "base_command_topic": "/cmd_vel_skill",
+   "base_odometry_topic": "/wheel/odometry",
    "base_stop_sec": 0.5,
    "max_observation_age_sec": 0.5,
    "use_sim_time": false

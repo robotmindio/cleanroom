@@ -270,7 +270,7 @@ velocity_smoother:
 
 # The driver consumes only /cmd_vel_safe. Navigation's standard launch path is
 # controller -> cmd_vel_nav -> smoother -> cmd_vel_smoothed. The repository mux
-# combines that with /cmd_vel_manual, validates both, then this monitor is the
+# selects the authorized input from Nav2, /cmd_vel_manual or /cmd_vel_skill, then this monitor is the
 # only producer of the driver's final command topic.
 collision_monitor:
   ros__parameters:

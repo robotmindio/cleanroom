@@ -28,8 +28,8 @@ shared saved calibration, including negative pitch.
 | `rtabmap_database` | file path | sim: `~/.ros/lekiwi_rtabmap_sim.db`; real: `~/.ros/lekiwi_rtabmap_floor_v2.db` | RTAB-Map map database |
 | `rtabmap_wm_nodes` | integer | `300` | Nodes kept in RTAB-Map working memory before older ones move to the database |
 | `rtabmap_mapping_max_bytes`, `rtabmap_mapping_max_seconds` | integers | `17179869184`, `14400` | Mapping-session quota; reaching either switches RTAB-Map to localization |
-| `static_map` | `true`, `false` | `false` | Serve the checked-in floor plan on `/map` and move RTAB-Map's own grid to `/rtabmap/map` |
-| `map_bundle` | YAML path | `maps/bundles/cleanroom-development.yaml` | Immutable map bundle used for the map, graph and fleet config when `amcl`, `static_map` or RMF is selected |
+| `static_map` | `true`, `false` | `false` | Serve an approved fixed occupancy grid. Under visual SLAM, RTAB-Map's grid is published on `/rtabmap/map`. Named places and regional Search require the bundle's `localization_graph_sha256` and `slam_mode:=localization` with the matching installed graph. |
+| `map_bundle` | YAML path | `maps/bundles/cleanroom-development.yaml` | Approved immutable map bundle for `amcl`, `static_map` or RMF. AMCL and RMF additionally require the site's measured `initial_pose` |
 | `publish_camera` | `true`, `false` | `true` | Enable the front-camera pipeline (local V4L2 or the remote relay) |
 | `publish_astra` | `true`, `false` | `true` | Start the Astra Pro driver on this machine in either wired profile. The split profile uses the device's `lekiwi-astra.service`. |
 | `hardware_config` | YAML path | `config/hardware.yaml` | Tracked hardware identities, including the required Astra serial when the Astra is launched |
@@ -45,7 +45,7 @@ shared saved calibration, including negative pitch.
 | `xy_velocity_scale` | float | `1.0` | Correction for reported and commanded translation |
 | `yaw_velocity_scale` | float | `0.976` | Correction for reported and commanded rotation |
 | `start_rmf` | `true`, `false` | `false` | Start Zenoh, RMF schedule, dispatcher, and fleet adapter; requires `localization:=amcl`, `slam_mode:=localization` and an approved `map_bundle` |
-| `start_telemetry` | `true`, `false` | `false` | Start the MQTT egress bridge (telemetry plus the TaskApi request/reply channel). Requires `telemetry_mqtt_host` and `telemetry_topic_prefix` |
+| `start_telemetry` | `true`, `false` | `false` | Start the MQTT egress bridge for telemetry and TaskApi request/reply. Requires `telemetry_mqtt_host` and `telemetry_topic_prefix`. A 10-second reply timeout leaves the request outcome unconfirmed. |
 | `telemetry_mqtt_host` | hostname/IP | `127.0.0.1` | MQTT broker the bridge connects to |
 | `telemetry_mqtt_port` | TCP port | `1883` | MQTT broker port |
 | `telemetry_topic_prefix` | topic path | empty | Per-robot prefix, e.g. `umh/v1/openfactory/site1/graphene/robot`; required when telemetry is enabled |

@@ -13,8 +13,7 @@
 #                 frames stream from there and relays in the bringup expand
 #                 them into the same canonical topics. The device-side LD06
 #                 service is relayed by default too.
-#   --no-start  : enable the stack but leave a stopped one stopped (deploy-split.sh
-#                 refreshes it between stopping and restarting the robot).
+#   --no-start  : enable the stack without starting or restarting its process.
 #
 # Re-run any time the split changes; both installers are idempotent. A running
 # stack is restarted only when its unit, drop-in or launch arguments changed.
@@ -191,9 +190,9 @@ log "Reloading systemd and enabling lekiwi-stack.service"
 as_root systemctl daemon-reload
 # Restart first: try-restart skips a stopped stack, which enable --now then starts
 # once, already with the new configuration. An unchanged running stack is left alone.
-# shellcheck disable=SC2119 # blocking on purpose: the stack must be up before enable --now
-restart_changed_units
 if [[ $START_STACK == true ]]; then
+  # shellcheck disable=SC2119 # blocking on purpose: the stack must be up before enable --now
+  restart_changed_units
   as_root systemctl enable --now lekiwi-stack.service
 else
   as_root systemctl enable lekiwi-stack.service

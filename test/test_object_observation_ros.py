@@ -5,12 +5,15 @@ import json
 import threading
 import time
 
+from cv_bridge import CvBridge
+from nav_msgs.msg import Odometry
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 import rclpy
 from sensor_msgs.msg import Image
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from vision_msgs.msg import Detection2DArray
 
@@ -49,6 +52,15 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
     images = peer.create_publisher(Image, '/robot/perception/astra_color/source_image', 1)
     detections = peer.create_publisher(Detection2DArray, '/robot/perception/astra_color/detections', 1)
     points = peer.create_publisher(PerceptionOperatingPoint, '/robot/perception/astra_color/operating_point', 1)
+    odom = peer.create_publisher(Odometry, '/wheel/odometry', 10)
+
+    def stationary():
+        message = Odometry()
+        message.header.stamp = peer.get_clock().now().to_msg()
+        message.pose.pose.orientation.w = 1.0
+        odom.publish(message)
+
+    peer.create_timer(0.04, stationary)
     query = peer.create_client(QueryObservations, '/robot/observations/query')
     evidence = peer.create_client(GetObservationEvidence, '/robot/observations/evidence')
     pin = peer.create_client(PinObservationEvidence, '/robot/observations/pin')
@@ -68,7 +80,16 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
     try:
         wait(lambda: query.service_is_ready() and images.get_subscription_count() == 1 and detections.get_subscription_count() == 1)
         assert not call(status, Trigger.Request()).success
+        time.sleep(0.36)  # Qualifying observations require a measured stationary window.
         image, found = capture(count=2)
+        bridge = CvBridge()
+        pixels = bridge.imgmsg_to_cv2(image, 'bgr8').copy()
+        # A textured, adequately lit margin retains the blue interiors of both detections.
+        pixels[:10, ::2] = 230
+        pixels[:10, 1::2] = 50
+        textured = bridge.cv2_to_imgmsg(pixels, 'bgr8')
+        textured.header = image.header
+        image = textured
         image.header.stamp = peer.get_clock().now().to_msg()
         found.header = image.header
         for item in found.detections:
@@ -83,6 +104,7 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
         result = json.loads(response.response_json)
         assert response.success and len(result['observations']) == 1
         record = result['observations'][0]
+        assert not record['input_quality']['flags']
         assert record['clock_domain'] == 'ros_system_time'
         assert record['ros_domain_id'] == context.get_domain_id()
         assert len(record['detections']) == 2 and record['position'] is None
@@ -99,7 +121,13 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
         receipt = call(query, QueryObservations.Request(request_json=json.dumps({
             'observation_ids': [record['id']], 'pin_request_id': 'goal-ros-test'})))
         assert record['id'] in json.loads(receipt.response_json)['pins']
-        # The compound service reserves two captures and returns the exact bytes in one response.
+        collector._record_catalogues(String(data=json.dumps({
+            'schema': 1, 'cameras': {'astra_color': record['camera_sha256']},
+            'recognizers': [{'role': 'primary', 'model_sha256': MODEL_SHA256,
+                             'open_vocabulary': False, 'labels': ['cup'], 'profile': record['profile']}],
+        })))
+        # Supply a second exposure separated by the producer's confirmation interval.
+        time.sleep(0.3)
         image.header.stamp = peer.get_clock().now().to_msg()
         found.header = image.header
         for item in found.detections:
@@ -110,15 +138,18 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
         wait(lambda: len(json.loads(call(query, QueryObservations.Request(request_json='{}')).response_json)['observations']) == 2)
         prepared = call(prepare, PrepareObservationEvidence.Request(request_json=json.dumps({
             'request_id': 'goal-ros-preparation', 'camera_id': 'astra_color',
+            'camera_sha256': record['camera_sha256'], 'label': 'cup',
             'recognizers': [[MODEL_SHA256, record['profile']['revision']]],
-            'after': record['stamp']['sec'] - 1, 'max_age_sec': 2})))
+            'after': record['stamp']['sec'] - 1, 'max_age_sec': 2, 'confirmation_window_sec': 2})))
         assert prepared.success, prepared.detail
         bundle = json.loads(prepared.response_json)
+        assert bundle['schema'] == 2 and bundle['stream_ready']
         assert len(bundle['observations']) == len(bundle['pins']) == len(bundle['evidence']) == 2
         for item in bundle['observations']:
             proof = bundle['evidence'][item['id']]
             assert proof['sha256'] == item['evidence']['sha256']
-            assert len(base64.b64decode(proof['data_base64'], validate=True)) == item['evidence']['size']
+            assert set(proof) == {'mime_type', 'sha256', 'size'}
+            assert proof['size'] == item['evidence']['size']
         assert not call(query, QueryObservations.Request(request_json='{"limit":true}')).success
         assert not call(evidence, GetObservationEvidence.Request(observation_id='../secret')).success
         wait(lambda: not call(status, Trigger.Request()).success)

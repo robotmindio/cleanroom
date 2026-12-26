@@ -1,10 +1,9 @@
 """Bounded image observations; no goal state, object identity or metric claims."""
 
-import base64
-import fcntl
 import hashlib
 import json
 import math
+from collections import deque
 from pathlib import Path
 import sqlite3
 import threading
@@ -14,11 +13,18 @@ import uuid
 import cv2
 import numpy as np
 
-from lekiwi_rmf.coverage_search import normalize_label
+from lekiwi_rmf.observation_criterion import qualified_judgment, success_predicate
+from lekiwi_rmf.perception_query import capture_quality_usable, label_key, observation_query_labels, recognizer_pairs
+from lekiwi_rmf.store_lock import lock_store
 
 FILTERS = ('labels', 'since_unix_sec', 'until_unix_sec', 'camera_id', 'near')
 # Stored records one filtered query examines; `next_sequence` resumes where it stopped.
 FILTER_SCAN = 2000
+QUERY_DOCUMENT_BYTES = 60 * 1024
+
+
+class ObservationEpochChanged(ValueError):
+    """The requested cursor identifies a different observation store."""
 
 
 def query_filters(values):
@@ -32,7 +38,7 @@ def query_filters(values):
         if (not isinstance(labels, list) or not 1 <= len(labels) <= 20
                 or any(not isinstance(label, str) or not 1 <= len(label) <= 128 for label in labels)):
             raise ValueError('labels requires 1..20 labels of 1..128 characters')
-        result['labels'] = {normalize_label(label) for label in labels}
+        result['labels'] = {label_key(label) for label in labels}
     for name in ('since_unix_sec', 'until_unix_sec'):
         if name in values:
             if not number(values[name], 0, 1e12):
@@ -62,7 +68,7 @@ def matches(record, filters):
         return False
     if 'camera_id' in filters and record['camera_id'] != filters['camera_id']:
         return False
-    if 'labels' in filters and not any(normalize_label(item['label']) in filters['labels']
+    if 'labels' in filters and not any(label_key(item['label']) in filters['labels']
                                        for item in record['detections']):
         return False
     near = filters.get('near')
@@ -82,12 +88,15 @@ def query_parameters(text):
     except RecursionError as error:
         raise ValueError('query is nested too deeply') from error
     if (not isinstance(values, dict)
-            or set(values) - {'after_sequence', 'observation_ids', 'limit', 'epoch', 'pin_request_id', *FILTERS}):
+            or set(values) - {'after_sequence', 'observation_ids', 'limit', 'epoch', 'pin_request_id', 'latest', 'criterion', *FILTERS}):
         raise ValueError('unknown observation query fields')
     limit = values.get('limit', 20)
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('limit must be an integer in 1..100')
     ids = values.get('observation_ids')
+    latest = values.get('latest', False)
+    if type(latest) is not bool or (latest and ('after_sequence' in values or ids is not None)):
+        raise ValueError('latest requires a boolean and cannot be combined with a cursor or observation IDs')
     if ids is not None:
         if ('after_sequence' in values or not isinstance(ids, list) or not 1 <= len(ids) <= 100
                 or any(not valid_id(identifier) for identifier in ids)):
@@ -107,7 +116,12 @@ def query_parameters(text):
     filters = query_filters(values)
     if filters and ids is not None:
         raise ValueError('recall filters apply to cursor queries, not to observation_ids')
-    return cursor, ids, limit, epoch, filters
+    criterion = None
+    if 'criterion' in values:
+        if ids is None or len(ids) > 20 or len(set(ids)) != len(ids) or limit < len(ids):
+            raise ValueError('a criterion requires up to 20 distinct observation IDs within the query limit')
+        criterion = success_predicate(values['criterion'])
+    return cursor, ids, limit, epoch, filters, latest, request, criterion
 
 
 def valid_id(value):
@@ -343,6 +357,41 @@ def _serialized(method):
     return call
 
 
+OBSERVATION_SCHEMA = 1
+
+
+def initialize_observations(database):
+    """Install the records, identities and indexes owned by the observation store."""
+    database.execute('PRAGMA auto_vacuum=FULL')
+    with database:
+        database.execute('BEGIN')
+        database.execute('''CREATE TABLE IF NOT EXISTS observations (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+            stored_at REAL NOT NULL, document TEXT NOT NULL, evidence BLOB NOT NULL,
+            bytes INTEGER NOT NULL)''')
+        database.execute('CREATE INDEX IF NOT EXISTS observations_time ON observations(stored_at)')
+        database.execute('CREATE INDEX IF NOT EXISTS observations_size ON observations(bytes)')
+        database.execute('''CREATE TABLE IF NOT EXISTS pins (
+            request_id TEXT NOT NULL, observation_id TEXT NOT NULL, expires_at REAL NOT NULL,
+            PRIMARY KEY(request_id,observation_id))''')
+        database.execute('CREATE TABLE IF NOT EXISTS metadata (epoch TEXT NOT NULL)')
+        if database.execute('SELECT epoch FROM metadata').fetchone() is None:
+            database.execute('INSERT INTO metadata VALUES (?)', (uuid.uuid4().hex,))
+        # Highest sequence ever deleted; pinned survivors make MIN(sequence) unable to reveal gaps.
+        database.execute('CREATE TABLE IF NOT EXISTS evicted (sequence INTEGER NOT NULL)')
+        if database.execute('SELECT sequence FROM evicted').fetchone() is None:
+            database.execute('INSERT INTO evicted VALUES (0)')
+        database.execute(f'PRAGMA user_version={OBSERVATION_SCHEMA}')
+
+
+def observation_epoch(database):
+    rows = database.execute('SELECT epoch FROM metadata').fetchall()
+    if (len(rows) != 1 or not isinstance(rows[0][0], str) or len(rows[0][0]) != 32
+            or any(char not in '0123456789abcdef' for char in rows[0][0])):
+        raise ValueError('observation store needs one valid epoch')
+    return rows[0][0]
+
+
 class ObservationStore:
     """One SQLite transaction owns metadata and JPEG, including retention."""
 
@@ -361,36 +410,18 @@ class ObservationStore:
         self._max_age = max_age_sec
         path = Path(path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = Path(f'{path}.lock').open('a')
+        self._lock = lock_store(path)
         try:
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             path.touch(mode=0o600, exist_ok=True)
             path.chmod(0o600)
             self._db = sqlite3.connect(path, check_same_thread=False)
             self._db.row_factory = sqlite3.Row
             version = self._db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1):
-                raise ValueError('unsupported observation database version')
-            with self._db:
-                self._db.execute('PRAGMA auto_vacuum=FULL')
-                self._db.execute('''CREATE TABLE IF NOT EXISTS observations (
-                    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
-                    stored_at REAL NOT NULL, document TEXT NOT NULL, evidence BLOB NOT NULL,
-                    bytes INTEGER NOT NULL)''')
-                self._db.execute('CREATE INDEX IF NOT EXISTS observations_time ON observations(stored_at)')
-                self._db.execute('CREATE INDEX IF NOT EXISTS observations_size ON observations(bytes)')
-                self._db.execute('''CREATE TABLE IF NOT EXISTS pins (
-                    request_id TEXT NOT NULL, observation_id TEXT NOT NULL, expires_at REAL NOT NULL,
-                    PRIMARY KEY(request_id,observation_id))''')
-                self._db.execute('CREATE TABLE IF NOT EXISTS metadata (epoch TEXT NOT NULL)')
-                if self._db.execute('SELECT epoch FROM metadata').fetchone() is None:
-                    self._db.execute('INSERT INTO metadata VALUES (?)', (uuid.uuid4().hex,))
-                # Highest sequence ever deleted; pinned survivors make MIN(sequence) unable to reveal gaps.
-                self._db.execute('CREATE TABLE IF NOT EXISTS evicted (sequence INTEGER NOT NULL)')
-                if self._db.execute('SELECT sequence FROM evicted').fetchone() is None:
-                    self._db.execute('INSERT INTO evicted VALUES (0)')
-                self._db.execute('PRAGMA user_version=1')
-            self.epoch = self._db.execute('SELECT epoch FROM metadata').fetchone()[0]
+            if version == 0 and self._db.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone() is None:
+                initialize_observations(self._db)
+            elif version != OBSERVATION_SCHEMA:
+                raise ValueError('unsupported observation database version; prepare it through robot-data.py restore')
+            self.epoch = observation_epoch(self._db)
             page_size = self._db.execute('PRAGMA page_size').fetchone()[0]
             # Eviction counts payload bytes; page slack, indexes and pins need room above that quota.
             self._db.execute(f'PRAGMA max_page_count={max_bytes * 5 // 4 // page_size}')
@@ -453,77 +484,96 @@ class ObservationStore:
                 self._db.execute('INSERT INTO pins VALUES (?,?,?)', (request, identifier, now + self.retention_sec))
 
     @_serialized
-    def prepare(self, text, now=None):
-        """Reserve the newest two distinct captures and return their immutable proof in one call.
-
-        Selection narrows transport only; the caller still verifies the goal and every detection.
-        The reentrant store lock keeps selection, JPEG validation and pinning together.
-        """
+    def prepare(self, text, *, ready_cameras, closed_labels, now=None):
+        """Reserve a fresh, distinct pair for the requested evidence instrument."""
         if len(text.encode()) > 4096:
             raise ValueError('preparation request exceeds 4096 bytes')
         try:
             values = json.loads(text)
         except RecursionError as error:
             raise ValueError('preparation request is nested too deeply') from error
-        fields = {'request_id', 'camera_id', 'recognizers', 'after', 'max_age_sec'}
-        if not isinstance(values, dict) or set(values) - {'evidence_format'} != fields:
+        fields = {'request_id', 'camera_id', 'camera_sha256', 'label', 'recognizers', 'after',
+                  'max_age_sec', 'confirmation_window_sec'}
+        if not isinstance(values, dict) or set(values) != fields:
             raise ValueError('invalid preparation request fields')
-        evidence_format = values.get('evidence_format', 'jpeg')
-        if evidence_format not in ('jpeg', 'native_sha256_v1'):
-            raise ValueError('invalid preparation evidence format')
-        prefix, camera, recognizers = values['request_id'], values['camera_id'], values['recognizers']
+        prefix, camera, binding, label = (values[name] for name in ('request_id', 'camera_id', 'camera_sha256', 'label'))
         if (not isinstance(prefix, str) or not 1 <= len(prefix) <= 63
                 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_' for c in prefix)
                 or not isinstance(camera, str) or not 1 <= len(camera) <= 128
-                or not isinstance(recognizers, list) or not 1 <= len(recognizers) <= 17
-                or any(not isinstance(r, list) or len(r) != 2 or not valid_id(r[0])
-                       or (r[1] != '' and not valid_id(r[1])) for r in recognizers)):
+                or not valid_id(binding) or not isinstance(label, str) or not 1 <= len(label) <= 128
+                or label_key(label) != label):
             raise ValueError('invalid preparation identity')
-        after, age = values['after'], values['max_age_sec']
-        if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (after, age))
-                or after < 0 or not 0 < age <= self._max_age):
+        admitted = recognizer_pairs(values['recognizers'])
+        after, age, window = (values[name] for name in ('after', 'max_age_sec', 'confirmation_window_sec'))
+        if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (after, age, window))
+                or after < 0 or not 0 < age <= self._max_age or not 0.25 <= window <= 2):
             raise ValueError('invalid preparation capture window')
+        ready = ready_cameras.get(camera) == binding
+        empty = {'schema': 2, 'epoch': self.epoch, 'observations': [], 'pins': {}, 'evidence': {},
+                 'stream_ready': ready}
+        if not ready:
+            return empty
+
         now = time.time() if now is None else now
-        admitted = {tuple(r) for r in recognizers}
-        selected, captures = [], set()
-        for row in self._db.execute('SELECT document FROM observations ORDER BY sequence DESC LIMIT 100'):
+        lower = max(after, now - age)
+        pending, captures, selected = deque(), set(), []
+        rows = self._db.execute("""SELECT document FROM observations
+            WHERE stored_at >= ? AND json_extract(document, '$.camera_id') = ?
+                AND json_extract(document, '$.camera_sha256') = ?
+            ORDER BY json_extract(document, '$.stamp.sec') DESC,
+                json_extract(document, '$.stamp.nanosec') DESC, sequence DESC""", (lower, camera, binding))
+        for row in rows:
             record = json.loads(row[0])
             stamp = record['stamp']['sec'] + record['stamp']['nanosec'] / 1e9
-            identity = (record['model_sha256'], (record.get('profile') or {}).get('revision', ''))
-            if (record['camera_id'] != camera or identity not in admitted
-                    or record.get('clock_domain') != 'ros_system_time'
-                    or not after <= stamp <= now or now - stamp > age
+            identity = (record['model_sha256'], (record.get('profile') or {}).get('revision'))
+            if (identity not in admitted or record.get('clock_domain') != 'ros_system_time'
+                    or not lower <= stamp <= now or not capture_quality_usable(record)
                     or record['capture_id'] in captures):
                 continue
+            labels = observation_query_labels(record)
+            if label not in (closed_labels.get(identity, ()) if labels is None else labels):
+                continue
+            if record.get('stationary') is not True:
+                continue
+            size = len(row[0].encode())
+            if size > QUERY_DOCUMENT_BYTES:
+                continue
             captures.add(record['capture_id'])
-            selected.append(record)
-        selected.sort(key=lambda r: (r['stamp']['sec'], r['stamp']['nanosec']))
-        ids = [r['id'] for r in selected[-2:]]
-        representation = {'evidence_format': evidence_format} if evidence_format != 'jpeg' else {}
-        if len(ids) != 2:
-            return {'schema': 1, 'epoch': self.epoch, 'observations': [], 'pins': {}, 'evidence': {}, **representation}
+            current = record['id'], size, record['evidence']['size']
+            # Rows are descending by exposure. Keep an eligible older frame
+            # rather than pinning consecutive frames the verifier cannot pair.
+            while pending and pending[0][0] - stamp > window:
+                pending.popleft()
+            later = next((candidate for date, candidate in pending
+                          if date - stamp >= 0.25 and candidate[1] + size <= QUERY_DOCUMENT_BYTES), None)
+            if later is not None:
+                selected = [current, later]
+                break
+            pending.append((stamp, current))
+        rows.close()
+        if not selected:
+            return empty
         images = {}
-        for identifier in ids:
-            # evidence() reads the immutable bytes and recomputes their SHA-256 in either representation.
+        for identifier, _, byte_count in selected:
             data, digest = self.evidence(identifier, now=now)
-            proof = {'mime_type': 'image/jpeg', 'sha256': digest}
-            if evidence_format == 'native_sha256_v1':
-                proof.update(size=len(data), verification=evidence_format)
-            else:
-                proof['data_base64'] = base64.b64encode(data).decode('ascii')
-            images[identifier] = proof
-        digest = hashlib.sha256(json.dumps(sorted(ids), separators=(',', ':')).encode()).hexdigest()
+            if len(data) != byte_count:
+                raise ValueError('stored evidence size does not match the observation')
+            images[identifier] = {'mime_type': 'image/jpeg', 'sha256': digest, 'size': len(data)}
+        digest = hashlib.sha256(json.dumps(sorted(images), separators=(',', ':')).encode()).hexdigest()
         request = f'{prefix}-{digest}'
-        self.pin(json.dumps({'request_id': request, 'observation_ids': ids}), now=now)
-        result = self.query(json.dumps({'observation_ids': ids, 'pin_request_id': request}), now=now)
-        result.update(request_id=request, evidence=images, **representation)
+        self.pin(json.dumps({'request_id': request, 'observation_ids': list(images)}), now=now)
+        result = self.query(json.dumps({'observation_ids': list(images), 'pin_request_id': request}), now=now)
+        result.update(schema=2, request_id=request, evidence=images, stream_ready=ready)
         return result
 
     @_serialized
     def put(self, document, evidence, now=None):
         now = time.time() if now is None else now
         text = json.dumps(document, allow_nan=False, sort_keys=True)
-        size = len(text.encode()) + len(evidence)
+        metadata_size = len(text.encode())
+        if metadata_size > QUERY_DOCUMENT_BYTES:
+            raise ValueError('observation metadata exceeds the query page budget')
+        size = metadata_size + len(evidence)
         if size > self.max_bytes or size > 512 * 1024:
             raise ValueError('observation exceeds storage quota')
         with self._db:
@@ -550,14 +600,45 @@ class ObservationStore:
                     self._evict_oldest()
 
     @_serialized
-    def query(self, text, now=None):
-        cursor, ids, limit, epoch, filters = query_parameters(text)
+    def query(self, text, now=None, *, closed_labels=None):
+        cursor, ids, limit, epoch, filters, latest, request, criterion = query_parameters(text)
         if epoch is not None and epoch != self.epoch:
-            raise ValueError('observation store epoch changed; restart from cursor zero')
+            raise ObservationEpochChanged('observation store epoch changed; restart from cursor zero')
         with self._db:
             self._prune(time.time() if now is None else now)
+        if criterion is not None:
+            pins = {} if request is None else dict(self._db.execute(
+                'SELECT observation_id,expires_at FROM pins WHERE request_id=?', (request,)))
+            judgments, captures = [], set()
+            placeholders = ','.join('?' for _ in ids)
+            for row in self._db.execute(
+                    f'SELECT document FROM observations WHERE id IN ({placeholders}) ORDER BY sequence', ids):
+                record = json.loads(row[0])
+                if request is not None and record['id'] not in pins:
+                    continue
+                fact = qualified_judgment(record, criterion, closed_labels or {})
+                if fact is not None and fact['capture_id'] not in captures:
+                    captures.add(fact['capture_id'])
+                    # Return bounded facts, without a second copy of the detection document.
+                    judgments.append({key: value for key, value in fact.items() if key != 'matching_detections'})
+            return {'schema': 1, 'epoch': self.epoch, 'observations': [], 'pins': pins,
+                    'judgments': judgments}
         scanned = None
-        if filters:
+        if latest:
+            # Scan newest first so the response budget keeps the freshest eligible records.
+            where = "WHERE json_extract(document, '$.camera_id') = ?" if 'camera_id' in filters else ''
+            camera = (filters['camera_id'],) if 'camera_id' in filters else ()
+            candidates = self._db.execute(
+                f'SELECT sequence,stored_at,document FROM observations {where} ORDER BY sequence DESC LIMIT ?',
+                (*camera, FILTER_SCAN if filters else limit),
+            )
+            rows = []
+            for row in candidates:
+                if not filters or matches(json.loads(row['document']), filters):
+                    rows.append(row)
+                    if len(rows) == limit:
+                        break
+        elif filters:
             rows, scanned = [], cursor
             for row in self._db.execute('SELECT sequence,stored_at,document FROM observations WHERE sequence>? '
                                         'ORDER BY sequence LIMIT ?', (cursor, FILTER_SCAN)):
@@ -578,15 +659,18 @@ class ObservationStore:
         last = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name='observations'").fetchone()
         records, size = [], 0
         for row in rows:
-            if size + len(row['document'].encode()) > 60 * 1024:
+            if size + len(row['document'].encode()) > QUERY_DOCUMENT_BYTES:
                 break
             records.append({**json.loads(row['document']), 'sequence': row['sequence'], 'stored_at_unix_sec': row['stored_at']})
             size += len(row['document'].encode())
-        request = json.loads(text).get('pin_request_id')
+        if latest:
+            records.reverse()
         pins = {} if request is None else {row[0]: row[1] for row in self._db.execute(
             'SELECT observation_id,expires_at FROM pins WHERE request_id=?', (request,))}
         # A filtered page resumes after everything it examined, unless the metadata cap cut it short.
         examined = scanned if scanned is not None and len(records) == len(rows) else None
+        if not latest and ids is None and not filters and not rows:
+            examined = max(cursor, evicted, examined or 0)
         return {'schema': 1, 'epoch': self.epoch, 'observations': records, 'pins': pins,
                 'next_sequence': examined if examined is not None else records[-1]['sequence'] if records else cursor,
                 'latest_sequence': last[0] if last is not None else 0,

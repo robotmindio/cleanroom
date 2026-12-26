@@ -25,14 +25,15 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from vision_msgs.msg import Detection2DArray
 
-from lekiwi_rmf.object_observations import ObservationStore, abstentions, observation, valid_id
+from lekiwi_rmf.object_observations import ObservationEpochChanged, ObservationStore, abstentions, observation, valid_id
 from lekiwi_rmf.object_geometry import ObjectGeometry
 from lekiwi_rmf.object_cameras import camera_bindings
 from lekiwi_rmf.observation_motion import ObservationMotion
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA, Transform, valid_ref
 from lekiwi_rmf.object_recognition import model_spec, open_vocabulary, recognition_identity, reject_parameter_changes
 from lekiwi_rmf.perception_profiles import recorded_profile
-from lekiwi_rmf.perception_query import recorded_query
+from lekiwi_rmf.perception_query import capture_quality_usable, label_key, recorded_query
+from lekiwi_rmf.search_evidence import parse_profile
 from lekiwi_rmf.msg import PerceptionOperatingPoint
 from lekiwi_rmf.srv import GetObservationEvidence, QueryObservations, PinObservationEvidence, PrepareObservationEvidence
 
@@ -103,6 +104,9 @@ class ObjectObservations(Node):
         self._transforms = Buffer()
         self._listener = TransformListener(self._transforms, self)
         self._map_context = {'ready': False}
+        self._closed_labels = {}
+        self.create_subscription(String, '/robot/perception/profile', self._record_catalogues,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(String, '/robot/map_context', self._map,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         # Recent map revisions, so a capture takes the revision its TF was solved in, not a later one.
@@ -217,7 +221,7 @@ class ObjectObservations(Node):
             stream['reason'] = str(error)
             self.get_logger().warning(f'observation rejected: {error}', throttle_duration_sec=5)
             return
-        stream.update(last=time.monotonic(), stamp=stamp, reason='')
+        stream.update(last=time.monotonic(), stamp=stamp, reason='', usable=capture_quality_usable(record))
         self._events.publish(String(data=json.dumps({'schema': 1, 'observation_id': record['id'], 'sequence': sequence})))
 
     def _readiness(self):
@@ -228,6 +232,7 @@ class ObjectObservations(Node):
             ready = bool(stream['last'] and now - stream['last'] <= self._age and
                          0 <= age <= self._age and not stream['reason'])
             result[name] = {'ready': ready, 'reason': stream['reason'] or ('' if ready else 'observation stream stale'),
+                            'evidence_ready': ready and stream.get('usable') is True,
                             'ingestion_sec': stream.get('ingestion_sec'),
                             'source_age_at_ingest_sec': stream.get('source_age_at_ingest_sec'), 'source_age_sec': age}
         return result
@@ -293,21 +298,42 @@ class ObjectObservations(Node):
 
     def _query(self, request, response):
         try:
-            result = self._store.query(request.request_json)
+            result = self._store.query(request.request_json, closed_labels=self._closed_labels)
             result['streams'] = self._readiness()
             result['stream_ready'] = all(value['ready'] for value in result['streams'].values())
             result['map_context'] = self._map_context
             response.response_json = json.dumps(result, allow_nan=False)
             response.success = True
-        except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
-            response.detail = str(error)
+        except ObservationEpochChanged as error:
+            response.error, response.detail = 'epoch_changed', str(error)
+        except ValueError as error:
+            response.error, response.detail = 'invalid_query', str(error)
+        except (RuntimeError, OSError, sqlite3.Error) as error:
+            response.error, response.detail = 'unavailable', str(error)
         return response
+
+    def _record_catalogues(self, message):
+        try:
+            profile = parse_profile(message.data)
+            if profile['cameras'] != {name: binding['sha256'] for name, binding in self._bindings.items()}:
+                raise ValueError('detector camera bindings differ from observation bindings')
+            active = {model for model, queried, _ in self._roles.values() if not queried}
+            self._closed_labels = {
+                (item['model_sha256'], item['profile']['revision']): frozenset(map(label_key, item['labels']))
+                for item in profile['recognizers'] if item['model_sha256'] in active and not item['open_vocabulary']
+            }
+        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            self._closed_labels = {}
+            self.get_logger().warning(f'observation catalogues unavailable: {error}', throttle_duration_sec=10)
 
     def _prepare(self, request, response):
         try:
-            result = self._store.prepare(request.request_json)
-            result['streams'] = self._readiness()
-            result['stream_ready'] = all(value['ready'] for value in result['streams'].values())
+            streams = self._readiness()
+            ready_cameras = {name: self._bindings[name]['sha256']
+                             for name, stream in streams.items() if stream['ready']}
+            result = self._store.prepare(request.request_json,
+                                         ready_cameras=ready_cameras, closed_labels=self._closed_labels)
+            result['streams'] = streams
             result['map_context'] = self._map_context
             response.response_json = json.dumps(result, allow_nan=False)
             response.success = True
