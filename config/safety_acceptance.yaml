@@ -72,3 +72,4 @@ fault_tests:
   collision_monitor_obstacle_stop: true
   arm_workspace_intrusion_stop: true
 evidence_report: docs/physical-acceptance-evidence-025-200g-20261009.json
+evidence_report_sha256: 5a034a2c639b97e6f372eae1822ea93bc26221cd093b294e08be6808505801f5

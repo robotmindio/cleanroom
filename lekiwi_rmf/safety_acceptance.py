@@ -8,6 +8,8 @@ before deployment as well as on the robot.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from pathlib import Path
 
@@ -290,5 +292,24 @@ def validate_tracked_acceptance(config_directory: str | Path) -> tuple[bool, str
         hardware = installed_hardware(parameters)
     except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as error:
         return False, f"cannot read the production safety profile: {error}"
-    return validate_acceptance_file(
-        config / "safety_acceptance.yaml", config / "nav2_params.yaml", stow, hardware)
+    acceptance = config / "safety_acceptance.yaml"
+    valid, detail = validate_acceptance_file(acceptance, config / "nav2_params.yaml", stow, hardware)
+    if not valid:
+        return valid, detail
+    try:
+        record = yaml.safe_load(acceptance.read_text(encoding="utf-8"))
+        root = config.resolve().parent
+        report_path = (root / record["evidence_report"]).resolve()
+        if not report_path.is_relative_to(root / "docs"):
+            return False, "acceptance evidence report must be inside the source docs directory"
+        content = report_path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != record["evidence_report_sha256"]:
+            return False, "acceptance evidence report SHA-256 does not match"
+        report = json.loads(content)
+        if (report["tested_observer_revision"] != record["software_revision"]
+                or report["validated_at"] != record["validated_at"]
+                or report["reported_payload_kg"] != record["payload_kg"]):
+            return False, "acceptance evidence report revision, date or payload does not match"
+    except (KeyError, OSError, TypeError, ValueError, yaml.YAMLError) as error:
+        return False, f"cannot verify tracked acceptance evidence report: {error}"
+    return valid, detail

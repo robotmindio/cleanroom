@@ -38,8 +38,10 @@ def test_search_requires_3d_ray_tracing_from_a_real_camera_origin(monkeypatch, p
     assert depth['parameters']['fill_holes_size'] == depth['parameters']['fill_iterations'] == 0
     if profile == 'sim':
         assert ['cloud', '/camera/depth/points'] in depth['remappings']
+        assert depth['parameters']['qos'] == parameters['qos_image'] == 2
     else:
         assert parameters['subscribe_rgbd'] and not parameters['subscribe_depth']
+        assert depth['parameters']['qos'] == 1
         assert ['rgbd_image', '/slam/astra/rgbd_image'] in mapper['remappings']
 
 
@@ -125,7 +127,7 @@ def test_mapper_yaml_and_dynamic_view_parameters_preserve_behavior(
         "RGBD/LoopCovLimited": "true", "RGBD/LinearUpdate": "0.04",
         "RGBD/ProximityMaxGraphDepth": "0", "RGBD/ProximityOdomGuess": "true",
         "Rtabmap/ImagesAlreadyRectified": "false", "Mem/NotLinkedNodesKept": "false",
-        "odom_sensor_sync": True, "qos_image": 1, "topic_queue_size": 5,
+        "odom_sensor_sync": True, "qos_image": 2 if profile == "sim" else 1, "topic_queue_size": 5,
     }.items():
         assert parameters[key] == expected
     assert parameters['sync_queue_size'] == (5 if publish_astra == 'false' else 15)

@@ -665,7 +665,7 @@ EXAMPLES = {
     'explore': [{'revisit_known': True, 'max_duration_sec': 5, 'max_radius_m': 2,
                  'region': {'x': 0, 'y': 0, 'radius_m': 1}}, {'resume_task_id': 'a' * 32}],
     'search': [{'query': 'cup', 'region': {'x': 0, 'y': 0, 'radius_m': 1}, 'max_duration_sec': 5,
-                'max_travel_m': 2, 'target_coverage': 0.5}],
+                'max_travel_m': 2, 'target_coverage': 0.5, 'minimum_score': 0.6, 'minimum_blue_fraction': 0.4}],
     'skill': [{'skill_id': 'insert_peg', 'parameters': {}, 'version': 2, 'artifact_sha256': ARTIFACT}],
     'reach': [{'joints': {'arm_shoulder_pan': 0.2, 'arm_shoulder_lift': 0.5, 'arm_elbow_flex': -0.4,
                           'arm_wrist_flex': 0.3, 'arm_wrist_roll': 0.0}}, {'named': 'home'}],

@@ -15,9 +15,14 @@ attended operation; the physical qualification below remains outstanding.
 
 Fiber submits the same managed `search` task for moving find goals and
 search steps in a plan. Cleanroom chooses viewpoints and reports the area
-it covered. Fiber checks the user's object, color or identity from fresh
-evidence after confirmed motion termination. A coverage result applies to
-the area the robot actually observed.
+it covered. `minimum_score` and `minimum_blue_fraction` are optional candidate
+thresholds in `[0, 1]`. A blue-cup find sends the admitted profile's thresholds.
+A red cup or a cup with no color measurement leaves the same search running with
+its original budget. All detections of the label still block negative evidence
+where the object could be, even when they fall below the candidate thresholds.
+Fiber checks the user's object, color or identity from fresh evidence after
+confirmed motion termination. A coverage result applies to the area the robot
+actually observed.
 
 ## The label and the perception query
 
@@ -43,9 +48,10 @@ client sets the detector's query first or restores it afterwards.
   the label again while the reservation is still held, and restores the default.
 - The search stands still until the published profile confirms the label
   (`searching: awaiting the perception query`, at most `service_timeout_sec`), and
-  then until a new frame that can speak for the label arrives (at most
-  `search_dwell_sec`). Frames from before the change ran under another query and
-  count as `ignored_other_query`; they are never evidence for this label.
+  then until a frame captured after the search began can speak for the label
+  (at most `search_dwell_sec`). Buffered views can contribute to coverage when
+  they match the admitted query, profile and model. Starting motion requires a
+  fresh frame from a recognizer that can answer the current query.
 
 A search that cannot get an instrument ends `incapable` before any motion, with
 the cause in `report_json.cause` and as the task's `reason_code`:
@@ -112,7 +118,8 @@ native Astra RGB-D stream for mapping occupancy, excluding the front view's
 depth reprojected from the merged navigation cloud. A real deployment without
 the Astra keeps search unavailable and retains its ordinary mapping mode.
 In simulation the depth projection uses only
-the front depth camera's own point cloud, without filling holes. The ordinary
+the front depth camera's own point cloud, without filling holes. The depth
+projection and RTAB-Map use sensor-data reliability for that simulated stream. The ordinary
 search-disabled mapping configuration is unchanged. Mapping also updates
 while stationary, so new depth frames can produce fresh geometry during a
 search dwell. Camera calibration and the resulting free-space coverage still

@@ -133,6 +133,7 @@ class Detection:
     right: float
     map_xyz: tuple | None = None
     map_uncertainty_m: float = 0.0
+    blue_fraction: float | None = None
 
 
 @dataclass(frozen=True)
@@ -160,9 +161,12 @@ def detections_from_record(record, camera, map_id=None):
         xyz, uncertainty = None, 0.0
         if position and position.get('frame_id') == 'map' and map_id and position.get('map_id') == map_id:
             xyz, uncertainty = tuple(float(v) for v in position['xyz']), float(position['uncertainty_m'])
+        blue = item.get('blue_fraction')
+        if type(blue) not in (int, float) or not 0 <= blue <= 1:
+            blue = None
         result.append(Detection(normalize_label(item['label']), float(item['score']),
                                 math.atan((camera.cx - x) / camera.fx), math.atan((camera.cx - x - w) / camera.fx),
-                                xyz, uncertainty))
+                                xyz, uncertainty, blue))
     return tuple(result)
 
 
@@ -288,19 +292,22 @@ class QueryCoverage:
         self.resolution, self.origin = resolution, origin
         return not aligned
 
+    def producer_rejection(self, capture):
+        """A frame can answer only for its admitted recognizer, profile and query."""
+        if capture.model_sha256 not in self.models:
+            return 'other_model'
+        if capture.profile_revision != self.models[capture.model_sha256]:
+            return 'other_profile'
+        if capture.query_labels is not None and self.label not in capture.query_labels:
+            return 'other_query'
+        return None
+
     def add(self, capture, grid, geometry=None):
         """Integrate one capture; return its detections of this label."""
         self.counts['captures'] += 1
-        if capture.model_sha256 not in self.models:
-            # A frame from a recognizer whose catalogue lacks the label is silent about it, not negative.
-            self.counts['other_model'] += 1
-            return []
-        if capture.profile_revision != self.models[capture.model_sha256]:
-            self.counts['other_profile'] += 1
-            return []
-        if capture.query_labels is not None and self.label not in capture.query_labels:
-            # An open inference that was not asked for this label is equally silent about it.
-            self.counts['other_query'] += 1
+        reason = self.producer_rejection(capture)
+        if reason is not None:
+            self.counts[reason] += 1
             return []
         if geometry is None:
             self.counts['no_geometry'] += 1
@@ -515,7 +522,8 @@ def statement(outcome, label, fraction, found_ids):
 class SearchSession:
     """One query's coverage, sightings, plan revisions and terminal report."""
 
-    def __init__(self, query, perception, profile, geometry, *, started, target, region):
+    def __init__(self, query, perception, profile, geometry, *, started, target, region,
+                 minimum_score=0.0, minimum_blue_fraction=0.0):
         self.label = normalize_label(query)
         self.perception = perception or {}
         self.recognizers = [{**item, 'label_supported': self.label in {normalize_label(label) for label in item['labels']}}
@@ -529,6 +537,7 @@ class SearchSession:
         self.coverage = QueryCoverage(self.label, {item['model_sha256']: item['profile']['revision'] for item in self.recognizers
                                                    if item['label_supported']}, profile, grid.shape, resolution, origin)
         self.started, self.target, self.region = started, target, region
+        self.minimum_score, self.minimum_blue_fraction = minimum_score, minimum_blue_fraction
         self.found = []
         self.prior_sightings = deque(maxlen=REPORT_ITEMS)
         self.prior_count = 0
@@ -564,11 +573,15 @@ class SearchSession:
 
     def integrate(self, capture, grid, geometry=None):
         """Return True when this capture found the label during the search."""
-        matches = self.coverage.add(capture, grid, geometry)
+        # Every label detection still blocks negative evidence where it might be present.
+        matches = [d for d in self.coverage.add(capture, grid, geometry)
+                   if d.score >= self.minimum_score and (self.minimum_blue_fraction == 0.0 or
+                       d.blue_fraction is not None and d.blue_fraction >= self.minimum_blue_fraction)]
         if not matches:
             return False
         record = {'observation_id': capture.observation_id, 'camera_id': capture.camera_id, 'stamp': capture.stamp,
-                  'detections': [{'score': round(d.score, 4), 'bearing_rad': None if capture.pose is None or
+                  'detections': [{'score': round(d.score, 4), 'blue_fraction': d.blue_fraction,
+                                  'bearing_rad': None if capture.pose is None or
                                   abs(capture.pose.roll) > 1e-9 or abs(capture.pose.pitch) > 1e-9 else
                                   [round(capture.pose.yaw + d.right, 4), round(capture.pose.yaw + d.left, 4)],
                                   'map_xyz': d.map_xyz, 'map_uncertainty_m': d.map_uncertainty_m or None}
@@ -621,7 +634,9 @@ class SearchSession:
         return {
             'schema': 1, 'outcome': outcome, 'cause': self.cause,
             'statement': statement(outcome, self.label, fraction, self.evidence_ids()),
-            'query': {'label': self.label, 'region': {'x': self.region[0][0], 'y': self.region[0][1],
+            'query': {'label': self.label, 'minimum_score': self.minimum_score,
+                      'minimum_blue_fraction': self.minimum_blue_fraction,
+                      'region': {'x': self.region[0][0], 'y': self.region[0][1],
                                                       'radius_m': self.region[1]}},
             'perception': {'label_supported': self.supported, 'cameras': self.perception.get('cameras', {}),
                            'recognizers': [{key: item.get(key) for key in (

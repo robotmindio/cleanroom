@@ -1,12 +1,8 @@
 # Documentation
 
-- [Robot intelligence implementation report](robot-intelligence-report.md): delivered software, scoped completion policy and remaining qualification epics.
-
 - [Product readiness and epics](product-readiness.md): capability status,
   object recognition, semantic world state, robot goals and planning, completed
   source changes, delivery sequence and measurable completion gates.
-- [Robot intelligence implementation plan](robot-intelligence-implementation-plan.md):
-  delivery phases for recognition, semantic state, goals, search and verification.
 - [Object observations](object-observations.md): stationary recognition, standard
   ROS detections, persistent evidence services and held-out evaluation.
 - [Skill acquisition](skill-acquisition.md): train, register, evaluate and promote
@@ -43,3 +39,8 @@
 - [Scripts](../scripts/README.md): every script, one line each.
 - [Deferred work](../DEFERRED.md): open acceptance and deployment work with
   completion conditions and tracking issues.
+
+## Historical design records
+
+- [October implementation plan](robot-intelligence-implementation-plan.md)
+- [October implementation report and subsequent observations](robot-intelligence-report.md)

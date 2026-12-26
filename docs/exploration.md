@@ -163,11 +163,11 @@ Resuming a task repeats observation at its measured pose within the saved bounds
 
 The `ExploreKnown` Nav2 planner and the tracked `explore_nav_to_pose.xml` behavior
 tree prohibit planning through unknown space. Ordinary `GridBased` navigation
-uses the same Smac lattice planner, retaining its explicit-goal unknown-space
-policy and 0.20 m planner tolerance. Both use the native
-omnidirectional motion set and the unpadded body footprint. Reverse expansion is
-also enabled: the supplied omnidirectional motion set otherwise omits a straight
-backward step, which can strand the base where neither turning nor strafing fits.
+uses the same Smac lattice planner and permits routes through unknown cells
+when the native collision checks pass. Both planners require the requested goal
+pose exactly. Both use the native omnidirectional motion set and the unpadded
+body footprint. Reverse expansion adds a straight backward step for spaces
+where neither turning nor strafing fits.
 The pinned native planner patch preserves continuous positions and headings in
 collision checks, validates every returned primitive pose and covered cell, and
 permits the existing reverse expansion for this motion model. MPPI uses the path's
@@ -329,6 +329,8 @@ and region bounds remain checked. Nav2 action
 acknowledgements have a bounded one-second budget on the physical stack.
 
 The global static costmap also clears cells under the robot's current footprint,
-matching target preflight. Unknown or self-mapped cells under the standing body
-therefore do not make every target fail with Nav2's "Start occupied" error.
-Obstacles outside the current footprint and live lidar collision checks remain active.
+matching target preflight. Obstacles and inflated unknown space outside that
+footprint still affect route planning. If the initial map leaves the starting
+footprint blocked, the Explorer can gather new observations using the guarded
+local motion described above. A direct navigation task returns the planner's
+failure and releases the base after Nav2 confirms termination.

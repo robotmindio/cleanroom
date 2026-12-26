@@ -23,6 +23,11 @@ before it, the accepted stopping distance rounded up, so a bound of 0.5 m or les
 refused; a short move is bounded by its `deadline_unix_sec` and the goal itself.
 Direct Nav2 clients retain their existing behavior.
 
+For a newly mapped area, a blocked starting footprint can prevent `navigate`
+even when the goal is clear. Use [the guarded `explore` task](exploration.md) to
+collect observations before retrying navigation. The gateway records the native
+Nav2 failure and its terminal stop for the original task.
+
 With RMF as base authority, the gateway delegates `navigate` to the fleet
 dispatcher as a station task. Supply a `waypoint` from the loaded graph or its
 exact map coordinates. RMF owns the route and timing, so the gateway refuses
@@ -48,7 +53,9 @@ active-time budget. Fixed-map and RMF profiles disable exploration.
 `search` accepts a required `query` (any one label an open-vocabulary recognizer
 can be asked for, or a label of a closed recognizer's catalogue), an optional
 map-frame `region` `{x, y, radius_m}`, and `max_duration_sec`, `max_travel_m` and
-`target_coverage`; see [active search](active-search.md). One call is enough: the
+`target_coverage`; see [active search](active-search.md). Optional `minimum_score` and
+`minimum_blue_fraction` set the candidate thresholds. A zero threshold imposes no
+restriction on that attribute. One call is enough: the
 task reserves the perception query, the detector asks for exactly its label while
 it runs, and the query that was in force is back when the task is terminal,
 however it ended. While only a closed-vocabulary recognizer serves, a label
@@ -57,8 +64,8 @@ motion. It runs in the Explorer
 on the same guarded Nav2 path, so it is unavailable wherever exploration is, and
 `allow_search` in `config/exploration.yaml` enables attended search with native
 RGB-D; unsupported sensor and fleet topologies keep it unavailable. Physical
-qualification remains open. A search `succeeded` only when it found the label
-or reached its target coverage; budget, inaccessible space and missing
+qualification remains open. A search `succeeded` only when it found a candidate that meets the requested
+thresholds or reached its target coverage; budget, inaccessible space and missing
 instruments are `failed` with the outcome and an honest coverage report.
 `reach` and `gripper` are enabled in the tracked task profile. They require
 MoveIt and use the same arm permissions and workspace gate as RViz. The

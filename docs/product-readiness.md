@@ -2,9 +2,8 @@
 
 The capability inventory states what is implemented and what acceptance is
 still required; open acceptance work with completion conditions and tracking
-issues is in [DEFERRED.md](../DEFERRED.md). The delivery epics were assessed on
-2026-10-13: where an epic's "current gap" differs from the inventory, the
-inventory is current.
+issues is in [DEFERRED.md](../DEFERRED.md). The capability inventory describes
+the tracked system. The epics below organize the remaining delivery work.
 
 Scope: this ROS repository and its tracked
 integration contracts, assuming one physical robot, one managed task at a time,
@@ -18,8 +17,8 @@ the surveyed site are outside this source review.
 The concrete delivery sequence, proposed contracts and robot-goal policy changes
 are in the [implementation plan](robot-intelligence-implementation-plan.md).
 
-The next user-visible capability should be **“find the blue cup and show me
-where it is,” with fresh supporting evidence**. Start with stationary observation,
+The first attended release milestone is **“find the blue cup and show me
+where it is,” with fresh supporting evidence from the deployed robot**. Start with stationary observation,
 then add bounded search within a qualified attended site. This exercises object
 recognition, world state, user goals, planning and verification before grasping
 adds contact and payload risks. A repeatable attended navigation/exploration pilot
@@ -61,6 +60,11 @@ Sources: [task contract](robot-tasks.md), [exploration](exploration.md),
 [simulation qualification](../QUALIFICATION.md) and
 [tracked fleet configuration](../config/fleet_config.yaml).
 Software support and tests are evidence of implementation, not physical acceptance.
+
+A configured capability is enabled in the tracked profile. An available
+capability has a running owner and satisfies discovery checks. Physical
+qualification requires reviewed evidence for the site, hardware, configuration
+and operating scope.
 
 ## October 2026 review record
 
@@ -107,11 +111,11 @@ instead of dates because hardware, site and staffing availability are unknown.
 ### E1 — Bind acceptance evidence to the release (P0)
 
 **Outcome:** a reviewer can establish which deployed behavior each physical
-claim actually covers. Current validation checks geometry, limits, stow and
-required fault flags, but only requires nonempty revision/sensor/date strings;
-it does not read or hash `evidence_report`
-([validator](../lekiwi_rmf/safety_acceptance.py)). Release sealing hashes source
-and installed artifacts, which proves integrity, not physical applicability.
+claim actually covers. Release sealing checks geometry, limits, stow and required fault flags. It
+verifies the measured evidence report against its pinned digest, test revision,
+validation date and payload in the [acceptance record](../config/safety_acceptance.yaml).
+Applicability to the current predictive collision model still needs an attended
+trial.
 
 **Work:** define a reviewed fingerprint of safety-relevant code, configuration,
 calibration and hardware; pin evidence artifacts; explicitly record unchanged
@@ -132,8 +136,9 @@ and [#12](https://github.com/robotmindio/cleanroom/issues/12).
 ### E2 — Complete the operator task journey (P1)
 
 **Outcome:** an operator can submit, see progress, cancel, reconnect and receive
-the robot's final outcome. The existing workflow ends at admission; workflow
-success is not physical task success.
+the robot's final outcome. Fiber finds and plans poll the owned ROS task and
+verify the requested state against fresh evidence. Qualify this journey on the
+deployed tenant, gateway and robot.
 
 **Work:** use the named Fiber operations and persisted status as the outcome
 authority; display pause reasons and distinguish admission, cancellation request
@@ -277,21 +282,14 @@ physical feedback/camera work in [#7](https://github.com/robotmindio/cleanroom/i
 **Outcome:** distinguish the requested object from other visible objects and
 report where the observation places it, with uncertainty and evidence.
 
-**Current gap:** this repository transports images/depth and builds geometric
-obstacle clouds; it has no tracked object-recognition node, semantic detection
-message or model configuration. A MoveIt collision cloud does not identify a
-cup. The adjacent camera chart's defaults configure no detector; that NVR's
-potential detection support is not a deployed robot perception pipeline.
+**Software today:** the robot runs a pinned recognizer with a local fallback,
+records camera/model/profile identities and source timestamps, and returns
+inspectable evidence. Measured depth and capture-time transforms feed metric
+observations when calibration and map quality qualify.
 
-**Smallest delivery:** select a small declared set of site objects and attributes,
-an available compute host and a representative evaluation set. Use one detector
-or recognizer and one observation path; choose the model from measured accuracy
-and latency instead of adding several model backends. Publish timestamped
-observations containing label/attributes, image region, confidence, camera/frame
-identity and evidence reference. Add depth-based position, uncertainty and TF
-into a versioned map only after intrinsics, registration and time alignment pass.
-Missing depth permits an image observation, never a fabricated metric pose.
-Distinguish class recognition (“a cup”) from instance identity (“this blue cup”).
+**Work:** collect independent held-out site scenes, measure class and color
+accuracy and latency, and test against occlusion, lighting and same-class
+objects. Measure metric errors against independent references.
 
 **Done:** a held-out site set covers absent targets, similar objects, occlusion,
 lighting and multiple matches; declared false-positive, recall and latency
@@ -308,14 +306,13 @@ this report.
 **Outcome:** answer “where was the blue cup last seen?” and resolve named places
 without treating an old sighting as a current fact.
 
-**Smallest delivery:** retain objects, named places and observations with stable
-IDs, map/site version, last-seen time, pose/frame, uncertainty and provenance.
-Start with only the relations the find-object task needs, such as observed-at
-and operator-confirmed room membership. Separate the persistent last-known
-location from current visibility; mark an observation stale, moved, contradicted
-or unknown. Keep manually named places separate from automatically inferred ones.
-Reuse existing platform storage where it supports these queries; keep camera
-rates out of durable knowledge storage and retain bounded evidence references.
+**Software today:** Cleanroom keeps anchored observations and last-observed
+landmark estimates with map, revision, time and uncertainty. Knowledge owns
+semantic identity and sighting history. Fiber discloses observation freshness
+and map compatibility in operator reads.
+
+**Work:** measure capture-to-graph timing and verify moved objects, similar
+instances and reprojection across loop closure, restart and map changes.
 
 **Done:** same-class objects keep distinct identities where evidence permits;
 moving an object updates its location; conflicting sightings remain explainable;
@@ -332,22 +329,13 @@ linked to them rather than substituted for collision data.
 **Outcome:** an objective survives reconnects and can state exactly what physical
 evidence will count as success, failure or a need for clarification.
 
-**Existing infrastructure:** adjacent Fiber core already persists tenant-owned
-goals and subgoals in `src/fiber_core/goals/repository.py`. Its optional
-`goal_layer.py` delegates plan meaning and agent context to a trusted plugin;
-the checked-in company plugin supplies such a layer. The cleanroom task journal
-persists action execution state. Neither inspected contract supplies robot
-object/location resolution or sensor-proven objective completion.
+**Software today:** Fiber persists scoped find goals and plan revisions in the
+existing Goal and Execution ledgers. Goal requests carry a target description
+or identity, evidence requirements and policy. Clarification and cancellation
+use the same owned run, and motion references the ROS journal by task ID.
 
-**Smallest delivery:** extend the established Fiber goal layer with a robot goal
-containing the requested outcome, resolved target IDs or unresolved description,
-site/robot scope, success evidence, constraints, time/search budget and parent
-goal. Link the goal to its plan revision and each existing managed task ID.
-Handle priority, cancellation and conflicting objectives through one owner while
-retaining the robot's one-active-task admission rule. Resolve “the blue cup” and
-“the kitchen” through E10; ask for clarification when several targets fit or no
-approved place exists. The model may propose targets, but must not invent their
-coordinates or turn incomplete observations into achieved goals.
+**Work:** qualify the deployed conversation and dashboard journey, including
+ambiguous names, named places, stale sightings and reconnects.
 
 **Done:** goals survive restarts, retries do not duplicate tasks, cancellation
 propagates to owned work and waits for confirmed termination, and ambiguous
@@ -366,26 +354,15 @@ policy; do not add a competing goal scheduler to ROS.
 **Outcome:** achieve a resolved goal using available actions, with explicit
 preconditions, failure reasons and bounded recovery.
 
-**Current gap:** Nav2 and MoveIt solve geometric motion problems. The task
-gateway advertises navigate, explore, search, reach, gripper and skill; reach,
-gripper and skill are enabled (`allow_reach`, `allow_gripper`, `allow_skills`)
-ahead of the arm trials, so arm motion is unqualified. Navigate accepts generic targets (a pose, an
-anchored pose, a map point with a standoff, an object-map entry), every
-capability publishes the schema its validation enforces, and a refusal states
-`retryable`, `next_condition` and the `field` at fault. The object map gives
-last-observed, unqualified landmark estimates. There is no inspected robot
-task planner that chooses observe, search, approach, inspect and verify steps
-against a semantic goal.
+**Software today:** Fiber compiles supported predicates into steps from the
+advertised native capabilities. ROS owns trajectories, admission, safety and
+prerequisite refusals. A map point or anchored object estimate resolves to a
+separately validated standoff pose. Arm commands need the accepted workspace
+and payload envelope, and the shipped learned-skill registry is empty.
 
-**Smallest delivery:** attach input types, prerequisites, expected effects,
-failure outcomes and completion evidence to the existing capability contract.
-Implement one fixed find-object workflow: observe, resolve candidate, search
-if required, approach an approved observation pose and verify. Persist step/task
-links in Fiber. Check current observations and capability readiness before each
-step; bound retries and total search effort. Replan when the object moves or a
-route fails; surface uncertainty or ask the user when the budget expires.
-Keep physical trajectory generation and motion guards in ROS. An agent selects
-admitted skills rather than producing unguarded motor commands.
+**Work:** verify plan execution against deployed capability changes, stale
+targets, bounded replanning and restart. Qualify at least one manipulation
+skill with observable contact, retention and placement outcomes.
 
 **Done:** the worked workflow handles missing perception, an unavailable skill,
 stale targets, blocked routes, duplicate requests and process restart. Failed
@@ -401,18 +378,17 @@ E9–E11 and E2. E5 later adds qualified grasp/place skills with their own contr
 **Outcome:** find a requested object within a declared region/budget, or report
 what was actually searched and why the target remains unresolved.
 
-**Current gap:** existing exploration visits geometric observation targets and
-reports mapped area/reachability. It has no semantic target, object-found stop
-condition or accounting for where a particular object could be seen.
+**Software today:** Cleanroom's native `search` chooses viewpoints, tracks
+capture-time 3D coverage and reports why it stopped. Fiber submits one managed
+schema 2 task with the target label, candidate thresholds and remaining budget.
+After a confirmed stop, Fiber verifies the requested object from fresh evidence.
+A same-label object outside the candidate thresholds leaves the search running
+under its original limits. See [active search](active-search.md).
 
-**Smallest delivery:** let Fiber use E10 last-known locations and E9 detections
-to choose approved observation poses. Reuse navigate/explore with the same
-motion limits; add only the target-search coordination the current actions lack.
-Track inspected views, visibility/occlusion and remaining search budget. A
-candidate triggers owned-task cancellation with confirmed termination before
-any replacement approach. Keep the robot outside the object's collision volume;
-an object's centre is not a valid base destination or grasp pose. Exhausting
-geometric frontiers cannot prove the object is absent behind occlusions.
+**Work:** measure coverage against the actual site and verify that an object
+beyond the initial view is found after an early distractor. Exercise map
+revisions, blocked routes, detector outages and cancellation. Verify precision
+approach separately with the accepted collision and pose constraints.
 
 **Done:** physical attended trials cover visible, relocated, occluded and absent
 targets, similar distractors and bounded search exhaustion. Results distinguish
@@ -427,15 +403,14 @@ and E1 physical evidence for any affected behavior.
 **Outcome:** the robot can substantiate “I found it” and eventually “I placed it,”
 including detecting when execution succeeded but the requested outcome did not.
 
-**Smallest delivery:** define success predicates using fresh observations of the
-target and requested state. Persist observation/task/goal evidence links and
-check them after each relevant action. Keep the verifier separate from an
-agent's unsupported claim of success. A trajectory result can prove the arm
-finished moving; manipulation success needs evidence of the object state.
-Build a small reproducible site scenario set and recorded-frame replay for
-recognition failures. Record goal completion, false-success rate, clarification
-rate, time, search effort and failure/recovery causes; choose release thresholds
-before trials and keep physical measurements separate from offline results.
+**Software today:** the Fiber verifier links fresh authoritative observations
+and terminal task evidence to the goal. A native search candidate requires
+post-stop evidence. Coverage-limited misses and unresolved results retain the
+robot's reported scope.
+
+**Work:** run reproducible site trials and measure false success, clarification,
+time, search effort and recovery. Choose thresholds before trials. Manipulation
+acceptance adds independent evidence of grasp, retention and placement.
 
 **Done:** negative cases include stale images, wrong same-class object,
 ambiguous detections, dropped perception and a completed action with an unmet
@@ -449,7 +424,7 @@ outcome, the goal remains unresolved; unsupported agent narration cannot close i
 
 ## Minimal goal-to-action contract
 
-These are proposed responsibilities for implementation, not new working APIs:
+The task path uses the following responsibilities and evidence links.
 
 | Layer | Owns | Required link/evidence |
 | --- | --- | --- |

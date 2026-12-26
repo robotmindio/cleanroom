@@ -201,7 +201,9 @@ def _search_goal(values):
                        region_radius_m=float(region['radius_m']),
                        max_duration_sec=float(values.get('max_duration_sec', 0.0)),
                        max_travel_m=float(values.get('max_travel_m', 0.0)),
-                       target_coverage=float(values.get('target_coverage', 0.0)))
+                       target_coverage=float(values.get('target_coverage', 0.0)),
+                       minimum_score=float(values.get('minimum_score', 0.0)),
+                       minimum_blue_fraction=float(values.get('minimum_blue_fraction', 0.0)))
 
 
 def _skill_goal(values):
@@ -438,7 +440,9 @@ CAPABILITIES = {
             'query': {'type': 'string', 'min_length': 1, 'max_length': 128, 'required': True},
             'region': _REGION,
             'max_duration_sec': {**_BUDGET, 'unit': 's'}, 'max_travel_m': {**_BUDGET, 'unit': 'm'},
-            'target_coverage': {**_BUDGET, 'unit': 'fraction', 'max': 1}}},
+            'target_coverage': {**_BUDGET, 'unit': 'fraction', 'max': 1},
+            'minimum_score': {**_BUDGET, 'unit': 'fraction', 'max': 1},
+            'minimum_blue_fraction': {**_BUDGET, 'unit': 'fraction', 'max': 1}}},
         'bounds': lambda gateway: ({name: {'max': gateway._search_defaults[name]} for name in SEARCH_LIMITS}
                                    if gateway._search_defaults else {}),
         'goal': _search_goal, 'effective': _search_effective, 'result': search_result,
@@ -455,8 +459,9 @@ CAPABILITIES = {
                          'canceled', 'failed'],
             # What `incapable` is narrowed to, as the reason code, when the vocabulary is the cause.
             'incapable_causes': sorted(INCAPABLE_CODES.values())},
-        'description': ('Moves the base between viewpoints chosen by expected information gain until the query '
-                        'label is detected, target_coverage of the searchable mapped region has fresh evidence '
+        'description': ('Moves the base between viewpoints chosen by expected information gain until a detection '
+                        'of the query label meets minimum_score and minimum_blue_fraction, target_coverage '
+                        'of the searchable mapped region has fresh evidence '
                         'of absence, or a budget ends. query is any one label an open-vocabulary recognizer can '
                         'be asked for (letters, digits, spaces, hyphens and apostrophes, up to max_label_chars): '
                         'the search holds the perception query, the detector asks for exactly that label unless '
