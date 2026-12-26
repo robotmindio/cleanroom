@@ -14,7 +14,9 @@
      "-n",
      "$(share lekiwi_rmf)/maps/nav_graph.yaml",
      "--zenoh-config",
-     "$(share lekiwi_rmf)/config/zenoh_fleet_client.json5"
+     "$(share lekiwi_rmf)/config/zenoh_fleet_client.json5",
+     "--server_uri",
+     "ws://127.0.0.1:18945"
     ],
     "env": {
      "ROS_DOMAIN_ID": "0"
@@ -101,6 +103,23 @@
     "parameters": {
      "fleet_config": "$(share lekiwi_rmf)/config/fleet_config.yaml",
      "settle_seconds": 1.0
+    },
+    "remappings": [],
+    "respawn": false,
+    "respawn_delay": null,
+    "ros_arguments": []
+   },
+   {
+    "arguments": [],
+    "env": {
+     "ROS_DOMAIN_ID": "0"
+    },
+    "name": "rmf_task_receipts",
+    "namespace": "",
+    "node": "lekiwi_rmf/rmf_task_receipts",
+    "output": "screen",
+    "parameters": {
+     "fleet_config": "$(share lekiwi_rmf)/config/fleet_config.yaml"
     },
     "remappings": [],
     "respawn": false,
@@ -447,9 +466,11 @@
    "arm_calibration_file": "$(env HOME)/.ros/lekiwi_arm_calibration.json",
    "base_authority": "rmf",
    "map_bundle": "$(share lekiwi_rmf)/maps/bundles/cleanroom-development.yaml",
+   "nav_graph_file": "$(share lekiwi_rmf)/maps/nav_graph.yaml",
    "navigation_params_file": "$(share lekiwi_rmf)/config/nav2_params.yaml",
    "object_target_max_age_sec": 5.0,
    "object_target_max_sigma_ratio": 0.5,
+   "rmf_fleet_config": "$(share lekiwi_rmf)/config/fleet_config.yaml",
    "use_sim_time": false
   },
   "remappings": [],

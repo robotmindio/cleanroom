@@ -692,28 +692,26 @@ def test_stop_receipt_survives_executor_restart_for_the_exact_identity(tmp_path,
     assert not reader._read(original, GetExecutionStop.Response()).finished
 
 
-@pytest.mark.parametrize('identity,stopped,expected', [('other', True, 'unknown'),
-                                                       ('driver', False, 'unknown'),
-                                                       ('driver', True, 'canceled')])
-def test_movegroup_cannot_release_an_observed_child_on_the_wrong_controller_result(
-        tmp_path, identity, stopped, expected):
+@pytest.mark.parametrize('exact,stopped,expected', [(False, True, 'unknown'),
+                                                    (True, False, 'unknown'),
+                                                    (True, True, 'canceled')])
+def test_movegroup_requires_the_exact_sealed_controller_scope(tmp_path, exact, stopped, expected):
     from lekiwi_rmf.srv import GetExecutionStop
     from lekiwi_rmf.task_journal import TaskJournal
 
     journal = TaskJournal(tmp_path / 'tasks.db')
     try:
-        child = bytes(range(16)).hex()
-        journal.admit('task', 'reach', '{}', bytes(16))
+        parent = bytes(range(16))
+        journal.admit('task', 'reach', '{}', parent)
         journal.mark_dispatched('task', 'move-group')
-        journal.update('task', 'unknown', 'child stop unconfirmed',
-                       {'native_state': 'canceled', 'arm_trajectories': {
-                           child: {'executor_id': 'driver', 'stopped': False}}}, 'arm_stop_unconfirmed')
+        journal.update('task', 'unknown', 'scope stop unconfirmed',
+                       {'native_state': 'canceled', 'arm_parent_terminal': True}, 'arm_stop_unconfirmed')
         future = Future()
         future.set_result(GetExecutionStop.Response(finished=True, arm_stopped=stopped))
-        gateway = SimpleNamespace(_row=journal.row, _pending={('arm_stop', 'task'): future}, _update=journal.update,
-                                  _children=SimpleNamespace(unfinished=lambda _: {}))
+        gateway = SimpleNamespace(_row=journal.row, _pending={('arm_stop', 'task'): future}, _update=journal.update)
         gateway._finish_stop_receipt = lambda row, result: TaskGateway._finish_stop_receipt(gateway, row, result)
-        TaskGateway._received_arm_stop(gateway, 'task', future, (child, identity))
+        scope = parent.hex() if exact else bytes(16).hex()
+        TaskGateway._received_arm_stop(gateway, 'task', future, scope)
         assert journal.row('task')['state'] == expected
     finally:
         journal.close()
@@ -877,19 +875,21 @@ def test_reconciliation_requires_a_server_that_denies_the_goal_and_clear_owner_g
     from unittest.mock import Mock
     row = {'id': 'task', 'capability': capability, 'server_id': original, 'goal_id': bytes(16),
            'cancel_requested': 2 if deadline else 0, 'result': '{}'}
+    recovering_base = capability in ('explore', 'search') and bool(original) and original != current
     gateway = SimpleNamespace(
         _unknown_results={'task': current}, _unknown_cancels={'task': current}, _unknown_since={'task': 5.0},
         _sent={'task'} if sent else set(),
         _server_id=lambda _: current, _observed={capability: {bytes(range(16))} if foreign else set()},
-        _guard=(guard, 10.0), _children=Mock(busy=lambda: False), _update=Mock())
+        _guard=(guard, 10.0), _children=Mock(busy=lambda: False), _update=Mock(),
+        _recover_base_scope=lambda *_: False, _row=lambda _: row)
     assert TaskGateway._reconcile(gateway, row, 10.1) == expected
-    assert gateway._update.called == expected
+    assert gateway._update.called == (expected or recovering_base)
     if expected and deadline:
         assert gateway._update.call_args.args[2].startswith('navigation deadline reached;')
     if capability in ('explore', 'search'):
         gateway._update.reset_mock()
         assert not TaskGateway._reconcile(gateway, {**row, 'result': '{"navigation_stopped": false}'}, 10.1)
-        assert not gateway._update.called
+        assert gateway._update.called == recovering_base
 
 
 def test_navigation_pause_with_unconfirmed_stop_expires_owner_lease(system):
@@ -1239,22 +1239,24 @@ class FakeRmf:
         self.states = {}
         self.cancels = []
         self.answer = True
+        self.booking = None
         self.accept_cancel = True
 
     def available(self):
         return True
 
-    def submit(self, waypoint, requester):
+    def submit(self, booking, waypoint, requester):
+        self.booking = booking
         self.submits.append((waypoint, requester))
-        task = f'rmf-{len(self.submits)}'
-        self.states[task] = 'running'
-        self.submit_reply = Future()
-        if self.answer is not None:
-            self.submit_reply.set_result(SimpleNamespace(success=True, task_id=task, message=''))
-        return self.submit_reply
+        if self.answer:
+            self.states[booking] = 'running'
+        return True
 
-    def cancel(self, task, requester):
-        self.cancels.append((task, requester))
+    def submission(self, booking):
+        return self.answer if booking == self.booking else None
+
+    def cancel(self, task):
+        self.cancels.append((task, 'task_api'))
         reply = Future()
         reply.set_result(SimpleNamespace(success=self.accept_cancel))
         return reply
@@ -1262,7 +1264,7 @@ class FakeRmf:
     def drop_cancel(self, future):
         future.cancel()
 
-    def state(self, task):
+    def state(self, task, now):
         return self.states.get(task)
 
     def drop(self, task):
@@ -1285,13 +1287,13 @@ def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
     time.sleep(0.6)
     assert rmf.submits == [('bench', 'test/robot-task-gateway')]
 
-    rmf.states['rmf-1'] = 'succeeded'
+    rmf.states[rmf.booking] = 'succeeded'
     wait(lambda: status()['state'] == 'unknown')
     assert status()['holding_resources']
     peers.publish_stationary_odom = True
     wait(lambda: status()['state'] == 'succeeded')
     assert status()['effect']['source'] == 'rmf'
-    assert not rmf.states.get('rmf-1')
+    assert not rmf.states.get(rmf.booking)
 
 
 def test_rmf_cancel_retries_and_waits_for_terminal_proof_after_restart(system):
@@ -1313,10 +1315,10 @@ def test_rmf_cancel_retries_and_waits_for_terminal_proof_after_restart(system):
     wait(lambda: len(rmf.cancels) > previous)
     assert status()['stop'] != 'confirmed'
     assert len(rmf.submits) == 1
-    assert rmf.cancels[-1][0] == 'rmf-1'
+    assert rmf.cancels[-1][0] == rmf.booking
 
     peers.publish_stationary_odom = True
-    rmf.states['rmf-1'] = 'canceled'
+    rmf.states[rmf.booking] = 'canceled'
     wait(lambda: status()['state'] == 'canceled')
     assert status()['stop'] == 'confirmed'
     assert not status()['holding_resources']
@@ -1332,10 +1334,10 @@ def test_rmf_missing_submit_reply_holds_resources_and_never_resubmits(system):
     wait(lambda: status()['state'] == 'unknown')
     restart(rmf=rmf)
     assert stop()['accepted']
-    wait(lambda: status()['stop'] == 'uncertain')
+    wait(lambda: bool(rmf.cancels))
     assert status()['holding_resources']
-    assert len(rmf.submits) == 1
-    assert not rmf.cancels
+    assert len(rmf.submits) == 1 and rmf.cancels[0][0] == rmf.booking
+    assert status()['stop'] != 'confirmed'
 
 
 def test_rmf_late_submission_receipt_is_used_for_the_original_cancel(system):
@@ -1346,13 +1348,13 @@ def test_rmf_late_submission_receipt_is_used_for_the_original_cancel(system):
     peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
     assert start('navigate', '{"waypoint":"bench"}').ok
     wait(lambda: status()['state'] == 'unknown')
-    assert stop()['accepted'] and not rmf.cancels
-    rmf.submit_reply.set_result(SimpleNamespace(success=True, task_id='rmf-1', message=''))
+    assert stop()['accepted']
+    rmf.answer = True
     wait(lambda: bool(rmf.cancels))
-    assert len(rmf.submits) == 1 and rmf.cancels[0][0] == 'rmf-1'
+    assert len(rmf.submits) == 1 and rmf.cancels[0][0] == rmf.booking
     assert status()['holding_resources']
     peers.publish_stationary_odom = True
-    rmf.states['rmf-1'] = 'canceled'
+    rmf.states[rmf.booking] = 'canceled'
     wait(lambda: status()['stop'] == 'confirmed')
 
 

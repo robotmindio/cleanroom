@@ -8,6 +8,7 @@ setpoints, and evaluates tolerances against physics-produced joint states.
 from __future__ import annotations
 
 import math
+import sqlite3
 import threading
 import time
 
@@ -215,7 +216,15 @@ class SimArmController(Node):
         return feedback
 
     def _execute_recorded(self, goal):
+        try:
+            self._start_guard.begin(goal)
+        except (IndexError, ValueError, sqlite3.Error) as error:
+            with self._reservation:
+                self._goal_reserved = False
+            goal.abort()
+            return self._result(FollowJointTrajectory.Result.INVALID_GOAL, str(error))
         result = self._execute(goal)
+        self._start_guard.finish(goal)
         self._stops.record_terminal(goal, result, arm_stopped=True)
         return result
 
@@ -345,6 +354,7 @@ class SimArmController(Node):
 
     def destroy_node(self):
         self._action.destroy()
+        self._start_guard.close()
         return super().destroy_node()
 
 

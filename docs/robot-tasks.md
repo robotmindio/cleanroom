@@ -28,15 +28,17 @@ even when the goal is clear. Use [the guarded `explore` task](exploration.md) to
 collect observations before retrying navigation. The gateway records the native
 Nav2 failure and its terminal stop for the original task.
 
-With RMF as base authority, the gateway delegates `navigate` to the fleet
-dispatcher as a station task. Supply a `waypoint` from the loaded graph or its
-exact map coordinates. RMF owns the route and timing, so the gateway refuses
-free poses, unresolved targets, `deadline_unix_sec` and `max_travel_m` in this
-mode. After dispatch it holds the task's resources until the fleet reports a
-terminal summary. Cancel acceptance leaves the task stopping until that
-summary arrives. The journal keeps the fleet task ID for restart reconciliation.
-A lost submission reply leaves execution uncertain, holds the resources, and
-does not trigger a second submission.
+With RMF as base authority, the gateway submits a native robot task to the
+configured fleet adapter. The named waypoint must match the approved graph.
+The booking uses the existing gateway UUID and targets this robot; RMF
+retains route and traffic authority. The gateway refuses free poses,
+unresolved targets and local motion budgets in this mode.
+
+Before publication the task journal records the booking ID. The fleet
+adapter publishes booking state to the local receipt collector. Its SQLite
+store survives a gateway restart. Cancellation targets that exact native ID
+even if the submission reply was lost. Resource release requires a terminal
+booking state, fresh stationary odometry and no active navigation.
 
 Admission records the navigation backend and resolves an RMF goal to a station
 name. Journal recovery routes through that recorded owner. An unresolved row
@@ -586,7 +588,11 @@ add a controller acknowledgement for the exact arm reservation and recheck
 their deadline and target at the controller and motor host.
 
 Executor receipts bind a finished action, its result and positive stop fields
-to the original executor instance and action UUID. A replacement executor can
-serve the retained receipt. A missing receipt or an unknown native execution
-identity leaves the resources claimed. RMF tasks require the dispatcher
-terminal state plus fresh stationary odometry and no active Nav2 motion.
+to the original executor instance and action UUID. A replacement can serve
+the retained receipt. The arm controller enrolls MoveIt trajectories against
+the reserved parent before upload. When the parent ends it seals admission
+for that scope and confirms each recorded trajectory stopped. A replacement
+driver can use the original motor-host session and goal ID from a fresh
+terminal observation. Explore and Search can reconcile a lost parent result
+through the independent navigation guard and sustained stationary odometry.
+An unresolved scope retains its resources.

@@ -30,6 +30,7 @@ from lekiwi_rmf.launch_validation import (
     CHOICES, LD06_SERIAL_PORT, PROFILES, launch_topology, permission_timeout, validate_context)
 from lekiwi_rmf.motion_guards import load_base_speed_limits, load_base_test_profile
 from lekiwi_rmf.odometry import BASE_XY_SCALE, BASE_YAW_SCALE
+from lekiwi_rmf.rmf_navigation import RECEIPTS_PORT
 
 # The fleet adapter must read this robot's map->base_footprint TF and Nav2
 # actions. Those live on the primary ROS graph (domain 0); another domain
@@ -228,10 +229,14 @@ def _stack(context):
         Node(package="rmf_traffic_ros2", executable="rmf_traffic_schedule", name="rmf_traffic_schedule_primary", additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen"),
         Node(package="rmf_traffic_ros2", executable="rmf_traffic_blockade", additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen"),
         Node(package="rmf_task_ros2", executable="rmf_task_dispatcher", parameters=[{"bidding_time_window": 2.0}], additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen"),
+        Node(package="lekiwi_rmf", executable="rmf_task_receipts", name="rmf_task_receipts",
+             parameters=[{"fleet_config": selected_fleet_config}],
+             additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen"),
         *gated(rmf_owner_guard, "RMF ownership", [Node(
             package="free_fleet_adapter", executable="fleet_adapter.py",
             arguments=["-c", selected_fleet_config, "-n", selected_nav_graph,
-                       "--zenoh-config", config("zenoh_fleet_client.json5")],
+                       "--zenoh-config", config("zenoh_fleet_client.json5"),
+                       "--server_uri", f"ws://127.0.0.1:{RECEIPTS_PORT}"],
             additional_env={"ROS_DOMAIN_ID": RMF_DOMAIN}, output="screen",
         )]),
     ]
@@ -377,6 +382,8 @@ def _stack(context):
                         {"use_sim_time": sim,
                          # RMF owns base motion when it runs; TaskApi delegates navigate to it.
                          "base_authority": "rmf" if topology.start_rmf else "gateway",
+                         **({"rmf_fleet_config": selected_fleet_config, "nav_graph_file": selected_nav_graph}
+                            if topology.start_rmf else {}),
                          "allow_unreserved_skill_base": flag("skill_acquisition"),
                          # The footprint Nav2 runs and the claw calibration MoveIt applies (none in simulation).
                          "navigation_params_file": params_file,

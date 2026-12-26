@@ -1,7 +1,9 @@
-"""Start authorization for time-limited reaches, shared by both arm controllers."""
+"""Controller-owned authorization and stop proof for managed MoveIt motion."""
 
 import json
 import math
+from pathlib import Path
+import sqlite3
 from threading import Lock
 import time
 
@@ -10,60 +12,151 @@ from std_msgs.msg import String
 from unique_identifier_msgs.msg import UUID
 
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS
+from lekiwi_rmf.srv import GetExecutionStop
+from lekiwi_rmf.store_lock import lock_store
 
 ARM_START_ACK = '/robot/arm/reach_guarded'
+ARM_SCOPE_STOP = '/robot/arm/managed_stop'
+TERMINAL = {'succeeded', 'aborted', 'canceled'}
 
 
 class ArmStartGuard:
     def __init__(self, node, *, callback_group=None):
         self._lock = Lock()
-        self._reach = None
-        self._valid = True
+        self._scope = None
         self._seen = 0.0
+        self._host_proof = None
+        self._logger = node.get_logger()
+        path = Path.home() / '.ros/lekiwi-execution-stops' / f'arm-scope-{node.context.get_domain_id()}.sqlite3'
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._owner = lock_store(path)
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        path.chmod(0o600)
+        with self._db:
+            self._db.execute('CREATE TABLE IF NOT EXISTS scopes (id TEXT PRIMARY KEY, sealed INTEGER NOT NULL)')
+            self._db.execute('''CREATE TABLE IF NOT EXISTS children (
+                id TEXT PRIMARY KEY, parent TEXT NOT NULL, session TEXT, host_id INTEGER, stopped INTEGER NOT NULL
+            )''')
+        self._valid = not self._db.execute(
+            'SELECT 1 FROM scopes WHERE sealed=0 UNION ALL SELECT 1 FROM children WHERE stopped=0 LIMIT 1'
+        ).fetchone()
         self._ack = node.create_publisher(UUID, ARM_START_ACK, 10)
         node.create_subscription(
             String, '/robot/resources', self._resources,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
             callback_group=callback_group,
         )
+        node.create_service(GetExecutionStop, ARM_SCOPE_STOP, self._read, callback_group=callback_group)
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+            self._owner.close()
+
+    @staticmethod
+    def _parse(message):
+        snapshot = json.loads(message.data)
+        if snapshot['schema'] != 1:
+            raise ValueError('unsupported resource snapshot')
+        arm = snapshot['resources']['arm']
+        scope = arm.get('moveit') if arm is not None else None
+        if scope is None:
+            return None
+        identifier = bytes.fromhex(scope['goal_id'])
+        deadline, joints = scope['deadline_unix_sec'], scope['joints']
+        if (len(identifier) != 16 or type(scope['seal']) is not bool
+                or (deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)))
+                or not isinstance(joints, dict) or not joints or set(joints) - set(ARM_JOINTS)
+                or any(type(value) not in (int, float) or not math.isfinite(value) for value in joints.values())):
+            raise ValueError('invalid managed arm scope')
+        return scope
 
     def _resources(self, message):
         try:
-            snapshot = json.loads(message.data)
-            if snapshot['schema'] != 1:
-                raise ValueError('unsupported resource snapshot')
-            arm = snapshot['resources']['arm']
-            reach = arm.get('bounded_reach') if arm is not None else None
-            identifier = None
-            if reach is not None:
-                identifier = bytes.fromhex(reach['goal_id'])
-                deadline, joints = reach['deadline_unix_sec'], reach['joints']
-                if (len(identifier) != 16 or type(deadline) not in (int, float) or not math.isfinite(deadline)
-                        or not isinstance(joints, dict) or not joints or set(joints) - set(ARM_JOINTS)
-                        or any(type(value) not in (int, float) or not math.isfinite(value)
-                               for value in joints.values())):
-                    raise ValueError('invalid bounded reach')
-        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            scope = self._parse(message)
+            with self._lock, self._db:
+                if scope is None:
+                    # Ended and rejected plans have no further permission to issue children.
+                    self._db.execute('UPDATE scopes SET sealed=1 WHERE sealed=0')
+                    sealed = True
+                else:
+                    self._db.execute('INSERT OR IGNORE INTO scopes VALUES (?, ?)',
+                                     (scope['goal_id'], scope['seal']))
+                    if scope['seal']:
+                        self._db.execute('UPDATE scopes SET sealed=1 WHERE id=?', (scope['goal_id'],))
+                    sealed, = self._db.execute('SELECT sealed FROM scopes WHERE id=?', (scope['goal_id'],)).fetchone()
+                self._scope, self._seen, self._valid = scope, time.monotonic(), True
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError, sqlite3.Error) as error:
             with self._lock:
                 self._valid = False
+            self._logger.warning(f'arm execution scope unavailable: {error}', throttle_duration_sec=5)
             return
-        with self._lock:
-            self._reach, self._seen, self._valid = reach, time.monotonic(), True
-        if identifier is not None and deadline > time.time():
-            self._ack.publish(UUID(uuid=list(identifier)))
+        if not sealed:
+            self._ack.publish(UUID(uuid=list(bytes.fromhex(scope['goal_id']))))
+
+    def _deadline(self, trajectory):
+        if not self._valid:
+            raise ValueError('arm resource snapshot is invalid or not yet established')
+        scope = self._scope
+        if scope is None:
+            if self._db.execute('SELECT 1 FROM children WHERE stopped=0 LIMIT 1').fetchone():
+                raise ValueError('a previously authorized arm trajectory has no stop proof')
+            return None
+        if self._db.execute('SELECT 1 FROM children WHERE stopped=0 AND parent!=? LIMIT 1',
+                            (scope['goal_id'],)).fetchone():
+            raise ValueError('a previously authorized arm trajectory has no stop proof')
+        expires = scope['deadline_unix_sec']
+        sealed, = self._db.execute('SELECT sealed FROM scopes WHERE id=?', (scope['goal_id'],)).fetchone()
+        if sealed or time.monotonic() - self._seen >= 1.0 or expires is not None and time.time() >= expires:
+            raise ValueError('managed arm authorization expired or sealed')
+        target = dict(zip(trajectory.joint_names, trajectory.points[-1].positions))
+        if any(name not in target or abs(target[name] - value) > 0.01 for name, value in scope['joints'].items()):
+            raise ValueError('arm trajectory does not end at the reserved target')
+        return expires
 
     def deadline(self, trajectory):
-        """A bounded child must finish at the reserved target and start before its deadline."""
         with self._lock:
-            valid, reach, seen = self._valid, self._reach, self._seen
-        if not valid:
-            raise ValueError('arm resource snapshot is invalid')
-        if reach is None:
-            return None
-        if time.monotonic() - seen >= 1.0 or time.time() >= reach['deadline_unix_sec']:
-            raise ValueError('bounded reach authorization expired')
-        target = dict(zip(trajectory.joint_names, trajectory.points[-1].positions))
-        expected = reach['joints']
-        if any(name not in target or abs(target[name] - value) > 0.01 for name, value in expected.items()):
-            raise ValueError('arm trajectory does not end at the reserved reach target')
-        return reach['deadline_unix_sec']
+            return self._deadline(trajectory)
+
+    def begin(self, goal):
+        """Enroll the child before any controller may send a motion command."""
+        with self._lock, self._db:
+            self._deadline(goal.request.trajectory)
+            if self._scope is not None:
+                self._db.execute('INSERT INTO children VALUES (?, ?, NULL, NULL, 0)',
+                                 (bytes(goal.goal_id.uuid).hex(), self._scope['goal_id']))
+
+    def bind_host(self, goal, session, host_id):
+        """Bind the exact motor-host attempt before upload, for recovery after a driver restart."""
+        with self._lock, self._db:
+            deadline = self._deadline(goal.request.trajectory)
+            self._db.execute('UPDATE children SET session=?, host_id=? WHERE id=?',
+                             (session, host_id, bytes(goal.goal_id.uuid).hex()))
+            return deadline
+
+    def finish(self, goal):
+        with self._lock, self._db:
+            self._db.execute('UPDATE children SET stopped=1 WHERE id=?', (bytes(goal.goal_id.uuid).hex(),))
+
+    def observe_host(self, session, status):
+        if status is None or status['state'] not in TERMINAL:
+            return
+        proof = session, status['id']
+        with self._lock:
+            if self._host_proof == proof:
+                return
+            with self._db:
+                self._db.execute('UPDATE children SET stopped=1 WHERE stopped=0 AND session=? AND host_id=?', proof)
+            self._host_proof = proof
+
+    def _read(self, request, response):
+        parent = bytes(request.goal_id).hex()
+        if request.executor_id != parent:
+            return response
+        with self._lock:
+            row = self._db.execute(
+                '''SELECT sealed AND NOT EXISTS (SELECT 1 FROM children WHERE parent=? AND stopped=0)
+                   FROM scopes WHERE id=?''', (parent, parent)
+            ).fetchone()
+        response.finished = response.arm_stopped = bool(row and row[0])
+        return response

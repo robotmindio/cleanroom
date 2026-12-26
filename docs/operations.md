@@ -147,6 +147,18 @@ The tool checks the sealed release's readers on disposable copies before
 activating the opening generation. Select the matching sealed release on
 each host before the next start.
 
+Run the data rehearsal on a retained, sealed opening backup before the
+coordinated cutover:
+
+```bash
+scripts/robot-data.py rehearse OPENING_BACKUP   --release OPENING_SHA --sealed-release OPENING_COMPUTE_RELEASE
+```
+
+The candidate tool restores the opening generation, migrates the copies with
+its own readers and restores the opening generation again in a private
+temporary home. Its report includes the input manifest digest and all three
+verification results.
+
 An in-place format migration preserves the observation epoch when the retained
 head and capture identities match. An older or detached snapshot starts a new
 epoch and updates the restored spatial cursor with it. External consumers restart

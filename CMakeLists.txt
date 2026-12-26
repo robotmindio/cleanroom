@@ -7,7 +7,7 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME} "action/Explore.action" "action/RunSkill.action" "action/Search.action"
-  "srv/TaskApi.srv" "srv/GetExecutionStop.srv"
+  "srv/TaskApi.srv" "srv/GetExecutionStop.srv" "srv/GetRmfTask.srv"
   "srv/QueryObservations.srv" "srv/GetObservationEvidence.srv" "srv/PinObservationEvidence.srv"
   "srv/PrepareObservationEvidence.srv"
   "srv/QuerySpatial.srv" "srv/SetPerceptionQuery.srv" "srv/ApplyPerceptionProfile.srv"
@@ -68,6 +68,7 @@ install(PROGRAMS lekiwi_rmf/scan_self_filter.py DESTINATION lib/${PROJECT_NAME} 
 install(PROGRAMS lekiwi_rmf/moveit_cloud_gate.py DESTINATION lib/${PROJECT_NAME} RENAME moveit_cloud_gate)
 install(PROGRAMS lekiwi_rmf/safety_supervisor.py DESTINATION lib/${PROJECT_NAME} RENAME safety_supervisor)
 install(PROGRAMS lekiwi_rmf/arm_workspace_monitor.py DESTINATION lib/${PROJECT_NAME} RENAME arm_workspace_monitor)
+install(PROGRAMS lekiwi_rmf/rmf_task_receipts.py DESTINATION lib/${PROJECT_NAME} RENAME rmf_task_receipts)
 install(PROGRAMS lekiwi_rmf/rmf_owner_guard.py DESTINATION lib/${PROJECT_NAME} RENAME rmf_owner_guard)
 install(PROGRAMS
   scripts/arm_calibration.py

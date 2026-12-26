@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import dataclasses
 import math
+import sqlite3
 import os
 import signal
 import threading
@@ -395,10 +396,8 @@ class ArmTrajectoryBridge:
                 with node.trajectory_lock:
                     current = node.trajectory is goal
                 if current:
-                    if deadline is not None and (
-                        time.time() >= deadline or node.arm_start_guard.deadline(goal_handle.request.trajectory) != deadline
-                    ):
-                        raise RuntimeError("bounded reach authorization expired before upload")
+                    if node.arm_start_guard.bind_host(goal_handle, goal.host_session, goal.host_id) != deadline:
+                        raise RuntimeError("arm authorization changed before upload")
                     response = node.torque.trajectory_request(
                         TorqueCommand.TRAJECTORY_START, session=goal.host_session, trajectory={
                             "id": goal.host_id, "names": list(names), "points": requested_points,
@@ -687,15 +686,31 @@ class LeKiwiDriver(Node):
             cancel_callback=lambda _: CancelResponse.ACCEPT,
             callback_group=ReentrantCallbackGroup(),
         )
+        self.create_timer(0.05, self._observe_arm_stop, callback_group=self.safety_callback_group)
         self.create_timer(0.05, self.update)
         self.get_logger().info(f"Connected to LeKiwi host at {remote_ip}")
         self.get_logger().info(f"Accepting guarded base commands from {self.cmd_vel_topic}")
         self.publish_safety("DISARMED")
 
     async def _execute_arm(self, goal):
+        try:
+            self.arm_start_guard.begin(goal)
+        except (IndexError, ValueError, sqlite3.Error) as error:
+            goal.abort()
+            return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.INVALID_GOAL,
+                                                error_string=str(error))
         result = await self.arm_trajectories.execute(goal)
-        self.arm_stops.record_terminal(goal, result, arm_stopped=result.error_code != STOP_UNCONFIRMED)
+        stopped = result.error_code != STOP_UNCONFIRMED
+        if stopped:
+            self.arm_start_guard.finish(goal)
+        self.arm_stops.record_terminal(goal, result, arm_stopped=stopped)
         return result
+
+    def _observe_arm_stop(self):
+        token = self.last_observation_token
+        age = (self.get_clock().now() - self.last_fresh).nanoseconds / 1e9
+        if token is not None and 0 <= age <= self.link_timeout:
+            self.arm_start_guard.observe_host(token[1], self.robot.arm_trajectory_status)
 
     def _init_state(self, settings, *, robot, torque, arm_calibration_file, initial_pose, now):
         """Set the plain runtime state: no ROS entities, so tests reuse it unchanged."""
@@ -1553,6 +1568,7 @@ class LeKiwiDriver(Node):
                     raise
         finally:
             self.trajectory_server.destroy()
+            self.arm_start_guard.close()
             self.robot.disconnect()
         return super().destroy_node()
 

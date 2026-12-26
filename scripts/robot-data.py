@@ -5,6 +5,7 @@
   backup DEST        snapshot the stopped owners' journals and records together
   restore BACKUP     verify the backup, keep the replaced files, restore, rebuild indexes and verify
   recover            complete or undo an interrupted restore
+  rehearse BACKUP    exercise opening, candidate and rollback readers on disposable copies
   require-settled    refuse release cutover while queued or executing tasks remain
   verify             check the required stores, schema, integrity, cursors and evidence
 
@@ -20,12 +21,12 @@ import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from lekiwi_rmf.robot_data import audit, backup, recover, require_settled, restore, verify  # noqa: E402
+from lekiwi_rmf.robot_data import audit, backup, recover, rehearse, require_settled, restore, verify  # noqa: E402
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('audit', 'backup', 'restore', 'recover', 'require-settled', 'verify'))
+    parser.add_argument('command', choices=('audit', 'backup', 'restore', 'recover', 'rehearse', 'require-settled', 'verify'))
     parser.add_argument('path', nargs='?', type=Path, help='backup destination (backup) or backup directory (restore)')
     parser.add_argument('--home', type=Path, default=Path.home())
     parser.add_argument('--domain', type=int, default=int(os.environ.get('ROS_DOMAIN_ID', '0') or 0))
@@ -37,7 +38,7 @@ def main(argv=None):
     parser.add_argument('--sealed-release', type=Path, help='sealed compute release that will open the rollback data')
     parser.add_argument('--rtabmap', type=Path, help='managed graph path for coordinated backup, restore, recovery and verification')
     args = parser.parse_args(argv)
-    if (args.path is None) == (args.command in ('backup', 'restore')):
+    if (args.path is None) == (args.command in ('backup', 'restore', 'rehearse')):
         parser.error(f'{args.command} {"needs" if args.path is None else "takes no"} path')
     if not 0 <= args.domain <= 232:
         parser.error('--domain must be within 0..232')
@@ -46,10 +47,10 @@ def main(argv=None):
     if args.revision and (args.command != 'backup' or len(args.revision) != 40
                           or any(c not in '0123456789abcdef' for c in args.revision)):
         parser.error('--revision requires backup and a full 40-character Git SHA')
-    if (args.release or args.sealed_release) and args.command != 'restore':
-        parser.error('--release and --sealed-release apply only to restore')
-    if bool(args.release) != bool(args.sealed_release):
-        parser.error('paired rollback needs both --release and --sealed-release')
+    if (args.release or args.sealed_release) and args.command not in ('restore', 'rehearse'):
+        parser.error('--release and --sealed-release apply to restore and rehearse')
+    if bool(args.release) != bool(args.sealed_release) or args.command == 'rehearse' and not args.release:
+        parser.error('paired rollback and rehearsal need both --release and --sealed-release')
     if args.rtabmap is not None and args.command not in ('backup', 'restore', 'recover', 'verify'):
         parser.error('--rtabmap applies to backup, restore, recover and verify')
     failed = False
@@ -64,6 +65,8 @@ def main(argv=None):
             failed = not result['verification']['healthy']
         elif args.command == 'recover':
             result = recover(args.home, rtabmap=args.rtabmap)
+        elif args.command == 'rehearse':
+            result = rehearse(args.path, args.sealed_release, args.release)
         elif args.command == 'require-settled':
             require_settled(args.home, domain=args.domain, sim=args.sim)
             result = {'settled': True}
