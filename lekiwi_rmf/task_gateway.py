@@ -829,6 +829,9 @@ class TaskGateway(Node):
             task = self._row(holder['task_id'])
             if task is None or not task['dispatched'] or task['state'] not in ('starting', 'running'):
                 return 'none'
+            result = json.loads(task['result'])
+            if result.get('arm_parent_terminal') is True or result.get('base_parent_terminal') is True:
+                return 'none'
             if task['capability'] in ('navigate', 'explore', 'search'):
                 return 'navigation'
             return 'skill' if task['capability'] == 'skill' else 'none'
@@ -1032,8 +1035,8 @@ class TaskGateway(Node):
                         result = json.loads(row['result'])
                         field = 'arm_parent_terminal' if row['capability'] in ARM_SCOPED else 'base_parent_terminal'
                         if result.get(field) is not True:
-                            self._update(row['id'], 'unknown', 'executor ended; awaiting independently verified stop',
-                                         {**result, field: True}, 'result_unconfirmed')
+                            self._update(row['id'], row['state'], row['detail'],
+                                         {**result, field: True}, result.get('reason_code'))
                             self._publish_resources()
                 self._lookup_result(row)
 
@@ -1182,7 +1185,10 @@ class TaskGateway(Node):
         self._finish_stop_receipt(row, {**result, 'termination_confirmed': True})
 
     def _lookup_arm_stop(self, row, now):
-        if json.loads(row['result']).get('arm_parent_terminal') is not True:
+        result = json.loads(row['result'])
+        if result.get('arm_parent_terminal') is not True:
+            return
+        if result.get('native_state') not in TERMINAL and now - self._terminal_seen.setdefault(row['id'], now) < 3.0:
             return
         identifier, goal = row['id'], bytes(row['goal_id'])
         key = ('arm_stop', identifier)
@@ -1448,10 +1454,10 @@ class TaskGateway(Node):
                 continue
             if row['state'] == 'unknown':
                 self._lookup_stop_receipt(row, now)
-                if capability in ('explore', 'search') and self._recover_base_scope(row, now):
-                    continue
-                if capability in ARM_SCOPED:
-                    self._lookup_arm_stop(row, now)
+            if capability in ('explore', 'search') and self._recover_base_scope(row, now):
+                continue
+            if capability in ARM_SCOPED:
+                self._lookup_arm_stop(row, now)
             # Result calls wait through execution; only expire after observed termination.
             for kind in ('cancel', 'result'):
                 key = (kind, identifier)

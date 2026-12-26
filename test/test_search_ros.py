@@ -328,7 +328,7 @@ def test_a_label_outside_the_query_is_searched_only_once_the_profile_confirms_it
     assert report['cause'] is None and report['perception']['label_supported']
     assert report['negative_evidence']['ignored_other_query'] >= 1
     newest = {record['id']: record for record in perception.records}
-    assert all(newest[identifier]['query'] == {'labels': ['keys']} for identifier in report['found']['evidence_ids'])
+    assert all(newest[identifier]['query'] == make_query(['keys']).document() for identifier in report['found']['evidence_ids'])
 
 
 @pytest.mark.parametrize('search_graph', [('chair',)], indirect=True)

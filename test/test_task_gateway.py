@@ -593,7 +593,7 @@ def test_terminal_task_releases_lost_transport_requests(tmp_path):
             _queried={(kind, 'task'): 0 for kind in futures},
             _result_clients={'explore': result_client}, _cancel_clients={'explore': cancel_client},
             _stop_clients={'explore': stop_client},
-            _recovering={'task'}, _sent={'task'}, _started={'task': 0}, _terminal_seen={'task': 0},
+            _recovering={'task'}, _sent={'task'}, _started={'task': 0}, _terminal_seen={'task': 0}, _base_stop_since={},
             _pausing=set(), _pause_started={}, _unknown_results={}, _unknown_cancels={}, _unknown_since={},
             _budget=LatencyBudget('task'), _admitted_at={}, _dispatched_at={'task': 0.})
         gateway._release_requests = lambda task, row: TaskGateway._release_requests(gateway, task, row)
