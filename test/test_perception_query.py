@@ -141,8 +141,9 @@ class Harness:
         self.thread.start()
         wait(lambda: self.source.get_subscription_count() >= 1 and self.client.service_is_ready())
 
-    def set_query(self, labels, expected='', **fields):
-        future = self.client.call_async(SetPerceptionQuery.Request(labels=labels, expected_revision=expected, **fields))
+    def set_query(self, labels, expected='', *, operation=SetPerceptionQuery.Request.SET, **fields):
+        future = self.client.call_async(SetPerceptionQuery.Request(
+            operation=operation, labels=labels, expected_revision=expected, **fields))
         wait(future.done)
         return future.result()
 
@@ -311,7 +312,7 @@ def test_closed_primary_rejects_queries(monkeypatch, tmp_path):
     rclpy.init(context=context)
     node = object_detector.ObjectDetector(context=context)
     try:
-        response = node._set_query(SetPerceptionQuery.Request(labels=['spoon']), SetPerceptionQuery.Response())
+        response = node._set_query(SetPerceptionQuery.Request(operation=SetPerceptionQuery.Request.SET, labels=['spoon']), SetPerceptionQuery.Response())
         assert not response.success and 'closed vocabulary' in response.detail and response.revision == ''
         # Nor can a search's reservation ask it for a label.
         node._resources_message(String(data=json.dumps({'schema': 1, 'resources': {'perception_query': {

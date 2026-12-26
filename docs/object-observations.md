@@ -135,7 +135,8 @@ the fallback serves every frame.
 ## Open-vocabulary query
 
 The detector owns the active query and exposes its operations through
-`/robot/perception/set_query` (`lekiwi_rmf/srv/SetPerceptionQuery`). Commissioning `SET` replaces the unreserved query. An
+`/robot/perception/set_query` (`lekiwi_rmf/srv/SetPerceptionQuery`). Every
+call names its operation. Commissioning `SET` replaces the unreserved query. An
 expected revision fences concurrent commissioning changes. Empty labels and
 concepts select the tracked default. `part_of` ties parts to their whole and
 `concept_revisions` selects learned concepts. Robot workflows use `ACQUIRE`

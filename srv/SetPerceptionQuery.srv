@@ -1,8 +1,9 @@
 # Commissioning SET changes the detector's unreserved query.
 # ACQUIRE and RELEASE manage an exact workflow lease without returning its saved query.
-uint8 SET=0
-uint8 ACQUIRE=1
-uint8 RELEASE=2
+# Operation 0 is invalid, including requests that omit the operation.
+uint8 SET=1
+uint8 ACQUIRE=2
+uint8 RELEASE=3
 uint8 operation
 # The lease ID and absolute Unix deadline are required by ACQUIRE. RELEASE needs the ID only.
 string lease_id

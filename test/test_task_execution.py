@@ -649,17 +649,18 @@ def test_reserved_perception_query_refuses_direct_changes():
     detector._detector = SimpleNamespace(default_query=query)
     detector._publish_profile = lambda: None
     detector.get_logger = lambda: SimpleNamespace(warning=print, info=print, error=print)
+    omitted = detector._set_query(SetPerceptionQuery.Request(labels=['mug']), SetPerceptionQuery.Response())
+    assert not omitted.success and not omitted.retryable and detector._query is query
+    request = SetPerceptionQuery.Request(operation=SetPerceptionQuery.Request.SET, labels=['mug'])
     message = String(data=json.dumps({'schema': 1, 'resources': {'base': holder, 'perception_query': holder}}))
     ObjectDetector._resources_message(detector, message)
-    response = ObjectDetector._set_query(detector, SetPerceptionQuery.Request(labels=['mug']),
-                                         SetPerceptionQuery.Response())
+    response = detector._set_query(request, SetPerceptionQuery.Response())
     assert not response.success and response.retryable and detector._query is query
     ObjectDetector._resources_message(detector, String(data='not json'))
     assert detector._query_holder == {'task_id': 'unknown'}
     ObjectDetector._resources_message(detector, String(data=json.dumps(
         {'schema': 1, 'resources': {'base': None, 'perception_query': None}})))
-    response = ObjectDetector._set_query(detector, SetPerceptionQuery.Request(labels=['mug']),
-                                         SetPerceptionQuery.Response())
+    response = detector._set_query(request, SetPerceptionQuery.Response())
     assert response.success and list(response.labels) == ['mug']
 
 
