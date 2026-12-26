@@ -599,6 +599,7 @@
   "parameters": {
    "allow_experimental": false,
    "base_command_topic": "/cmd_vel_manual",
+   "base_odometry_topic": "/wheel/odometry",
    "base_stop_sec": 0.5,
    "max_observation_age_sec": 0.5,
    "use_sim_time": false

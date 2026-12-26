@@ -457,7 +457,7 @@ def test_stack_readiness_keeps_the_rpc_timeout_and_retries_a_lost_reply(monkeypa
     from types import SimpleNamespace
     import lekiwi_rmf.stack_readiness as module
 
-    now, replies = [0.0], []
+    now, replies, expired = [0.0], [], []
     monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
 
     def request(_):
@@ -465,11 +465,12 @@ def test_stack_readiness_keeps_the_rpc_timeout_and_retries_a_lost_reply(monkeypa
         return replies[-1]
 
     node = SimpleNamespace(_lifecycle_clients={'planner_server': SimpleNamespace(
-        service_is_ready=lambda: True, call_async=request)}, requests={}, states={}, _lifecycle_next_query={})
+        service_is_ready=lambda: True, call_async=request, remove_pending_request=expired.append)},
+        requests={}, states={}, _lifecycle_next_query={})
     for stamp in (0., .25, 1., 2.99):
         now[0] = stamp
         assert 'not confirmed active' in module.StackReadiness.reason(node, armed=False, exploration=False)
     assert len(replies) == 1
     now[0] = 3.
     assert 'not confirmed active' in module.StackReadiness.reason(node, armed=False, exploration=False)
-    assert len(replies) == 2 and replies[0].cancelled()
+    assert len(replies) == 2 and replies[0].cancelled() and expired == replies[:1]

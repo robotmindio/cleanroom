@@ -538,39 +538,27 @@ behavior remain in force.
 `/robot/observations/prepare` (`PrepareObservationEvidence`) is an explicit
 mutation: it selects the newest two distinct captures for a camera and admitted
 model/profile pairs, verifies the stored JPEG hashes, and reserves them under
-the existing pin quota in one serialized store operation. It does not decide
-whether a goal was found. Its response contains the native records, owned pin
-receipt and both private JPEGs; callers must keep the image bytes out of
-workflow history and independently enforce label, ambiguity, geometry, motion,
-policy, cancellation and final freshness checks.
+the pin quota in one serialized store operation. The response contains the
+native records, owned pin receipt, and each JPEG's verified digest and actual
+size. The robot recomputes SHA-256 from the stored bytes before pinning and
+returns `verification: "native_sha256_v1"` for each record. A corrupt JPEG
+produces neither a successful receipt nor a new reservation.
 
-An explicitly opted-in consumer may request `evidence_format: "native_sha256_v1"`
-to keep JPEGs at their authoritative store. The same operation still reads each
-JPEG and recomputes SHA-256 before pinning; it returns the actual byte size and
-digest with `verification: "native_sha256_v1"` instead of `data_base64`, and
-echoes the format at the response root. This is a native verification receipt,
-not an independent hash calculation by the remote consumer. Accept it only
-from the configured, authenticated robot authority and compare its digest and
-actual size with each immutable observation. Goal binding, live pins and final
-freshness remain consumer checks. The ordinary evidence service still retrieves
-the original JPEG for inspection or identity reidentification.
+The caller accepts the receipt from the configured, authenticated robot
+authority and compares it with each immutable observation. Fiber verifies the
+goal, evidence window, live pins and final freshness. The evidence service
+retrieves a JPEG for explicit inspection or reidentification.
 
-Omitting the format preserves the existing JPEG response byte-for-byte. Invalid
-formats are rejected, and a corrupt stored JPEG produces no successful receipt
-or new reservation in either representation.
-
-The optional `config/fiber_native_evidence_receipts.json` is an additive
-integration-config patch, applied through Fiber's owning API after verifying
-that this native format is installed. Preserve the full existing configuration
-and credentials when applying it; an integration PUT replaces its document.
-The ordinary perception integration patch continues to require JPEGs by default.
+`config/fiber_perception_integration.json` declares the ROS endpoints and the
+receipt format. Apply it through Fiber's owning API during the coordinated
+release. Include the existing integration settings and credentials in the PUT,
+which replaces the configuration document.
 
 The strict JSON request contains `request_id` (goal prefix, at most 63 ASCII
 alphanumeric/underscore/hyphen characters), `camera_id`, `recognizers` (up to
-17 `[model_sha256, profile_revision]` pairs), `after` (capture Unix seconds),
-and `max_age_sec` (positive, at most 5, the widest evidence window a tracked profile
-admits). An empty profile revision admits only
-legacy records without a revision. Missing or stale pairs return no evidence
-and create no reservation. Each pair's receipt appends the SHA-256 of its sorted
+17 distinct `[model_sha256, profile_revision]` pairs), `after` (capture Unix seconds),
+`max_age_sec` (positive, at most 5 seconds), and `evidence_format` with value
+`native_sha256_v1`. A missing or stale pair of captures returns empty evidence
+and creates no reservation. Each pair's receipt appends the SHA-256 of its sorted
 JSON ID array to the goal prefix, matching Fiber's immutable per-pair identity.
 The service uses the existing retention, corruption and half-quota protections.

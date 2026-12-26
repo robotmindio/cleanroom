@@ -14,9 +14,17 @@ float64 target_coverage
 # Candidate thresholds in [0, 1]. Zero imposes no threshold.
 float64 minimum_score
 float64 minimum_blue_fraction
+# Limits the whole request, including queueing and recoverable pauses. Zero omits the wall deadline.
+float64 deadline_unix_sec
+# Empty selects the tracked instrument. Otherwise constrain the camera and exact model/profile pairs.
+string camera_id
+string[] model_sha256s
+string[] proposal_revisions
 ---
 # Complete means found, or the target coverage was reached without finding it.
 bool complete
+# True only when there is no live or unresolved child navigation goal.
+bool navigation_stopped
 # found, coverage_reached, inaccessible, budget_exhausted, incapable, unmapped, canceled or failed.
 string outcome
 string message

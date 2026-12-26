@@ -114,32 +114,48 @@ robot-local classes; retention references the parameter that enforces it.
 `scripts/robot-data.py audit` reports anything more permissive than its class.
 The object map is working memory inside the spatial memory store, which
 `config/data_retention.yaml` lists as a backed-up store and not as a class.
-Backups snapshot the task journal, observation store (records and evidence),
-spatial memory and arm calibration with SQLite's online backup, and list model
-and skill files by size and digest; weights are reinstalled from their pinned
-sources. The RTAB-Map database is not included; snapshot it with
+Backups snapshot the task journal, observation records and evidence, spatial
+memory and arm calibration together. Each database owner holds an exclusive
+process lock while running. Backup and restore acquire all three database locks
+before copying, so the spatial observation cursor cannot advance past the saved
+observation sequence. Model and skill manifests contain sizes and digests for
+reinstalling the pinned artifacts. Snapshot the separate RTAB-Map database with
 `scripts/rtabmap-db-maintenance.py --backup SOURCE DESTINATION`.
 
-Restore and verify:
+1. Secure the arm and stop the compute stack according to the
+   [deployment runbook](real-robot.md#coordinated-split-deployment). Stop manual ROS
+   launchers and end calibration before working on their files.
+2. Run `scripts/robot-data.py backup <backup>` for the active ROS domain.
+   `scripts/robot-data.py restore <backup>` checks the hashes and validates
+   every staged store before activation. Offline migration preserves the journal
+   task IDs, pending cancellation intent, receipts and resource reservations.
+3. Restore keeps the original files beside their replacements as
+   `<name>.pre-restore-<UTC>`. On a replacement failure it restores all original
+   members. If the process is killed or the machine loses power, the durable
+   transaction record keeps the database owners fenced. Run
+   `scripts/robot-data.py recover` with the stack still stopped. Recovery either
+   restores the original generation or completes an already committed activation.
+4. `scripts/robot-data.py verify` checks the three database layouts, integrity,
+   spatial observation cursor and canonical observation documents against their
+   evidence. Restore rebuilds indexes on staged copies. The verification reports
+   `visual_evidence=verified` with at least one record when every image digest
+   matches. Missing or damaged images remain unavailable as evidence.
 
-1. Stop the robot services (`scripts/ros-stop.sh`); restore refuses a store
-   whose node holds its lock, and spatial memory has no lock of its own.
-2. `scripts/robot-data.py restore <backup>` checks every file against the
-   backup manifest and prepares older task journals on the staging copy.
-   It verifies the journal's current layout and integrity before replacing
-   stores, then keeps each replaced file as `<name>.pre-restore-<UTC>`.
-3. Verification runs `integrity_check`, checks each schema version against what
-   its owner opens, rebuilds the indexes (`REINDEX`) and recomputes every
-   observation's evidence digest. `visual_evidence` is `verified` only when
-   every record matched its image; records restored without matching images
-   recover history but report `unverified`. Exit status 1 on any failure.
+Deployment prepares an older format before selecting the release and logs the
+opening backup path with the previous release SHA. Keep the backup with that
+sealed release until its rollback window closes. A rollback across a data
+format change restores the opening backup with
+`scripts/robot-data.py restore <opening-backup> --release <previous-release-sha>`
+while both stacks are stopped. Use the matching sealed source and install on
+both machines for the next start. The explicit rollback command refuses a
+backup for another release and requires settled native tasks. See
+[real-robot deployment and rollback](real-robot.md#coordinated-split-deployment).
 
-Before starting a release against an older installed task journal, take a
-private backup with `scripts/robot-data.py backup <backup>` and restore it
-through the steps above while admission is held. Keep the opening backup for
-rollback. The gateway opens the current schema and rejects an unprepared
-journal. Existing task IDs, pending cancellations and resource reservations
-carry through the staged restore.
+An in-place format migration preserves the observation epoch when the retained
+head and capture identities match. An older or detached snapshot starts a new
+epoch and updates the restored spatial cursor with it. External consumers restart
+from cursor zero for the new epoch, so sequence numbers can repeat without
+skipping captures.
 
 ## Disk budget and automatic cleanup
 
@@ -178,7 +194,7 @@ timer runs once a day, and `stage-release.sh` refuses to start under 1 GB
 | `/robot/tasks/v2/*`, `/robot/capabilities` | `robot_tasks` | Fiber robot connector | Schema 2 task requests and original task IDs for status and cancellation |
 | Observation store (`user_version` 1), documents and `/robot/observations/*` (`schema` 1) | `object_observations` | Fiber sighting importer, search evidence | IDs are content digests; a reused ID with other content is refused |
 | `robotmind.spacetime/1` | `spatial_memory` | Knowledge spacetime memory, search | Shared conventions in [spatial memory](spatial-memory.md) |
-| `lekiwi.object_map/1` (`/robot/objects/query`; tables of spatial database version 3) | `spatial_memory` | `robot_tasks` object targets; allow-listed for Fiber | `robot_tasks` refuses an answer under another schema; versioned offline restore prepares older spatial databases |
+| `lekiwi.object_map/1` (`/robot/objects/query`; tables of spatial database version 4) | `spatial_memory` | `robot_tasks` object targets; allow-listed for Fiber | `robot_tasks` refuses an answer under another schema; versioned offline restore prepares older spatial databases |
 | `/robot/perception/profile` (`schema` 1) | `object_detector` | search, Fiber | Every frame records the model and query revision it ran under |
 | Perception provider `/v1/infer` (`schema` 1) | RobotMind perception-provider | `object_recognition` | A response outside the pinned operating point is refused; `timings_ms` is optional |
 | Skill registry | `config/robot_skills.yaml` | `skill_runner`, `robot_tasks` | Exact field set; a malformed entry rejects the registry |
@@ -194,17 +210,15 @@ while retained backups contain those versions. `scripts/robot-data.py verify`
 reports the installed schema and qualifies it for gateway startup. Retire an
 offline migration after the oldest supported backup passes without it.
 
-Prepare a spatial database older than version 3 offline before activating this
-release. With the stack stopped according to [the real-robot runbook](real-robot.md),
-use the staged release's `scripts/robot-data.py backup` and `restore`. Restore
-creates the current layout on a verified copy and retains the original files.
-Existing landmarks still need a fresh qualified metric observation for motion.
+Spatial schema upgrades add the metric-evidence provenance columns on the
+staged copy. Existing landmark history and map identities are retained.
+Landmarks require a fresh metric measurement with active recognizer provenance
+before the task gateway can use them as motion targets.
 
-Restore observations from a verified backup before activating a Fiber image that
-requires an explicit vocabulary on archived captures. With the observation writer
-stopped, `robot-data.py backup` and `robot-data.py restore` mark a retained closed
-proposal only when its existing capture and inference IDs establish that operating
-point. Restore preserves the observation epoch, cursor sequence, pins, JPEGs and
-original backup. If provenance is incomplete, restore reports the sequence and
-leaves the destination untouched. Qualify the supported backup and the rollback
-writer before reopening observation ingestion and Fiber's archival sync.
+The offline observation migration marks a retained closed proposal when its
+capture and inference IDs establish that operating point. Verification requires
+the current vocabulary and canonical query fields for all restored records.
+Capture IDs, pins and JPEGs are retained. A backup whose provenance cannot be
+established is rejected before activation, with its offending sequence reported.
+Qualify the supported opening backup and rollback writer before reopening
+observation ingestion and Fiber's archival sync.

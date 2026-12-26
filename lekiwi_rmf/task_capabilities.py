@@ -18,10 +18,10 @@ from lekiwi_rmf.motion_constraints import GRIPPER_GROUP, GRIPPER_JOINT, GROUP, g
 from lekiwi_rmf.navigation_pause import CODES as NAVIGATION_PAUSE_CODES
 from lekiwi_rmf.navigation_targets import DEFAULT_STANDOFF_M, MAX_STANDOFF_M, MIN_STANDOFF_M
 from lekiwi_rmf.object_cameras import config_directory
-from lekiwi_rmf.perception_query import limits as query_limits
-from lekiwi_rmf.skills import KINDS, SKILL_ID, UNDECLARED_EFFECTS
+from lekiwi_rmf.perception_query import limits as query_limits, recognizer_pairs
+from lekiwi_rmf.skills import KINDS, SKILL_ID, SKILL_STOP_FIELDS, UNDECLARED_EFFECTS, skill_stop_proofs
 from lekiwi_rmf.task_capture import CAMERAS as CAPTURE_CAMERAS
-from lekiwi_rmf.task_journal import TASK_API_SCHEMA, Refused
+from lekiwi_rmf.task_journal import Refused
 
 
 # The arm planning group: a reach moves these joints and holds the gripper where it is.
@@ -46,15 +46,14 @@ SEARCH_LIMITS = ('max_duration_sec', 'max_travel_m')
 # no larger than this could only be canceled at once, so it is refused instead.
 TRAVEL_STOP_RESERVE_M = 0.5
 TASK_PARAMETER_BYTES = 4096
-TASK_API = {name: f'/robot/tasks/v{TASK_API_SCHEMA}/{name}'
-            for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')}
 
 # Stable `reason_code` values beside the readable detail. Every capability can end with the
 # terminal ones; a capability adds its executor's own under `reasons`.
 TERMINAL_CODES = ('succeeded', 'canceled', 'canceled_before_dispatch', 'goal_rejected', 'capability_disabled',
                   'executor_error', 'executor_aborted', 'incomplete', 'outcome_unknown')
 PAUSE_CODES = (*NAVIGATION_PAUSE_CODES, 'awaiting_navigation_stop', 'navigation_stopped', 'executor_paused')
-UNKNOWN_CODES = ('result_unconfirmed', 'acceptance_unconfirmed', 'arm_stop_unconfirmed', 'pause_stop_unconfirmed')
+STOP_UNCONFIRMED_CODES = ('arm_stop_unconfirmed', 'base_stop_unconfirmed', 'navigation_stop_unconfirmed')
+UNKNOWN_CODES = ('result_unconfirmed', 'acceptance_unconfirmed', 'pause_stop_unconfirmed', *STOP_UNCONFIRMED_CODES)
 
 
 def check_value(spec, value, field, now=None):
@@ -65,6 +64,12 @@ def check_value(spec, value, field, now=None):
             raise Refused('invalid_request', f'{field} must be an object', field=field)
         if 'properties' in spec:
             check_object(spec, value, f'{field}.', now)
+        return
+    if kind == 'recognizer_pairs':
+        try:
+            recognizer_pairs(value)
+        except ValueError as error:
+            raise Refused('invalid_request', str(error), field=field) from error
         return
     valid = {'boolean': type(value) is bool, 'integer': type(value) is int, 'string': isinstance(value, str),
              'number': type(value) in (float, int) and math.isfinite(value)}[kind]
@@ -103,6 +108,10 @@ def check_object(spec, values, prefix='', now=None):
             check_value(item, values[name], f'{prefix}{name}', now)
         elif item.get('required'):
             raise Refused('invalid_request', f'{prefix}{name} is required', field=f'{prefix}{name}')
+    for names in spec.get('together', ()):
+        if any(name in values for name in names) and not all(name in values for name in names):
+            missing = next(name for name in names if name not in values)
+            raise Refused('invalid_request', f'{", ".join(names)} must be supplied together', field=f'{prefix}{missing}')
     alternatives = spec.get('alternatives')
     if alternatives:
         given = [item for item in alternatives
@@ -141,13 +150,17 @@ def _explore_goal(values):
 
 def _search_goal(values):
     region = values.get('region', {'x': 0.0, 'y': 0.0, 'radius_m': 0.0})
+    recognizers = values.get('recognizers', [])
     return Search.Goal(query=values['query'], region_x=float(region['x']), region_y=float(region['y']),
                        region_radius_m=float(region['radius_m']),
                        max_duration_sec=float(values.get('max_duration_sec', 0.0)),
                        max_travel_m=float(values.get('max_travel_m', 0.0)),
                        target_coverage=float(values.get('target_coverage', 0.0)),
                        minimum_score=float(values.get('minimum_score', 0.0)),
-                       minimum_blue_fraction=float(values.get('minimum_blue_fraction', 0.0)))
+                       minimum_blue_fraction=float(values.get('minimum_blue_fraction', 0.0)),
+                       deadline_unix_sec=float(values.get('deadline_unix_sec', 0.0)),
+                       camera_id=values.get('camera_id', ''), model_sha256s=[pair[0] for pair in recognizers],
+                       proposal_revisions=[pair[1] for pair in recognizers])
 
 
 def _skill_goal(values):
@@ -205,17 +218,13 @@ def measured_final_joints(measured, joints, now=None):
     return found if len(found) == len(joints) else None
 
 
-def arm_stopped(result):
-    """Whether a finished skill's arm controller confirmed its last chunk terminal and its base stop.
-
-    Older runners omit `base_stopped`; a skill that never commanded the base reports True.
-    """
+def skill_result(result):
+    """Decode each stop proof independently. A missing or invalid proof leaves motion uncertain."""
     try:
-        report = json.loads(result.get('result_json') or '{}')
+        report = json.loads(result['result_json'])
     except (ValueError, RecursionError):
-        return False
-    return (isinstance(report, dict) and report.get('arm_stopped', True) is not False
-            and report.get('base_stopped', True) is not False)
+        report = None
+    return {**result, **skill_stop_proofs(report)}
 
 
 def _navigate_effective(gateway, values):
@@ -237,7 +246,7 @@ def _explore_effective(gateway, values):
     limits, region = gateway._exploration_defaults, values.get('region')
     # A region is a place in the map: it means nothing before the robot has a pose in one.
     robot = gateway.map_position('region', '; explore without a region first') if region else None
-    if limits is None or values.get('resume_task_id'):
+    if values.get('resume_task_id'):
         return None
     duration, radius = task_limits(values.get('max_duration_sec', 0.0), values.get('max_radius_m', 0.0),
                                    limits['max_duration_sec'], limits['max_radius_m'])
@@ -260,17 +269,16 @@ def _explore_bounds(gateway):
 
 def _search_effective(gateway, values):
     defaults = gateway._search_defaults
-    if defaults is None:
-        return None
     return {**values, **{name: values.get(name, 0.0) or defaults[name] for name in (*SEARCH_LIMITS, 'target_coverage')}}
 
 
 def search_result(result):
     """The native result, with the cause its report states beside the outcome."""
     try:
-        cause = json.loads(result.get('report_json') or '{}').get('cause')
+        report = json.loads(result['report_json'])
     except (ValueError, RecursionError):
-        cause = None
+        report = None
+    cause = report.get('cause') if isinstance(report, dict) else None
     return {**result, 'cause': cause} if isinstance(cause, str) else result
 
 
@@ -310,7 +318,7 @@ _REGION = {'type': 'object', 'unit': 'm', 'default': None, 'properties': {
 #   effects      reversibility and the compensation an owner may plan; None when a skill declares its own
 #   reasons      reason codes of its executor, beside the terminal ones every capability shares: the
 #                `cause` its result states, else its `outcome`
-#   result       what is kept of the native result; `stopped` whether it proves the executor stopped
+#   result       what is kept of the native result; `stop_fields` the required motion stop proofs
 #   effect       the evidence of an effect a finished task carries, if any
 #   advertise    manifest keys beyond the derived ones: effective defaults and what a client may name
 # Adding a capability is one entry here plus its resources in task_journal.CAPABILITY_RESOURCES.
@@ -363,6 +371,7 @@ CAPABILITIES = {
                 'resume_task_id': {'type': 'string', 'pattern': '([0-9a-f]{32})?', 'default': ''}},
             'excludes': {'resume_task_id': ['max_duration_sec', 'max_radius_m', 'region']}},
         'bounds': _explore_bounds, 'goal': _explore_goal, 'effective': _explore_effective,
+        'defaults_attr': '_exploration_defaults', 'stop_fields': ('navigation_stopped',),
         'effects': {'reversibility': 'reversible',
                     'compensation': 'Map growth is data; navigate back to the starting pose.'},
         'advertise': lambda gateway: {'effective_defaults': (
@@ -379,8 +388,11 @@ CAPABILITIES = {
                         'preserves its original bounds and region.')},
     'search': {
         'action': ('/robot/search', Search), 'switch': ('allow_search', True), 'feedback': 'stage', 'frame': 'map',
-        'schema': {'properties': {
+        'schema': {'together': [['camera_id', 'recognizers']], 'properties': {
             'query': {'type': 'string', 'min_length': 1, 'max_length': 128, 'required': True},
+            'deadline_unix_sec': {'type': 'number', 'unit': 's', 'exclusive_min': 0, 'max_ahead_sec': 600},
+            'camera_id': {'type': 'string', 'pattern': '[A-Za-z0-9][A-Za-z0-9_-]{0,127}'},
+            'recognizers': {'type': 'recognizer_pairs', 'description': 'Exact model SHA-256 and proposal revision pairs.'},
             'region': _REGION,
             'max_duration_sec': {**_BUDGET, 'unit': 's'}, 'max_travel_m': {**_BUDGET, 'unit': 'm'},
             'target_coverage': {**_BUDGET, 'unit': 'fraction', 'max': 1},
@@ -389,6 +401,7 @@ CAPABILITIES = {
         'bounds': lambda gateway: ({name: {'max': gateway._search_defaults[name]} for name in SEARCH_LIMITS}
                                    if gateway._search_defaults else {}),
         'goal': _search_goal, 'effective': _search_effective, 'result': search_result,
+        'defaults_attr': '_search_defaults', 'stop_fields': ('navigation_stopped',),
         'effects': {'reversibility': 'reversible',
                     'compensation': 'Observations are data; navigate back to the starting pose.'},
         'effect': _search_effect,
@@ -424,7 +437,8 @@ CAPABILITIES = {
             'parameters': {'type': 'object', 'default': {}}, 'version': {'type': 'integer'},
             'artifact_sha256': {'type': 'string'}}},
         'goal': _skill_goal, 'check': lambda gateway, values: gateway._check_skill(values),
-        'effects': None, 'stopped': arm_stopped, 'advertise': _skill_advertisement,
+        'effects': None, 'result': skill_result, 'stop_fields': SKILL_STOP_FIELDS,
+        'advertise': _skill_advertisement,
         'description': 'Run a qualified registered skill implementation on the arm and, when the skill '
                        'declares base commands, on the base; version and artifact_sha256 pin the entry '
                        'a plan was made for. Success means the implementation finished, not that the world '
@@ -506,10 +520,11 @@ def task_values(capability, text):
     return values
 
 
-def task_goal(capability, text):
-    """The action goal of validated parameters, with their canonical JSON."""
-    values = task_values(capability, text)
-    return CAPABILITIES[capability]['goal'](values), json.dumps(values, sort_keys=True, allow_nan=False)
+def task_goal(capability, values):
+    """Validate the action's effective parameters and construct the native goal."""
+    spec = CAPABILITIES[capability]
+    check_object(spec['schema'], values)
+    return spec['goal'](values)
 
 
 def reason_code(capability, state, result):

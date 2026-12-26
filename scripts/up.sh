@@ -12,6 +12,12 @@ cd "$(dirname "$0")/.."
 source scripts/lib/runtime-common.sh
 # shellcheck source=/dev/null
 source scripts/lib/launcher.sh
+for arg in "$@"; do
+  case $arg in
+    profile:=wired|profile:=wired-lidar-service) ;;
+    profile:=*) echo "$0: choose wired or wired-lidar-service" >&2; exit 2 ;;
+  esac
+done
 launcher_init up
 
 # Keep bounded, repository-owned startup diagnostics. Stack logs are replaced

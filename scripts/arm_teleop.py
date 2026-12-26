@@ -15,8 +15,6 @@ holds the reached pose after each goal, so repeated keypresses walk the arm.
 Arrows move and digits only select because the terminal repeats a held key: holding an
 arrow jogs the joint, holding a digit never does.
 """
-import os
-import select
 import sys
 import termios
 import time
@@ -31,6 +29,7 @@ from sensor_msgs.msg import JointState
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
+from lekiwi_rmf.operator_io import read_key
 
 ACTION = '/arm_controller/follow_joint_trajectory'
 SELECT = {str(index): name for index, name in enumerate(ARM_JOINTS, 1)}
@@ -41,20 +40,6 @@ DEFAULT_STEP = 2
 MIN_DURATION = 0.3
 MAX_VELOCITY = 0.2  # rad/s
 FRESH_JOINT_STATE_SEC = 1.0
-
-
-def read_key(timeout):
-    """One keypress, or None if nothing arrives within timeout seconds.
-
-    The same reader as `scripts/teleop.py`: the file descriptor rather than sys.stdin,
-    because Python's buffer would swallow the tail of an arrow key's escape sequence.
-    """
-    if not select.select([sys.stdin], [], [], timeout)[0]:
-        return None
-    key = os.read(sys.stdin.fileno(), 3).decode(errors='ignore')
-    if key.startswith('\x1bO'):  # some terminals put the cursor keys in application mode
-        key = '\x1b[' + key[2:]
-    return key
 
 
 def clamped_target(joint, position, delta):

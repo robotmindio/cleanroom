@@ -59,7 +59,7 @@ def wait(predicate, timeout=10):
 ])
 def test_invalid_reach_targets_are_refused(parameters):
     with pytest.raises(ValueError):
-        task_goal('reach', json.dumps(parameters))
+        task_goal('reach', parameters)
 
 
 @pytest.mark.parametrize('parameters', [
@@ -69,13 +69,13 @@ def test_invalid_reach_targets_are_refused(parameters):
 ])
 def test_invalid_gripper_targets_are_refused(parameters):
     with pytest.raises(ValueError):
-        task_goal('gripper', json.dumps(parameters))
+        task_goal('gripper', parameters)
 
 
 @pytest.mark.parametrize('name', ['home', 'travel_stow', 'supported_rest'])
 def test_a_named_reach_is_the_srdf_arm_state(name):
-    goal, canonical = task_goal('reach', json.dumps({'named': name}))
-    assert json.loads(canonical) == {'named': name} and goal.request.group_name == 'arm'
+    goal = task_goal('reach', {'named': name})
+    assert goal.request.group_name == 'arm'
     constraints = goal.request.goal_constraints[0].joint_constraints
     assert {item.joint_name: item.position for item in constraints} == srdf_state('arm', name)
     assert set(srdf_state('arm', name)) == set(REACH_JOINTS)
@@ -86,8 +86,8 @@ def test_a_named_reach_is_the_srdf_arm_state(name):
     ({'state': 'closed'}, srdf_state('gripper', 'closed')['arm_gripper']),
     ({'state': 'travel_stow'}, srdf_state('gripper', 'travel_stow')['arm_gripper']), ({'position_rad': 0.4}, 0.4)])
 def test_a_gripper_goal_moves_only_the_claw_through_the_same_moveit_request(parameters, position):
-    goal, _ = task_goal('gripper', json.dumps(parameters))
-    reach, _ = task_goal('reach', json.dumps({'joints': TARGET}))
+    goal = task_goal('gripper', parameters)
+    reach = task_goal('reach', {'joints': TARGET})
     assert goal.request.group_name == 'gripper' and not goal.planning_options.plan_only
     constraint, = goal.request.goal_constraints[0].joint_constraints
     assert (constraint.joint_name, constraint.position) == ('arm_gripper', position)
@@ -97,8 +97,7 @@ def test_a_gripper_goal_moves_only_the_claw_through_the_same_moveit_request(para
 
 
 def test_reach_goal_asks_moveit_to_plan_and_execute_to_the_joint_target():
-    goal, canonical = task_goal('reach', json.dumps({'joints': TARGET}))
-    assert json.loads(canonical)['joints'] == TARGET
+    goal = task_goal('reach', {'joints': TARGET})
     request = goal.request
     assert request.group_name == 'arm' and request.start_state.is_diff and not goal.planning_options.plan_only
     constraints = request.goal_constraints[0].joint_constraints
@@ -201,7 +200,8 @@ def test_reach_and_the_motion_solver_are_advertised(reach):
     assert motion['operations'] == ['solve', 'verify'] and motion['execute'] == 'reach'
     assert motion['schema'] == 1
     assert (motion['planning_frame'], motion['tool_link']) == (PLANNING_FRAME, TOOL_LINK)
-    assert entry['parameters'] == ['joints', 'named'] and entry['required_parameters'] == ['joints']
+    assert entry['parameters'] == ['joints', 'named'] and entry['required_parameters'] == []
+    assert entry['schema']['alternatives'] == [{'required': ['joints']}, {'required': ['named']}]
 
 
 @pytest.mark.parametrize('code,state', [(MoveItErrorCodes.SUCCESS, 'succeeded'),
@@ -256,7 +256,8 @@ def test_the_gripper_is_advertised_and_holds_the_arm_like_a_reach(reach):
     fake, api, catalog = reach
     entry = next(item for item in catalog()['capabilities'] if item['name'] == 'gripper')
     assert entry['available'] and entry['resources'] == ['arm', 'base'] and entry['units'] == {'position_rad': 'rad'}
-    assert entry['parameters'] == ['state', 'position_rad'] and entry['required_parameters'] == ['state']
+    assert entry['parameters'] == ['state', 'position_rad'] and entry['required_parameters'] == []
+    assert entry['schema']['alternatives'] == [{'required': ['state']}, {'required': ['position_rad']}]
     # Opening releases and closing grasps. Moving back requires a separate compensating task.
     assert entry['effects']['reversibility'] == 'compensable'
     assert entry['named_states'] == {name: srdf_state('gripper', name)['arm_gripper']

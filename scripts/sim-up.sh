@@ -6,6 +6,7 @@ set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
 source scripts/lib/launcher.sh
+reject_launch_override profile "$@"
 launcher_init sim-up
 
 # Do not silently stop a recorded real stack just because it happens to share

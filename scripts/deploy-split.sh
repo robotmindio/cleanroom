@@ -70,6 +70,20 @@ require_clean() { # require_clean <repository> [description]
   [[ -z $(git -C "$repository" status --porcelain) ]] || die "$description has uncommitted or untracked files"
 }
 ros_setup() {
+  local pid item
+  pid=$(systemctl show -P MainPID lekiwi-stack.service)
+  [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/environ ]] || die "cannot read the running compute launcher environment"
+  ROS_DOMAIN_ID=0
+  while IFS= read -r -d '' item; do
+    case $item in
+      ROS_DOMAIN_ID=*) ROS_DOMAIN_ID=${item#*=} ;;
+    esac
+  done < "/proc/$pid/environ"
+  ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+  if [[ ! $ROS_DOMAIN_ID =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( ROS_DOMAIN_ID > 232 )); then
+    die "invalid launched ROS domain"
+  fi
+  export ROS_DOMAIN_ID
   export LEKIWI_WS=$workspace
   [[ ! -L $workspace/current ]] || export LEKIWI_WS=$workspace/current
   set +u
@@ -104,19 +118,40 @@ disarm() {
   done
 }
 operational_ready() {
-  local timeout_sec=$1 armed=$2 setting
-  local arguments=(--timeout "$timeout_sec") stack_arguments=()
-  local exploration=true
-  read -r -a stack_arguments <<<"$(sed -n 's/^LEKIWI_STACK_ARGS=//p' /etc/default/lekiwi-stack)"
-  for setting in "${stack_arguments[@]}"; do
-    case $setting in
-      localization:=amcl|start_rmf:=true) exploration=false ;;
-      map:=?*) exploration=false ;;
+  local timeout_sec=$1 armed=$2 item pid contract=""
+  pid=$(systemctl show -P MainPID lekiwi-stack.service)
+  [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/environ ]] || return 1
+  while IFS= read -r -d '' item; do
+    case $item in
+      LEKIWI_DEPLOYMENT_CONTRACT=*) contract=${item#*=} ;;
     esac
-  done
-  [[ $exploration != true ]] || arguments+=(--exploration)
+  done < "/proc/$pid/environ"
+  [[ -f $contract ]] || return 1
+  local arguments=(--timeout "$timeout_sec" --launch-contract "$contract" --launcher-pid "$pid")
   [[ $armed != true ]] || arguments+=(--armed)
   /usr/bin/python3 -m lekiwi_rmf.stack_readiness "${arguments[@]}"
+}
+staged_robot_data() {
+  /usr/bin/python3 "$compute_release/source/scripts/robot-data.py" "$@" --domain "$ROS_DOMAIN_ID"
+}
+prepare_robot_data() { # After the compute unit and all its database owners have stopped.
+  local original selected backup_dir
+  staged_robot_data require-settled || die "the stopped task journal retains active native execution"
+  if staged_robot_data verify --present >/dev/null; then
+    return 0
+  fi
+  selected=$(readlink -f "$compute_current" || true)
+  original=${selected##*/}
+  if [[ ! $original =~ ^[0-9a-f]{40}$ ]]; then
+    original=$(cat "$marker" 2>/dev/null || true)
+    [[ $original =~ ^[0-9a-f]{40}$ ]] || die "cannot identify the release that owns existing robot data"
+  fi
+  backup_dir="$logs/data-backups/$original--to--$target-$(date -u +%Y%m%dT%H%M%S%NZ)"
+  install -d -m 0700 "$logs/data-backups"
+  staged_robot_data backup "$backup_dir" --revision "$original" || die "could not snapshot the opening data"
+  log "Opening data for $original retained at $backup_dir before preparing $target"
+  staged_robot_data restore "$backup_dir" || die "could not prepare the stopped robot data for $target"
+  staged_robot_data verify --present || die "prepared robot data did not verify"
 }
 remote_unit_exists() {
   "${ssh_command[@]}" /usr/bin/systemctl cat "$1" >/dev/null 2>&1
@@ -368,7 +403,7 @@ validate_robot() { # device sensors reach compute, the release is intact, the ro
     if [[ $state != ARMED ]]; then
       wait_for 60 "$PROJECT_ROOT/scripts/rearm-robot.sh" || die "required re-arm failed; deployment remains unverified"
     fi
-    operational_ready 120 true || die "armed robot did not grant fresh base permission"
+    operational_ready 120 true || die "the armed stack did not pass operational readiness"
     return 0
   fi
   operational_ready 120 false || die "navigation did not become operationally ready"
@@ -417,7 +452,7 @@ activate_release() { # activate_release <workspace> <release>, only after servic
   mv -Tf "$temporary" "$root/current"
 }
 
-trap 'echo "$0: deployment failed; previous releases and bootstrap installation are retained; no automatic rollback. Rerun to resume" >&2' EXIT
+trap 'echo "$0: deployment failed; previous releases are retained. If a data migration completed, use its opening backup and matching release for rollback." >&2' EXIT
 
 # A failed deployment can leave services stopped, and the stow check below needs the
 # driver. Starting a service cuts no torque, with one exception: lekiwi-astra resets the
@@ -464,6 +499,7 @@ if [[ $release_selected == true && $pi_reboot_needed == false ]] &&
 fi
 
 log "Confirming torque-off and stopping the compute stack"
+staged_robot_data require-settled || die "settle native tasks through the current gateway before deploying"
 # Disarming cuts arm torque; off travel_stow and its supports the unpowered arm falls.
 # The staged release is the one that will run, so it decides where the arm may rest.
 rest_check || die "move the arm onto travel_stow or its folded support before deploying"
@@ -502,6 +538,7 @@ for unit in lekiwi-cameras.service lekiwi-astra.service lekiwi-lidar.service lek
 done
 
 log "Selecting the qualified releases while both stacks are stopped"
+prepare_robot_data
 activate_release "$workspace" "$compute_release"
 "${ssh_command[@]}" bash -se < <(declare -f activate_release; printf 'activate_release %q %q\n' "$remote_workspace" "$device_release")
 if [[ $refresh_compute == true ]]; then

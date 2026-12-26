@@ -7,7 +7,8 @@ import sqlite3
 import pytest
 
 from lekiwi_rmf.coverage_search import Profile, pose_from_transform
-from lekiwi_rmf.object_map import Absence, Limits, ObjectMap, parse_query
+from lekiwi_rmf.object_map import Instrument, Limits, ObjectMap, parse_query
+from lekiwi_rmf.perception_query import make_query
 from lekiwi_rmf.robot_data import backup, load_policy, restore, store_paths
 from lekiwi_rmf.spatial_anchors import SCHEMA_VERSION, SpatialStore, Transform
 from test_object_estimates import CAMERA, HEIGHT, WIDTH, box, octree, voxel
@@ -15,7 +16,8 @@ from test_spatial_anchors import NODE_CAMERA, corridor, yaw
 
 MODEL, REVISION, EPOCH = 'a' * 64, 'b' * 64, 'e' * 32
 # The active search's criteria (config/exploration.yaml): 0.02..0.30 m band, stationary camera.
-ABSENCE = Absence(Profile(0.08, 24.0, 4.0, 0.02, 0.30, 900.0, True), {MODEL: (REVISION, frozenset({'cup', 'bottle'}))})
+ABSENCE = Profile(0.08, 24.0, 4.0, 0.02, 0.30, 900.0, True)
+INSTRUMENT = Instrument({MODEL: (REVISION, frozenset({'cup', 'bottle'}))}, {'front': 'front_optical'})
 # Voxel centres in view of a camera at node 3, which sits at (3.1, 0, 0.3) looking along x.
 A, NEAR_A, B = (4.325, 0.025, 0.125), (4.325, 0.225, 0.125), (4.325, -0.575, 0.125)
 
@@ -26,6 +28,10 @@ def store(tmp_path):
     value.start_session(now=0.0)
     yield value
     value.close()
+
+
+def object_map(store, limits=Limits()):
+    return ObjectMap(store, limits, instrument=INSTRUMENT)
 
 
 def record(store, revision, node, targets, *, sequence, stamp, offset=Transform.identity(), label='cup', **fields):
@@ -49,7 +55,7 @@ def xyz(document):
 
 
 def test_loop_closure_keeps_one_entry_that_follows_the_map(store):
-    objects = ObjectMap(store)
+    objects = object_map(store)
     first = store.ingest(corridor(range(1, 11)), created_at=1.0)
     counts = objects.ingest(record(store, first, 3, [A], sequence=1, stamp=10), CAMERA, octree([voxel(A)]), epoch=EPOCH)
     assert counts['created'] == 1
@@ -80,7 +86,7 @@ def test_loop_closure_keeps_one_entry_that_follows_the_map(store):
 
 
 def test_two_cups_stay_two_and_an_ambiguous_sighting_changes_neither(store):
-    objects = ObjectMap(store)
+    objects = object_map(store)
     revision = store.ingest(corridor(range(1, 11)), created_at=1.0)
     pair = octree([voxel(A), voxel(NEAR_A)])
     # 0.2 m apart is inside the association gate, yet two detections of one capture are two things.
@@ -106,7 +112,7 @@ def test_two_cups_stay_two_and_an_ambiguous_sighting_changes_neither(store):
 
 
 def test_a_moved_object_is_a_new_entry_and_the_old_place_is_downgraded_only_by_evidence(store):
-    objects = ObjectMap(store)
+    objects = object_map(store)
     revision = store.ingest(corridor(range(1, 11)), created_at=1.0)
     at_a, at_b = octree([voxel(A)]), octree([voxel(B)])
 
@@ -130,9 +136,9 @@ def test_a_moved_object_is_a_new_entry_and_the_old_place_is_downgraded_only_by_e
     # model or profile, or of an open query that did not ask for the label.
     assert see(B, at_b, 3, 22)['missed'] == 0
     assert see(B, at_b, 4, 30, stationary=False)['missed'] == 0
-    assert see(B, at_b, 5, 31, model_sha256='f' * 64)['missed'] == 0
-    assert see(B, at_b, 6, 32, profile={'revision': 'f' * 64})['missed'] == 0
-    assert see(B, at_b, 7, 33, vocabulary='open', query={'labels': ['bottle']}, label='bottle')['missed'] == 0
+    assert see(B, at_b, 5, 31, model_sha256='f' * 64) == {'skipped': 'instrument_unadmitted'}
+    assert see(B, at_b, 6, 32, profile={'revision': 'f' * 64}) == {'skipped': 'instrument_unadmitted'}
+    assert see(B, at_b, 7, 33, vocabulary='open', query=make_query(['bottle']).document(), label='bottle')['missed'] == 0
     assert old_entry()['miss_count'] == 1
     assert see(B, at_b, 8, 40)['missed'] == 1
     assert old_entry()['state'] == 'unconfirmed'
@@ -166,7 +172,7 @@ class Occluded:
 
 
 def test_absence_needs_the_whole_place_proven_visible_and_inside_the_height_band(store):
-    objects = ObjectMap(store)
+    objects = object_map(store)
     revision = store.ingest(corridor(range(1, 11)), created_at=1.0)
     shelf = (4.325, 0.025, 0.525)
     objects.ingest(record(store, revision, 3, [A], sequence=1, stamp=10), CAMERA, octree([voxel(A)]), epoch=EPOCH)
@@ -190,13 +196,13 @@ def test_absence_needs_the_whole_place_proven_visible_and_inside_the_height_band
     states = {item['label']: (item['state'], item['miss_count']) for item in ask(objects)['objects']}
     assert states == {'cup': ('present', 1), 'bottle': ('present', 0)}
     # A place too uncertain to be proven empty is left alone.
-    wide = ObjectMap(store, Limits(absence_max_radius_m=0.1))
+    wide = object_map(store, Limits(absence_max_radius_m=0.1))
     assert wide.ingest(record(store, revision, 3, [], sequence=9, stamp=70), CAMERA, empty, epoch=EPOCH,
                        absence=ABSENCE)['missed'] == 0
 
 
 def test_bearings_from_two_places_become_a_triangulated_point_without_any_depth(store):
-    objects = ObjectMap(store)
+    objects = object_map(store)
     revision = store.ingest(corridor(range(1, 11)), created_at=1.0)
     assert objects.ingest(record(store, revision, 3, [A], sequence=1, stamp=10), CAMERA, None, epoch=EPOCH)['created'] == 1
     bearing = ask(objects)['objects'][0]
@@ -227,7 +233,7 @@ def test_bearings_from_two_places_become_a_triangulated_point_without_any_depth(
 
 
 def test_a_measured_position_replaces_an_inference_and_is_not_diluted_by_one(store):
-    objects = ObjectMap(store)
+    objects = object_map(store)
     revision = store.ingest(corridor(range(1, 11)), created_at=1.0)
     tree = octree([voxel(A)])
     objects.ingest(record(store, revision, 3, [A], sequence=1, stamp=10), CAMERA, tree, epoch=EPOCH)
@@ -245,8 +251,16 @@ def test_a_measured_position_replaces_an_inference_and_is_not_diluted_by_one(sto
     later = ask(objects)['objects'][0]
     assert later['position'] == entry['position'] and later['qualified'] is True and later['sightings'] == 3
     assert later['last_seen_unix_sec'] == 30
-    assert later['metric_observation'] == {'id': measured['id'], 'stamp_unix_sec': 20}
+    assert later['metric_observation'] == {'id': measured['id'], 'stamp_unix_sec': 20,
+                                           'model_sha256': MODEL, 'profile_revision': REVISION, 'camera_id': 'front'}
     assert objects.history(entry['object_id'])[-1]['event'] == 'confirmed'
+    objects.instrument = Instrument({MODEL: ('f' * 64, frozenset({'cup'}))}, INSTRUMENT.frames)
+    assert ask(objects)['objects'][0]['qualified'] is False
+    retired = {**measured, 'sequence': 4, 'stamp': {'sec': 40, 'nanosec': 0}}
+    assert objects.ingest(retired, CAMERA, tree, epoch=EPOCH) == {'skipped': 'instrument_unadmitted'}
+    fresh = {**retired, 'id': 'f' * 64, 'profile': {'revision': 'f' * 64}}
+    assert objects.ingest(fresh, CAMERA, tree, epoch=EPOCH)['updated'] == 1
+    assert ask(objects)['objects'][0]['qualified'] is True
 
 
 def test_entries_survive_a_restart_and_a_record_read_twice_counts_once(tmp_path):
@@ -254,7 +268,7 @@ def test_entries_survive_a_restart_and_a_record_read_twice_counts_once(tmp_path)
     store = SpatialStore(path, site_ref='home', observer_ref='robot-a')
     store.start_session(now=0.0)
     revision = store.ingest(corridor(range(1, 11)), created_at=1.0)
-    objects, tree = ObjectMap(store), octree([voxel(A)])
+    objects, tree = object_map(store), octree([voxel(A)])
     first = record(store, revision, 3, [A], sequence=1, stamp=10)
     assert objects.cursor() is None
     assert objects.ingest(first, CAMERA, tree, epoch=EPOCH, evicted=0)['created'] == 1
@@ -265,7 +279,7 @@ def test_entries_survive_a_restart_and_a_record_read_twice_counts_once(tmp_path)
 
     store = SpatialStore(path, site_ref='home', observer_ref='robot-a')
     store.start_session(now=100.0)
-    objects = ObjectMap(store)
+    objects = object_map(store)
     assert objects.cursor() == (EPOCH, 1, 0)
     assert objects.ingest(first, CAMERA, tree, epoch=EPOCH) == {'skipped': 'already_ingested'}
     result = ask(objects)
@@ -292,7 +306,7 @@ def test_entries_outlive_the_revision_they_were_made_in(tmp_path):
                          retention_sec=10.0, max_revisions=3)
     store.start_session(now=0.0)
     old = store.ingest(corridor(range(1, 11)), created_at=1.0)
-    objects = ObjectMap(store)
+    objects = object_map(store)
     late = record(store, old, 3, [A], sequence=2, stamp=3)
     objects.ingest(record(store, old, 3, [A], sequence=1, stamp=2), CAMERA, octree([voxel(A)]), epoch=EPOCH)
     seen = ask(objects)['objects'][0]
@@ -308,7 +322,7 @@ def test_entries_outlive_the_revision_they_were_made_in(tmp_path):
 
 
 def test_queries_filter_by_label_place_time_and_state_and_report_expired_evidence(store):
-    objects = ObjectMap(store)
+    objects = object_map(store)
     revision = store.ingest(corridor(range(1, 11)), created_at=1.0)
     objects.ingest(record(store, revision, 3, [A], sequence=4, stamp=10), CAMERA, octree([voxel(A)]), epoch=EPOCH)
     objects.ingest(record(store, revision, 3, [B], sequence=5, stamp=20, label='Water  Bottle'), CAMERA,
@@ -361,7 +375,7 @@ def test_bounds_never_drop_an_entry_for_not_being_seen(store):
     with pytest.raises(ValueError):
         Limits(max_objects=0)
     # A tighter gate, so that a second place fits inside the range at which a view proves absence.
-    objects = ObjectMap(store, Limits(max_objects=1, max_history=2, misses_unconfirmed=1, misses_absent=1,
+    objects = object_map(store, Limits(max_objects=1, max_history=2, misses_unconfirmed=1, misses_absent=1,
                                       absent_retention_sec=100.0, gate_sigmas=2.0))
     revision = store.ingest(corridor(range(1, 11)), created_at=1.0)
     B = (4.325, -0.275, 0.125)
@@ -429,7 +443,7 @@ def test_restore_preserves_version_1_cartography_and_enables_object_memory(tmp_p
     assert store.connection.execute('PRAGMA user_version').fetchone()[0] == SCHEMA_VERSION
     revision = store.latest()
     assert revision.revision == 'r1' and store.anchor_pose(revision, 'rtabmap:test:3')[0].t == (3.0, 0.0, 0.0)
-    objects = ObjectMap(store)
+    objects = object_map(store)
     assert objects.ingest(record(store, revision, 3, [A], sequence=1, stamp=10), CAMERA, octree([voxel(A)]),
                           epoch=EPOCH)['created'] == 1
     assert math.dist(xyz(ask(objects)['objects'][0]), A) < 0.05

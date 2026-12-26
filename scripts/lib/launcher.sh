@@ -9,6 +9,17 @@ launcher_dirs() { # sets LOGS and RUNTIME_DIR from LEKIWI_LOGS / LEKIWI_RUNTIME_
   RUNTIME_DIR="${LEKIWI_RUNTIME_DIR:-$LOGS/runtime}"
 }
 
+reject_launch_override() { # reject_launch_override <name> [extra launch arguments...]
+  local name=$1 arg
+  shift
+  for arg in "$@"; do
+    if [[ $arg == "$name":=* ]]; then
+      echo "$0: this launcher sets $name" >&2
+      return 2
+    fi
+  done
+}
+
 launcher_init() { # launcher_init <name>: create the directories and hold <name>-start.lock on fd 9
   launcher_dirs
   mkdir -p "$LOGS" "$RUNTIME_DIR"

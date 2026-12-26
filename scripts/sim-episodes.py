@@ -32,6 +32,7 @@ import time
 REPOSITORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY))
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS  # noqa: E402
+from lekiwi_rmf.operator_io import wait_for_reply  # noqa: E402
 from lekiwi_rmf.sim_scene import judge, load_scene, sim_predicate  # noqa: E402
 
 
@@ -71,17 +72,10 @@ def execute(node, client, program, timeout):
         point.time_from_start.sec, point.time_from_start.nanosec = int(seconds), int(seconds % 1 * 1e9)
         goal.trajectory.points.append(point)
 
-    def wait(future, what):
-        deadline = time.monotonic() + timeout
-        while not future.done():
-            if time.monotonic() > deadline:
-                raise RuntimeError(f'{what} did not answer within {timeout:.0f} s')
-            time.sleep(.02)
-        return future.result()
-    handle = wait(client.send_goal_async(goal), 'the arm controller')
+    handle = wait_for_reply(client.send_goal_async(goal), timeout, 'the arm controller')
     if not handle.accepted:
         return {'accepted': False, 'error_code': None, 'detail': 'the arm controller rejected the program'}
-    result = wait(handle.get_result_async(), 'the program trajectory').result
+    result = wait_for_reply(handle.get_result_async(), timeout, 'the program trajectory').result
     return {'accepted': True, 'error_code': result.error_code, 'detail': result.error_string}
 
 

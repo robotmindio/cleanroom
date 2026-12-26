@@ -45,7 +45,7 @@ shared saved calibration, including negative pitch.
 | `xy_velocity_scale` | float | `1.0` | Correction for reported and commanded translation |
 | `yaw_velocity_scale` | float | `0.976` | Correction for reported and commanded rotation |
 | `start_rmf` | `true`, `false` | `false` | Start Zenoh, RMF schedule, dispatcher, and fleet adapter; requires `localization:=amcl`, `slam_mode:=localization` and an approved `map_bundle` |
-| `start_telemetry` | `true`, `false` | `false` | Start the MQTT egress bridge (telemetry plus the TaskApi request/reply channel). Requires `telemetry_mqtt_host` and `telemetry_topic_prefix` |
+| `start_telemetry` | `true`, `false` | `false` | Start the MQTT egress bridge for telemetry and TaskApi request/reply. Requires `telemetry_mqtt_host` and `telemetry_topic_prefix`. A 10-second reply timeout leaves the request outcome unconfirmed. |
 | `telemetry_mqtt_host` | hostname/IP | `127.0.0.1` | MQTT broker the bridge connects to |
 | `telemetry_mqtt_port` | TCP port | `1883` | MQTT broker port |
 | `telemetry_topic_prefix` | topic path | empty | Per-robot prefix, e.g. `umh/v1/openfactory/site1/graphene/robot`; required when telemetry is enabled |

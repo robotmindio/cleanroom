@@ -94,7 +94,6 @@ class SearchEvidence:
         self._serial = 0
         self._cursor = self._epoch = None
         self._future, self._requested = None, 0.0
-        self._last_capture = 0.0
         self.rejected = {}
         # Spatial memory: the revision captures are expressed in, and a log generation per reprojection.
         self.revision = None
@@ -136,8 +135,9 @@ class SearchEvidence:
             self._node.get_logger().error(self.profile_reason)
             return
         with self._lock:
-            if self.profile is not None and models(self.profile) != models(profile):
+            if self.profile is not None and (models(self.profile) != models(profile) or self._bindings != bindings):
                 self._captures.clear()  # Evidence under another operating point is not this instrument's.
+                self._reprojection = None
             self.profile, self.profile_reason = profile, ''
             for name, binding in bindings.items():
                 if name not in self._bindings:
@@ -446,7 +446,6 @@ class SearchEvidence:
             if len(self._geometry_proofs) > 2 * self._captures.maxlen:
                 live = {item.observation_id for _, item in self._captures}
                 self._geometry_proofs = {key: value for key, value in self._geometry_proofs.items() if key in live}
-            self._last_capture = time.monotonic()
 
     def _capture(self, record, points, projected):
         """A capture placed by spatial memory in the projection's revision."""
@@ -508,8 +507,14 @@ class SearchEvidence:
         with self._lock:
             return [item for item in self._captures if item[0] > serial]
 
-    def fresh(self, timeout):
-        return time.monotonic() - self._last_capture <= timeout
+    def serving(self, session, now, timeout, *, camera_id=''):
+        """A recent capture from the operating point and instrument the search is using."""
+        earliest = max(session.started, now - timeout)
+        with self._lock:
+            return self.profile == session.perception and any(
+                earliest <= capture.stamp <= now and (not camera_id or capture.camera_id == camera_id)
+                and session.coverage.producer_rejection(capture) is None
+                for _, capture in reversed(self._captures))
 
     def mounts(self):
         """Base-fixed cameras with their current optical pose relative to the base footprint."""

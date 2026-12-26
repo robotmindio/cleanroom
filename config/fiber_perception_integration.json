@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "observation_evidence_format": "native_sha256_v1",
   "allowed_topics": [
     "/robot/tasks/events",
     "/robot/observations/events",

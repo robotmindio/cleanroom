@@ -42,23 +42,23 @@ class ObservationMotion:
         samples.append(sample)
 
     @staticmethod
-    def _window(samples, captured):
-        window = [sample for sample in samples if captured - .4 <= sample[0] <= captured]
+    def _window(samples, captured, since):
+        window = [sample for sample in samples if captured - .4 <= sample[0] <= captured and sample[0] > since]
         if len(window) < 2 or window[0][0] > captured - .25 or window[-1][0] < captured - .1:
             return []
         if any(right[0] - left[0] > .15 for left, right in zip(window, window[1:])):
             return []
         return window
 
-    def stationary(self, captured, wrist=False):
-        odom = self._window(self.odometry, captured)
+    def stationary(self, captured, wrist=False, *, since=-math.inf):
+        odom = self._window(self.odometry, captured, since)
         if not odom or any(sample[4] > .01 or sample[5] > .03 for sample in odom):
             return False
         if any(math.hypot(s[1] - odom[0][1], s[2] - odom[0][2]) > .005 or
                abs(math.atan2(math.sin(s[3] - odom[0][3]), math.cos(s[3] - odom[0][3]))) > .02 for s in odom):
             return False
         if wrist:
-            joints = self._window(self.joints, captured)
+            joints = self._window(self.joints, captured, since)
             if not joints or any(abs(v - initial) > .01 for s in joints for v, initial in zip(s[1:], joints[0][1:])):
                 return False
         return True

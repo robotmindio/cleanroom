@@ -59,10 +59,17 @@ def test_labels_and_concept_prompts_share_the_phrase_limit():
 
 
 def test_a_recorded_query_must_already_be_canonical():
-    assert recorded_query(['a cup', 'a mug']) == DEFAULT
-    for labels in (['A cup'], ['a cup', 'a cup'], ['a  cup']):
-        with pytest.raises(ValueError):
-            recorded_query(labels)
+    document = DEFAULT.document()
+    assert recorded_query(document) == DEFAULT
+    for incomplete in (document['labels'], {'labels': document['labels']},
+                       {key: value for key, value in document.items() if key != 'prompt'},
+                       {key: value for key, value in document.items() if key != 'revision'}):
+        with pytest.raises(ValueError, match='canonical labels, prompt and revision'):
+            recorded_query(incomplete)
+    for changes in ({'labels': ['A cup', 'a mug']}, {'labels': ['a cup', 'a cup']}, {'labels': ['a  cup']},
+                    {'prompt': 'another query.'}, {'revision': '0' * 64}):
+        with pytest.raises(ValueError, match='canonical document'):
+            recorded_query(document | changes)
 
 
 def test_the_same_capture_under_another_query_is_another_inference():

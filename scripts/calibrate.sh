@@ -58,26 +58,13 @@ LEROBOT_HOME="${HF_LEROBOT_HOME:-$HF_CACHE/lerobot}"
 CALIBRATION_DIR="${HF_LEROBOT_CALIBRATION:-$LEROBOT_HOME/calibration}"
 MOTOR_FILE="$CALIBRATION_DIR/robots/lekiwi/$ID.json"
 
-host_up() {
-  lekiwi_safety_ports_listening \
-    && pgrep -f '[t]orque-host\.py|[l]erobot\.robots\.lekiwi\.lekiwi_host' >/dev/null
-}
-
-legacy_host_up() {
-  # Detect an older stock host only so calibration tears it down before it
-  # tries to own the serial bus. It is never accepted as a safety-capable host.
-  lekiwi_motion_port_listening \
-    && pgrep -f '[l]erobot\.robots\.lekiwi\.lekiwi_host' >/dev/null
+motor_host_present() {
+  # An unrecorded host can claim the bus during its handshake. Its owner must stop it.
+  lekiwi_motion_port_listening || pgrep -f '[t]orque-host\.py|[l]erobot\.robots\.lekiwi\.lekiwi_host' >/dev/null
 }
 
 stack_up() {
   pgrep -f 'ros2 launch lekiwi_rmf' >/dev/null
-}
-
-# The host and the ROS stack both hold the motor bus; stop whichever is up so the
-# next step can have the port and the pose capture gets a clean driver.
-calibrating() {
-  host_up || legacy_host_up || stack_up
 }
 
 motor_calibration_valid() {
@@ -113,11 +100,12 @@ port_owned() { # the motor bus has an owner: a serial fd holder or a live LeRobo
   fuser -s "$(readlink -f "$port")" 2>/dev/null && return 0
   # A LeRobot host may not hold the serial fd open yet (mid-handshake); fuser alone
   # would miss it, and lerobot-calibrate would then fight it for the bus.
-  pgrep -f '[t]orque-host\.py|[l]erobot\.robots\.lekiwi\.lekiwi_host' >/dev/null
+  motor_host_present
 }
 
 stop_stack_if_running() {
-  if calibrating; then
+  if stack_up || motor_host_present; then
+    scripts/check-travel-stow.py || die "support the arm before stopping a running stack for calibration"
     echo "Stopping the running host/stack so calibration can hold the hardware clean."
     scripts/ros-stop.sh
   fi
@@ -157,10 +145,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 calibrate_motor() {
-  stop_service lekiwi-host.service "it owns the motor bus"
+  if stack_up || motor_host_present || unit_active lekiwi-host.service; then
+    scripts/check-travel-stow.py || die "support the arm before stopping the motor host for calibration"
+    stop_service lekiwi-host.service "it owns the motor bus"
+    scripts/ros-stop.sh
+  fi
   if port_owned; then
     echo "$0: the motor bus is still owned (a process holds the serial device or the host)." >&2
-    echo "Stop it first and re-run -- e.g. pgrep -f lekiwi_host to see who, then kill it." >&2
+    echo "Have its owner stop it with the arm supported, then retry." >&2
     exit 1
   fi
   echo "Motor calibration: Lerobot will ask what to do with the stored ranges."
@@ -332,13 +324,6 @@ case "$mode" in
       exit 0
     fi
 
-    if [[ "$need_motor" = 1 ]] || [[ "$need_camera" = 1 ]]; then
-      if calibrating; then
-        echo "Stopping the running host and stack so calibration can hold the hardware clean."
-        scripts/ros-stop.sh
-      fi
-    fi
-
     if [[ "$need_motor" = 1 ]]; then
       echo; calibrate_motor
     fi
@@ -366,9 +351,6 @@ case "$mode" in
     echo "  wrist   $WRIST_CAMERA_FILE (optional)"
     ;;
   motor)
-    if calibrating; then
-      scripts/ros-stop.sh
-    fi
     calibrate_motor
     echo
     echo "Motor calibration done. Start the robot with scripts/up.sh"

@@ -30,6 +30,7 @@ from lekiwi_rmf.action import Search
 from lekiwi_rmf.exploration_node import RobotExplorer
 from lekiwi_rmf.exploration_owner_guard import ExplorationOwnerGuard
 from lekiwi_rmf.object_cameras import camera_bindings
+from lekiwi_rmf.perception_query import make_query
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA
 from lekiwi_rmf.srv import QueryObservations
 from test_exploration_ros import RobotPeers, response, wait
@@ -150,7 +151,7 @@ class Perception(Node):
             sequence = len(self.records) + 1
             identity = hashlib.sha256(f'{sequence}:{stamp.sec}:{stamp.nanosec}'.encode()).hexdigest()
             self.records.append({
-                **({'vocabulary': 'open', 'query': {'labels': query}} if query is not None
+                **({'vocabulary': 'open', 'query': make_query(query).document()} if query is not None
                    else {'vocabulary': 'closed'}),
                 'schema': 1, 'id': identity, 'sequence': sequence, 'camera_id': 'front',
                 'frame_id': 'front_camera_optical_frame', 'stamp': {'sec': stamp.sec, 'nanosec': stamp.nanosec},
@@ -197,7 +198,7 @@ def search_graph(tmp_path, request):
     try:
         wait(lambda: client.server_is_ready() and explorer._mapping is False and explorer._map is not None)
         wait(lambda: explorer._inputs.get('navigation_guard', (False,))[0] and 'collision_monitor' in explorer._inputs)
-        wait(lambda: explorer._evidence.fresh(1.0) and explorer._evidence.mounts()
+        wait(lambda: explorer._evidence.snapshot()[2] and explorer._evidence.mounts()
              and explorer._odometry.status()['ready'], timeout=15)
         yield peers, perception, explorer, client
     finally:
@@ -336,7 +337,8 @@ def test_a_closed_vocabulary_cannot_be_asked_for_another_label_and_never_moves(s
     peers, perception, explorer, client = search_graph
     perception.model = FALLBACK
     perception.publish_profile((), primary=False)
-    wait(lambda: len(explorer._evidence.profile['recognizers']) == 1 and explorer._evidence.fresh(1.0), timeout=15)
+    wait(lambda: len(explorer._evidence.profile['recognizers']) == 1 and any(
+        capture.model_sha256 == FALLBACK for _, capture in explorer._evidence.snapshot()[2]), timeout=15)
     started = time.monotonic()
     _, outcome = run(client, Search.Goal(query='keys'))
     assert outcome.status == GoalStatus.STATUS_ABORTED and time.monotonic() - started < 2

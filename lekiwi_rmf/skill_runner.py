@@ -23,6 +23,7 @@ from action_msgs.msg import GoalStatus
 from control_msgs.action import FollowJointTrajectory
 from diagnostic_msgs.msg import DiagnosticArray
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 import numpy as np
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
@@ -37,6 +38,7 @@ from lekiwi_rmf.action import RunSkill
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from lekiwi_rmf.latency_budget import LatencyBudget
 from lekiwi_rmf.object_recognition import reject_parameter_changes
+from lekiwi_rmf.observation_motion import ObservationMotion
 from lekiwi_rmf.skills import (
     TASK_CONDITIONED_POLICIES, arm_targets, base_targets, camera_sources, catalog, conditioning,
     load_registry, skill_parameters, verify_artifact)
@@ -60,6 +62,7 @@ MAX_CONSECUTIVE_LATE = 3
 
 # How long the arm controller has to answer a chunk, and to report a canceled chunk terminal.
 ARM_ANSWER_SEC = 5.0
+ARM_TERMINAL_STATUSES = (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_ABORTED)
 
 # Base re-publishes per second while a chunk runs: the mux drops a manual command after its
 # 0.25 s timeout, so a skill recorded below 4 Hz still has to be republished.
@@ -138,9 +141,11 @@ class SkillRunner(Node):
         self.declare_parameter('allow_experimental', False)
         self.declare_parameter('max_observation_age_sec', .5)
         self.declare_parameter('base_command_topic', '/cmd_vel_manual')
+        self.declare_parameter('base_odometry_topic', '/wheel/odometry')
         self.declare_parameter('base_stop_sec', .5)
         reject_parameter_changes(self, ['registry_file', 'artifact_directory', 'allow_experimental',
-                                        'max_observation_age_sec', 'base_command_topic', 'base_stop_sec'])
+                                        'max_observation_age_sec', 'base_command_topic', 'base_odometry_topic',
+                                        'base_stop_sec'])
         self._registry = load_registry(self.get_parameter('registry_file').value or None,
                                        self.get_parameter('artifact_directory').value or None)
         self._experimental = self.get_parameter('allow_experimental').value
@@ -153,10 +158,13 @@ class SkillRunner(Node):
         self._policy_factory, self._policies = policy_factory, {}
         # A chunk computed from an observation older than max_observation_age_sec never moves the arm.
         self._budget = LatencyBudget('skill_control', self._max_age)
-        self._lock, self._busy = threading.Lock(), False
+        self._lock, self._busy, self._stop_unconfirmed = threading.Lock(), False, False
+        self._motion = ObservationMotion()
         self._joints, self._images = None, {}
         group = ReentrantCallbackGroup()
         self.create_subscription(JointState, '/joint_states', self._joint_state, 10, callback_group=group)
+        self.create_subscription(Odometry, self.get_parameter('base_odometry_topic').value, self._odometry,
+                                 qos_profile_sensor_data, callback_group=group)
         sources = camera_sources()
         for camera in sorted({camera for skill in self._registry.values() for camera in skill.cameras}):
             self.create_subscription(Image, sources[camera]['image_topic'],
@@ -190,6 +198,10 @@ class SkillRunner(Node):
         with self._lock:
             self._joints = message
 
+    def _odometry(self, message):
+        with self._lock:
+            self._motion.odom(message)
+
     def _image(self, camera, message):
         with self._lock:
             self._images[camera] = message
@@ -209,6 +221,9 @@ class SkillRunner(Node):
             self.get_logger().warn(f'Rejecting skill {request.skill_id!r}: {error}')
             return GoalResponse.REJECT
         with self._lock:
+            if self._stop_unconfirmed:
+                self.get_logger().warn('Rejecting skill: a previous run left an unconfirmed motion stop')
+                return GoalResponse.REJECT
             if self._busy:
                 self.get_logger().warn('Rejecting skill: another skill owns the arm')
                 return GoalResponse.REJECT
@@ -258,9 +273,9 @@ class SkillRunner(Node):
         try:
             self._wait(handle.cancel_goal_async(), ARM_ANSWER_SEC)
             result = self._wait(outcome, ARM_ANSWER_SEC)
-        except TimeoutError as error:
+        except (RuntimeError, OSError) as error:
             raise ArmStopUnconfirmed('the arm controller did not confirm that the chunk stopped') from error
-        if result.status not in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_ABORTED):
+        if result.status not in ARM_TERMINAL_STATUSES:
             raise ArmStopUnconfirmed('the arm controller no longer knows the chunk it was executing')
 
     @staticmethod
@@ -291,10 +306,19 @@ class SkillRunner(Node):
         self._publish_base((0., 0., 0.))
 
     def _settle_base(self):
-        """Publish zero and hold it past the mux's manual timeout, so no manual command stays fresh."""
-        published = self._publish_base((0., 0., 0.))
-        time.sleep(self._base_stop_sec)
-        return self._publish_base((0., 0., 0.)) and published
+        """Hold zero through the mux and prove the base stationary from newer measured odometry."""
+        started = time.monotonic()
+        since = self._now()
+        held_until = started + self._base_stop_sec
+        while time.monotonic() < held_until + 1.0:
+            if not self._publish_base((0., 0., 0.)):
+                return False
+            if time.monotonic() >= held_until:
+                with self._lock:
+                    if self._motion.stationary(self._now(), since=since):
+                        return True
+            time.sleep(1 / BASE_PUBLISH_HZ)
+        return False
 
     def _send_chunk(self, skill, rows, goal_handle, on_started=None):
         """Execute one chunk to its terminal status; False when the run was canceled and the arm stopped."""
@@ -306,28 +330,40 @@ class SkillRunner(Node):
             point.time_from_start.sec, point.time_from_start.nanosec = int(seconds), int(seconds % 1 * 1e9)
             goal.trajectory.points.append(point)
         sent = time.monotonic()
-        sending = self._arm.send_goal_async(goal)
+        sending = None
         try:
+            sending = self._arm.send_goal_async(goal)
             handle = self._wait(sending, ARM_ANSWER_SEC)
-        except TimeoutError as error:
-            sending.add_done_callback(self._cancel_late)
+        except (RuntimeError, OSError) as error:
+            if sending is not None:
+                sending.add_done_callback(self._cancel_late)
             raise ArmStopUnconfirmed('the arm controller did not answer the chunk; it may still execute it') from error
         if not handle.accepted:
             raise RuntimeError('arm controller rejected the chunk (disarmed, no permission or invalid targets)')
-        if on_started is not None:
-            # The base follows an accepted arm chunk: never move it for a chunk that did not start.
-            on_started()
-        outcome = handle.get_result_async()
         try:
+            outcome = handle.get_result_async()
+        except (RuntimeError, OSError) as error:
+            try:
+                handle.cancel_goal_async()
+            except (RuntimeError, OSError) as cancel_error:
+                self.get_logger().error(f'canceling the accepted arm chunk failed: {cancel_error}')
+            raise ArmStopUnconfirmed('cannot obtain the terminal result of the accepted arm chunk') from error
+        try:
+            if on_started is not None:
+                # The base follows an accepted arm chunk.
+                on_started()
             result = self._wait(outcome, len(rows) / skill.fps + ARM_ANSWER_SEC, goal_handle)
-        except TimeoutError:
+        except (RuntimeError, OSError) as error:
             self._stop_chunk(handle, outcome)
-            raise RuntimeError('arm chunk did not finish in time; it was canceled and the arm stopped') from None
+            raise RuntimeError(f'arm chunk execution failed: {error}; it was canceled and the arm stopped') from error
         if result is None:
             self._stop_chunk(handle, outcome)
             return False
         self._budget.record('execution', time.monotonic() - sent)
-        if result.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+        if result.status not in ARM_TERMINAL_STATUSES:
+            self._stop_chunk(handle, outcome)
+        if (result.status != GoalStatus.STATUS_SUCCEEDED
+                or result.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL):
             raise RuntimeError(f'arm chunk failed: {result.result.error_string or result.result.error_code}')
         return True
 
@@ -369,20 +405,26 @@ class SkillRunner(Node):
                 stop, stream = threading.Event(), None
 
                 def start_base(base_rows=base_rows, stop=stop):
-                    nonlocal stream
+                    nonlocal stream, base_ok
                     if base_rows:
-                        stream = threading.Thread(target=self._stream_base, args=(skill, base_rows, stop),
-                                                  daemon=True)
-                        stream.start()
+                        worker = threading.Thread(target=self._stream_base, args=(skill, base_rows, stop), daemon=True)
+                        worker.start()
+                        stream = worker
+                        base_ok = False
                 try:
                     if not self._send_chunk(skill, rows, goal_handle, start_base):
                         raise InterruptedError
+                except ArmStopUnconfirmed:
+                    stopped = False
+                    raise
                 finally:
-                    if base_rows:
+                    if stream is not None:
                         stop.set()
-                        if stream is not None:
-                            stream.join(ARM_ANSWER_SEC)
-                        base_ok = (stream is None or not stream.is_alive()) and self._settle_base() and base_ok
+                        stream.join(ARM_ANSWER_SEC)
+                        settled = self._settle_base()
+                        base_ok = not stream.is_alive() and settled
+                if not base_ok:
+                    raise RuntimeError('measured base stop unconfirmed after publishing zero')
                 chunks, last = chunks + 1, rows[-1]
                 goal_handle.publish_feedback(RunSkill.Feedback(
                     stage='executing', chunks_executed=chunks, elapsed_sec=time.monotonic() - started))
@@ -391,16 +433,21 @@ class SkillRunner(Node):
             result.outcome = 'finished'
             goal_handle.succeed()
         except InterruptedError:
-            result.outcome, detail = 'canceled', 'canceled before the run finished'
-            goal_handle.canceled()
+            if base_ok:
+                result.outcome, detail = 'canceled', 'canceled before the run finished'
+                goal_handle.canceled()
+            else:
+                result.outcome, detail = 'failed', 'measured base stop unconfirmed after cancellation'
+                goal_handle.abort()
         except (RuntimeError, ValueError, OSError) as error:
-            result.outcome, detail, stopped = 'failed', str(error), not isinstance(error, ArmStopUnconfirmed)
+            result.outcome, detail = 'failed', str(error)
             if not stopped:
                 self.get_logger().error(f'Skill {request.skill_id!r} ended without a confirmed arm stop: {error}')
             goal_handle.abort()
         finally:
             with self._lock:
                 self._busy = False
+                self._stop_unconfirmed = not (stopped and base_ok)
         skill = self._registry.get(request.skill_id)
         result.detail = detail
         result.result_json = json.dumps({
@@ -409,7 +456,7 @@ class SkillRunner(Node):
             'elapsed_sec': time.monotonic() - started, 'last_targets': last, 'late_chunks': late,
             # False: the arm controller never reported the last chunk terminal; the arm may still be moving.
             'arm_stopped': stopped,
-            # False: zero could not be published or held past the mux timeout; a manual command may still be fresh.
+            # False: the base stream, zero command or measured stop lacked confirmation.
             'base_stopped': base_ok,
             'verification': 'not performed by the runner'}, sort_keys=True)
         return result

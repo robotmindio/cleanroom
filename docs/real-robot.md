@@ -297,14 +297,21 @@ rebuilds and requalifies it from Git. `prune-release-builds.py WORKSPACE
 --retain` prints what the policy would remove without changing anything. Do not
 delete releases or overlays by hand.
 
-After qualification, the deployer confirms torque-off, stops both stacks, and
-atomically selects each host's `current` symlink. Services use `current/source`
+After qualification, the deployer checks for client tasks that are still queued
+or executing. Settle those tasks through the running gateway before deployment. The deployer confirms
+torque-off and stops the compute stack before preparing any old data formats. It
+prints the opening backup directory and the release SHA that owns its layout.
+Once both stacks are stopped, it atomically selects each host's `current` symlink.
+Services use `current/source`
 and `current/install`; the initial migration needs administrator authentication
 to reinstall their paths. Stale service configuration is reinstalled with
 `--no-start` while both stacks are stopped. The host, Astra, cameras, LD06, and
 zenoh bridge then start before the compute stack. The deployer verifies release
 hashes, motor health, attached cameras, the Astra cloud, and the LD06 scan with
-the driver disarmed. It retains the existing verified-deployment re-arm unless
+the driver disarmed. Readiness also checks the task journal and the enabled spatial
+and observation services using their native query interfaces. The resolved launch
+supplies these requirements and the exploration setting, including any effective
+systemd drop-in arguments. It retains the existing verified-deployment re-arm unless
 `LEKIWI_DISARM_ON_FAILURE=true`, which keeps the robot disarmed for an operator.
 
 When the target release, service configuration, deployed revision markers, and
@@ -328,12 +335,21 @@ markers; after a guarded return to accepted `travel_stow`, finish with
 planner recovery remains unverified and does not automatically roll back or
 resume motion.
 
-A cutover or runtime verification failure does not automatically roll back or
-resume motion. Both release directories and the original bootstrap installation
+A cutover or runtime verification failure requires an operator to choose recovery.
+Both release directories and the original bootstrap installation
 remain available. `previous` records the previously selected release, which may
 not have passed runtime verification; `~/.ros/lekiwi/deployed-revision` on each
 host records the last verified deployment. Inspect service logs and those markers
-before recovery. A deployment retry requires the compute stack and motor host
+before recovery. If a data restore was interrupted, use `scripts/robot-data.py recover`
+under the stopped-stack procedure before selecting a release. If returning to a
+release with the earlier data layout, use its associated opening backup and run
+`scripts/robot-data.py restore <opening-backup> --release <previous-release-sha>`.
+Use the new release's data tool for this offline step. Changes after the opening
+snapshot remain in the preserved pre-restore files. With both stacks stopped
+and the arm supported, select the matching sealed compute and device releases
+and restore their tracked service settings with the service installers. Run the
+deployment checks and verify re-arm under the selected release. A deployment retry
+requires the compute stack and motor host
 to be running so it can confirm torque-off again. If either stopped, an operator
 must secure the robot and restore the services using the repository service
 installers with `--no-start` and the retained release workspace before retrying;

@@ -25,6 +25,7 @@ NO_INSTRUMENT = {
     'unable_model': 'only a recognizer that cannot report the label served frames',
     'other_profile': 'frames ran under another proposal profile than the one admitted',
     'other_query': 'the open-vocabulary query in force did not ask for the label',
+    'other_camera': 'no frame came from the requested camera',
     'missing_3d_geometry': 'no capture had eligible capture-time 3D geometry',
 }
 # The instrument causes a caller can act on, as the stable code reported beside `incapable`.
@@ -255,10 +256,11 @@ class QueryCoverage:
     other profile (for example after a profile change mid-search) is silent here, not negative evidence:
     its thresholds are not the ones this session's coverage claims."""
 
-    def __init__(self, label, models, profile, shape, resolution, origin):
+    def __init__(self, label, models, profile, shape, resolution, origin, *, camera_id=''):
         if not isinstance(models, dict):
             raise ValueError('admitted models map each model_sha256 to its profile revision')
         self.label, self.models, self.profile = normalize_label(label), dict(models), profile
+        self.camera_id = camera_id
         self.resolution, self.origin = resolution, origin
         self.negative = np.full(shape, -np.inf)
         self.sighting = np.full(shape, -np.inf)
@@ -266,6 +268,7 @@ class QueryCoverage:
         self.viewpoints = deque(maxlen=REPORT_ITEMS)
         self.cameras = set()
         self.counts = {'captures': 0, 'negative_captures': 0, 'other_model': 0, 'other_profile': 0, 'other_query': 0,
+                       'other_camera': 0,
                        'moving': 0, 'occluded_cells': 0, 'no_geometry': 0}
         self.by_model = {}
         self.span = [math.inf, -math.inf]
@@ -294,6 +297,8 @@ class QueryCoverage:
 
     def producer_rejection(self, capture):
         """A frame can answer only for its admitted recognizer, profile and query."""
+        if self.camera_id and capture.camera_id != self.camera_id:
+            return 'other_camera'
         if capture.model_sha256 not in self.models:
             return 'other_model'
         if capture.profile_revision != self.models[capture.model_sha256]:
@@ -371,7 +376,8 @@ class QueryCoverage:
 def unproductive_cause(counts):
     """Why the captures counted in ``counts`` (a QueryCoverage.counts delta) resolved no cell."""
     ignored = {name: counts[key] for name, key in (
-        ('unable_model', 'other_model'), ('other_profile', 'other_profile'), ('other_query', 'other_query'))}
+        ('unable_model', 'other_model'), ('other_profile', 'other_profile'), ('other_query', 'other_query'),
+        ('other_camera', 'other_camera'))}
     admitted = counts['captures'] - sum(ignored.values())
     if not counts['captures'] or (admitted and admitted == counts['moving']):
         return 'no_stationary_capture'
@@ -523,11 +529,12 @@ class SearchSession:
     """One query's coverage, sightings, plan revisions and terminal report."""
 
     def __init__(self, query, perception, profile, geometry, *, started, target, region,
-                 minimum_score=0.0, minimum_blue_fraction=0.0):
+                 minimum_score=0.0, minimum_blue_fraction=0.0, camera_id='', recognizers=None):
         self.label = normalize_label(query)
         self.perception = perception or {}
         self.recognizers = [{**item, 'label_supported': self.label in {normalize_label(label) for label in item['labels']}}
-                            for item in self.perception.get('recognizers', [])]
+                            for item in self.perception.get('recognizers', [])
+                            if recognizers is None or (item['model_sha256'], item['profile']['revision']) in recognizers]
         self.supported = any(item['label_supported'] for item in self.recognizers)
         # Only an open-vocabulary recognizer can be asked for a label outside the catalogues.
         self.open_vocabulary = any(item.get('open_vocabulary') for item in self.recognizers)
@@ -535,7 +542,8 @@ class SearchSession:
         self.cause = None
         grid, resolution, origin = geometry
         self.coverage = QueryCoverage(self.label, {item['model_sha256']: item['profile']['revision'] for item in self.recognizers
-                                                   if item['label_supported']}, profile, grid.shape, resolution, origin)
+                                                   if item['label_supported']}, profile, grid.shape, resolution, origin,
+                                      camera_id=camera_id)
         self.started, self.target, self.region = started, target, region
         self.minimum_score, self.minimum_blue_fraction = minimum_score, minimum_blue_fraction
         self.found = []
@@ -551,7 +559,7 @@ class SearchSession:
             self.discarded_rebases += 1
             self.revise('map raster changed; earlier coverage discarded', [])
 
-    def reproject(self, captures, grid, revision, geometry_for=None):
+    def reproject(self, captures, grid, revision, geometry_for=None, *, found_after=None):
         """Rebuild coverage from the capture log after spatial memory moved it into a new map revision.
 
         Sightings during the search keep their record; coverage and prior
@@ -561,17 +569,18 @@ class SearchSession:
         """
         coverage = self.coverage
         self.coverage = QueryCoverage(self.label, coverage.models, coverage.profile, coverage.negative.shape,
-                                      coverage.resolution, coverage.origin)
+                                      coverage.resolution, coverage.origin, camera_id=coverage.camera_id)
         self.prior_sightings.clear()
         self.prior_count = 0
         known = {record['observation_id'] for record in self.found}
         self.found = []
         for capture in captures:
-            self.integrate(capture, grid, geometry_for(capture) if geometry_for is not None else None)
+            self.integrate(capture, grid, geometry_for(capture) if geometry_for is not None else None,
+                           found_after=found_after)
         self.revise(f'map revision {revision}: coverage reprojected from {len(captures)} anchored captures', [])
         return any(record['observation_id'] not in known for record in self.found)
 
-    def integrate(self, capture, grid, geometry=None):
+    def integrate(self, capture, grid, geometry=None, *, found_after=None):
         """Return True when this capture found the label during the search."""
         # Every label detection still blocks negative evidence where it might be present.
         matches = [d for d in self.coverage.add(capture, grid, geometry)
@@ -586,7 +595,7 @@ class SearchSession:
                                   [round(capture.pose.yaw + d.right, 4), round(capture.pose.yaw + d.left, 4)],
                                   'map_xyz': d.map_xyz, 'map_uncertainty_m': d.map_uncertainty_m or None}
                                  for d in matches]}
-        if capture.stamp >= self.started:
+        if capture.stamp >= (self.started if found_after is None else max(self.started, found_after)):
             if len(self.found) < REPORT_ITEMS:
                 self.found.append(record)
             return True
@@ -636,6 +645,7 @@ class SearchSession:
             'statement': statement(outcome, self.label, fraction, self.evidence_ids()),
             'query': {'label': self.label, 'minimum_score': self.minimum_score,
                       'minimum_blue_fraction': self.minimum_blue_fraction,
+                      'camera_id': self.coverage.camera_id or None,
                       'region': {'x': self.region[0][0], 'y': self.region[0][1],
                                                       'radius_m': self.region[1]}},
             'perception': {'label_supported': self.supported, 'cameras': self.perception.get('cameras', {}),
@@ -662,6 +672,7 @@ class SearchSession:
                                   'ignored_unable_model': self.coverage.counts['other_model'],
                                   'ignored_other_profile': self.coverage.counts['other_profile'],
                                   'ignored_other_query': self.coverage.counts['other_query'],
+                                  'ignored_other_camera': self.coverage.counts['other_camera'],
                                   'rejected_moving': self.coverage.counts['moving'],
                                   'missing_3d_geometry': self.coverage.counts['no_geometry'],
                                   'occluded_cells_observed_behind_obstacles': self.coverage.counts['occluded_cells']},

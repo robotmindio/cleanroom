@@ -30,7 +30,7 @@ import yaml
 
 from lekiwi_rmf.coverage_search import Profile, camera_from_info, normalize_label
 from lekiwi_rmf.object_cameras import camera_bindings, config_directory
-from lekiwi_rmf.object_map import Absence, Limits, ObjectMap, parse_query
+from lekiwi_rmf.object_map import Instrument, Limits, ObjectMap, parse_query
 from lekiwi_rmf.object_recognition import reject_parameter_changes
 from lekiwi_rmf.search_evidence import parse_profile
 from lekiwi_rmf.search_octomap import MAX_MAP_BYTES, SearchOctomap
@@ -146,9 +146,8 @@ class SpatialMemory(Node):
     # ── object map ───────────────────────────────────────────────────────────
 
     def _observe(self, value):
-        profile, topic, self._octomap_age = absence_criteria(
+        self._absence, topic, self._octomap_age = absence_criteria(
             value['objects_absence_config'] or config_directory() / 'exploration.yaml')
-        self._absence = Absence(profile, {})
         self._budget = value['objects_tick_budget_sec']
         self._bindings, self._intrinsics, self._profile_at = {}, {}, None
         self._octomaps, self._octree = deque(maxlen=OCTOMAPS), (None, None)
@@ -165,7 +164,7 @@ class SpatialMemory(Node):
             self.object_counts[reason] = self.object_counts.get(reason, 0) + amount
 
     def _on_profile(self, message):
-        """The detector's operating point: which cameras observe and which models may prove absence."""
+        """Admit the native operating point for both sightings and absence."""
         try:
             profile = parse_profile(message.data)
             bindings = camera_bindings(sorted(profile['cameras']))
@@ -173,12 +172,13 @@ class SpatialMemory(Node):
                 raise ValueError('perception cameras differ from the tracked bindings')
         except (ValueError, TypeError, KeyError, RecursionError, OSError) as error:
             self.get_logger().error(f'perception profile rejected: {error}', throttle_duration_sec=10)
-            self._absence = Absence(self._absence.profile, {})
+            self._objects.instrument = Instrument({}, {})
+            self._profile_at = None
             return
-        self._absence = Absence(self._absence.profile, {
+        self._objects.instrument = Instrument({
             item['model_sha256']: (item['profile']['revision'],
                                    frozenset(normalize_label(label) for label in item['labels']))
-            for item in profile['recognizers']})
+            for item in profile['recognizers']}, {name: binding['optical_frame'] for name, binding in bindings.items()})
         for name, binding in bindings.items():
             if name not in self._bindings:
                 self.create_subscription(CameraInfo, binding['camera_info_topic'],

@@ -23,6 +23,7 @@ from launch_ros.substitutions import FindPackageShare
 from nav2_common.launch import RewrittenYaml
 
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS
+from lekiwi_rmf.deployment_contract import admit_managed_bringup
 from lekiwi_rmf.geometry import polygon
 from lekiwi_rmf.launch_gates import gated
 from lekiwi_rmf.launch_validation import (
@@ -400,7 +401,7 @@ def _stack(context):
             package="lekiwi_rmf", executable="skill_runner", name="skill_runner",
             parameters=[config("skill_runner.yaml"),
                         *([config("skill_acquisition.yaml")] if flag("skill_acquisition") else []),
-                        {"use_sim_time": sim}],
+                        {"use_sim_time": sim, **({"base_odometry_topic": "/odom"} if sim else {})}],
             output="screen", respawn=True, respawn_delay=2.0,
         ),
         Node(
@@ -429,8 +430,8 @@ def _stack(context):
         ])
     # Simulation keeps its scripted scene: the tracked perception deployment is a
     # real-camera operating point, and starting it there would only call the GPU provider.
-    actions.extend(_include(launch_file("object_perception.launch.py"),
-        flag("start_object_perception") and not sim, use_sim_time=use_sim_time))
+    observations = flag("start_object_perception") and not sim
+    actions.extend(_include(launch_file("object_perception.launch.py"), observations, use_sim_time=use_sim_time))
     actions.extend([
         *_include(launch_file("slam.launch.py"), topology.visual_slam, navigation_params_file=params_file),
         *gated(
@@ -481,6 +482,7 @@ def _stack(context):
                 output="screen",
             ),
         ])
+    admit_managed_bringup(topology, observations=observations)
     return actions
 
 

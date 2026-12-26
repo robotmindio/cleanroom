@@ -11,7 +11,7 @@ from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.msg import CollisionMonitorState
 from sensor_msgs.msg import Image
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 import pytest
 import rclpy
@@ -26,9 +26,9 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from lekiwi_rmf.action import Explore, Search
 from lekiwi_rmf.exploration_owner_guard import ExplorationOwnerGuard
 from lekiwi_rmf.srv import TaskApi
-from lekiwi_rmf.task_capabilities import TASK_API, task_goal
+from lekiwi_rmf.task_capabilities import task_goal, task_values
 from lekiwi_rmf.task_gateway import TaskGateway
-from lekiwi_rmf.task_journal import TASK_API_SCHEMA
+from lekiwi_rmf.task_journal import TASK_API, TASK_API_SCHEMA
 
 
 def wait(predicate, timeout=5):
@@ -58,7 +58,7 @@ def wait(predicate, timeout=5):
 ])
 def test_invalid_goal(capability, parameters):
     with pytest.raises(ValueError):
-        task_goal(capability, parameters)
+        task_values(capability, parameters)
 
 
 class Peers(Node):
@@ -75,8 +75,14 @@ class Peers(Node):
         self.acceptance_delay = 0.0
         self.permission = True
         self.collision_stop = False
+        self.navigation_stopped = True
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.explore_defaults = self.create_publisher(String, '/robot/explore/defaults', latched)
+        self.search_defaults = self.create_publisher(String, '/robot/search/defaults', latched)
+        self.explore_defaults.publish(String(data='{"max_duration_sec":60,"max_radius_m":3}'))
+        self.search_defaults.publish(String(data='{"max_duration_sec":60.0,"max_travel_m":20.0,"target_coverage":0.9}'))
         self.permission_pub = self.create_publisher(Bool, '/safety/base_motion_permitted',
-                                                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                                                    latched)
         self.collision_pub = self.create_publisher(CollisionMonitorState, '/collision_monitor_state', 10)
         self.camera_pub = self.create_publisher(Image, '/camera/front/image_raw', 1)
         self.create_timer(0.05, self.safety)
@@ -130,12 +136,14 @@ class Peers(Node):
         found = not self.abort
         return self.execute(goal, Search.Result(
             complete=found, outcome='found' if found else 'incapable' if self.cause else 'budget_exhausted', found=found,
+            navigation_stopped=self.navigation_stopped,
             evidence_ids=['e' * 64] if found else [], coverage_fraction=0.25, target_coverage=0.9,
             message='finished', report_json=json.dumps({'statement': 'bounded by coverage', 'cause': self.cause})),
             lambda: Search.Feedback(stage='searching: viewpoint 1 (front)', coverage_fraction=0.1))
 
     def explore(self, goal):
-        return self.execute(goal, Explore.Result(complete=not self.abort, message='finished'),
+        return self.execute(goal, Explore.Result(complete=not self.abort, message='finished',
+                                                 navigation_stopped=self.navigation_stopped),
                             lambda: Explore.Feedback(stage='paused: StopZone' if self.paused else 'exploring_frontiers'))
 
 
@@ -174,7 +182,8 @@ def system(tmp_path):
     gateway_thread.start()
     services = {name: client.create_client(TaskApi, TASK_API[name]) for name in ('submit', 'status', 'cancel')}
     wait(lambda: all(service.service_is_ready() for service in services.values())
-         and gateway._action_clients['explore'].server_is_ready())
+         and gateway._action_clients['explore'].server_is_ready()
+         and gateway._exploration_defaults is not None and gateway._search_defaults is not None)
 
     def call(operation, **payload):
         request = TaskApi.Request(schema=TASK_API_SCHEMA, request_json=json.dumps(payload))
@@ -212,7 +221,8 @@ def system(tmp_path):
         gateway_stopped.clear()
         gateway_thread = threading.Thread(target=spin_gateway, daemon=True)
         gateway_thread.start()
-        wait(services['submit'].service_is_ready)
+        wait(lambda: services['submit'].service_is_ready() and gateway._exploration_defaults is not None
+             and gateway._search_defaults is not None)
 
     def journal_row(identifier):
         with sqlite3.connect(path) as database:
@@ -289,6 +299,21 @@ def test_terminal_state_comes_from_ros_result(system, capability, abort):
     stages = peers.gateway._budget.summary()['stages']
     assert stages['queue']['count'] == stages['execution']['count'] == 1
     assert 0 <= stages['queue']['p50_sec'] <= stages['queue']['p99_sec'] < 30
+
+
+@pytest.mark.parametrize('capability,parameters', [('explore', '{}'), ('search', '{"query":"cup"}')])
+def test_an_aborted_parent_keeps_resources_when_native_navigation_has_not_stopped(system, capability, parameters):
+    peers, start, status, stop, _ = system
+    peers.abort = peers.finish = True
+    peers.navigation_stopped = False
+    wait(lambda: peers.gateway._action_clients[capability].server_is_ready())
+    assert start(capability, parameters).ok
+    wait(lambda: status()['state'] == 'unknown')
+    task = status()
+    assert task['stop'] == 'uncertain' and task['holding_resources']
+    assert task['result']['navigation_stopped'] is False and task['reason_code'] == 'navigation_stop_unconfirmed'
+    assert stop()['stop'] == 'uncertain'
+    assert start('navigate', '{"x":0,"y":0}', 'blocked').error == 'execution_uncertain'
 
 
 def test_restart_recovers_live_exploration_without_resubmitting(system):
@@ -590,7 +615,7 @@ def test_late_result_reply_preserves_current_lookup(tmp_path):
         TaskGateway._result(gateway, 'task', old)
         assert gateway._pending[('result', 'task')] is current
         current.set_result(Explore.Impl.GetResultService.Response(
-            status=GoalStatus.STATUS_SUCCEEDED, result=Explore.Result(complete=True)))
+            status=GoalStatus.STATUS_SUCCEEDED, result=Explore.Result(complete=True, navigation_stopped=True)))
         TaskGateway._result(gateway, 'task', current)
         assert journal.row('task')['state'] == 'succeeded'
         assert not gateway._pending
@@ -716,6 +741,12 @@ def test_replacement_server_reconciles_forgotten_task_without_replay(system, cap
     wait(lambda: gateway._server_id(capability) not in ('', server_id))
     gateway._recovering.add('task-1')
     gateway._lookup_result = lookup
+    if capability == 'explore':
+        wait(lambda: status()['state'] == 'unknown')
+        time.sleep(3.5)
+        assert status()['state'] == 'unknown' and status()['holding_resources']
+        assert peers.received == received and not start(identifier='blocked').ok
+        return
     if child_active:
         wait(lambda: status()['state'] == 'unknown')
         time.sleep(3.5)
@@ -733,12 +764,14 @@ def test_replacement_server_reconciles_forgotten_task_without_replay(system, cap
 
 
 @pytest.mark.parametrize('original,current,guard,foreign,capability,sent,expected', [
-    ('old', 'new', True, False, 'explore', True, True), ('old', 'new', True, False, 'navigate', True, True),
+    ('old', 'new', True, False, 'explore', True, False), ('old', 'new', True, False, 'navigate', True, True),
     ('', 'new', True, False, 'explore', False, False), ('old', 'new', False, False, 'explore', True, False),
     ('old', 'new', True, True, 'explore', True, False),
     # The same server denying the goal proves termination only once the sending process is gone,
     # and never for navigation, whose lease the owner guard releases.
-    ('same', 'same', True, False, 'explore', False, True), ('same', 'same', True, False, 'skill', False, True),
+    ('same', 'same', True, False, 'reach', False, True), ('same', 'same', True, False, 'skill', False, False),
+    ('same', 'same', True, False, 'explore', False, False), ('old', 'new', True, False, 'search', True, False),
+    ('old', 'new', True, False, 'skill', True, False),
     ('same', 'same', True, False, 'explore', True, False), ('same', 'same', True, False, 'navigate', False, False),
     ('same', 'same', False, False, 'explore', False, False), ('same', 'same', True, True, 'explore', False, False),
 ])
@@ -758,10 +791,9 @@ def test_reconciliation_requires_a_server_that_denies_the_goal_and_clear_owner_g
     assert gateway._update.called == expected
     if expected and deadline:
         assert gateway._update.call_args.args[2].startswith('navigation deadline reached;')
-    if expected and original == current:
-        # A skill that ended without a confirmed arm stop is not released by its server forgetting it.
+    if capability in ('explore', 'search'):
         gateway._update.reset_mock()
-        assert not TaskGateway._reconcile(gateway, {**row, 'result': '{"arm_stopped": false}'}, 10.1)
+        assert not TaskGateway._reconcile(gateway, {**row, 'result': '{"navigation_stopped": false}'}, 10.1)
         assert not gateway._update.called
 
 
@@ -863,32 +895,22 @@ def test_restart_during_navigation_pause_preserves_intent_until_terminal_proof(s
 
 
 def test_exploration_defaults_are_valid_without_any_parameters():
-    goal, parameters = task_goal('explore', '{}')
-    assert parameters == '{}'
+    goal = task_goal('explore', {})
     assert goal.revisit_known is False
     assert goal.max_duration_sec == goal.max_radius_m == 0.0
     assert goal.resume_task_id == ''
     # No region: a zero radius is the action's "not set".
-    assert getattr(goal, 'region_radius_m', 0.0) == 0.0
+    assert goal.region_radius_m == 0.0
 
 
-@pytest.mark.skipif('region_radius_m' not in Explore.Goal.get_fields_and_field_types(),
-                    reason='the installed Explore interface was generated before the region fields')
 def test_exploration_goal_carries_its_region():
-    goal, parameters = task_goal('explore', '{"region":{"x":1,"y":-2,"radius_m":1.5},"max_radius_m":4}')
+    goal = task_goal('explore', {'region': {'x': 1, 'y': -2, 'radius_m': 1.5}, 'max_radius_m': 4})
     assert (goal.region_x, goal.region_y, goal.region_radius_m, goal.max_radius_m) == (1.0, -2.0, 1.5, 4.0)
-    assert json.loads(parameters)['region'] == {'x': 1, 'y': -2, 'radius_m': 1.5}
 
 
 def test_capability_defaults_and_task_metadata_come_from_explorer(system):
-    from std_msgs.msg import String
-
     peers, start, status, _, restart = system
     gateway = peers.gateway
-    publisher = peers.create_publisher(String, '/robot/explore/defaults',
-                                      QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-    publisher.publish(String(data=json.dumps({'max_duration_sec': 60.0, 'max_radius_m': 3.0})))
-    wait(lambda: gateway._exploration_defaults is not None)
     catalog = json.loads(gateway._capabilities(None, Trigger.Response()).message)
     explore = next(item for item in catalog['capabilities'] if item['name'] == 'explore')
     assert explore['required_parameters'] == []
@@ -916,8 +938,10 @@ def test_capability_defaults_and_task_metadata_come_from_explorer(system):
     assert {name: task[name] for name in metadata} == metadata
 
 
-def test_missing_explorer_defaults_are_explicit_and_do_not_block_submission(system):
+def test_missing_explorer_defaults_block_submission(system):
     peers, start, status, _, _ = system
+    peers.explore_defaults.publish(String(data='{}'))
+    wait(lambda: peers.gateway._exploration_defaults is None)
     catalog = json.loads(peers.gateway._capabilities(None, Trigger.Response()).message)
     assert catalog['observations']['services']['query'] == '/robot/observations/query'
     assert not catalog['observations']['available']
@@ -927,9 +951,10 @@ def test_missing_explorer_defaults_are_explicit_and_do_not_block_submission(syst
     profile = catalog['observations']['proposal_profile']
     assert profile['service'] == '/robot/perception/apply_profile' and not profile['available']
     explore = next(item for item in catalog['capabilities'] if item['name'] == 'explore')
-    assert explore['effective_defaults'] is None
-    assert start().ok
-    assert status()['effective_parameters'] is None
+    assert explore['effective_defaults'] is None and not explore['available']
+    reply = start()
+    assert reply.error == 'capability_unavailable' and reply.data['next_condition'] == 'wait_capability_ready'
+    assert status() is None
 
 
 @pytest.mark.parametrize('text', ['invalid', '[]', '{}', '{"max_duration_sec":true,"max_radius_m":3}',
@@ -938,20 +963,14 @@ def test_missing_explorer_defaults_are_explicit_and_do_not_block_submission(syst
                                  '[' * 1100 + '0' + ']' * 1100, ' ' * 4097,
                                  '{"max_duration_sec":' + '9' * 400 + ',"max_radius_m":3}'])
 def test_invalid_explorer_defaults_are_not_advertised(system, text):
-    from std_msgs.msg import String
-
     peers, _, _, _, _ = system
-    peers.gateway._explore_defaults(String(data=text))
-    assert peers.gateway._exploration_defaults is None
+    peers.explore_defaults.publish(String(data=text))
+    wait(lambda: peers.gateway._exploration_defaults is None)
 
 
 @pytest.mark.parametrize('parameters', ['{"max_duration_sec":61}', '{"max_radius_m":4}'])
 def test_exploration_overrides_above_advertised_limits_are_rejected_before_admission(system, parameters):
-    from std_msgs.msg import String
-
     peers, start, status, _, _ = system
-    peers.on_gateway(peers.gateway._explore_defaults,
-                     String(data='{"max_duration_sec":60,"max_radius_m":3}'))
     response = start(parameters=parameters)
     assert not response.ok
     assert 'must be within [0, ' in response.detail
@@ -960,18 +979,12 @@ def test_exploration_overrides_above_advertised_limits_are_rejected_before_admis
 
 
 def test_unsent_exploration_preserves_admitted_limits_after_restart(system):
-    from std_msgs.msg import String
-
     peers, start, status, _, restart = system
     for timer in peers.gateway.timers:
         timer.cancel()
-    publisher = peers.create_publisher(String, '/robot/explore/defaults',
-                                      QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-    publisher.publish(String(data='{"max_duration_sec":60,"max_radius_m":3}'))
-    wait(lambda: peers.gateway._exploration_defaults is not None)
     assert start().ok
     assert not peers.received
-    publisher.publish(String(data='{"max_duration_sec":120,"max_radius_m":6}'))
+    peers.explore_defaults.publish(String(data='{"max_duration_sec":120,"max_radius_m":6}'))
     wait(lambda: peers.gateway._exploration_defaults['max_radius_m'] == 6)
     restart()
     wait(lambda: status()['state'] == 'running')
@@ -998,29 +1011,36 @@ def test_travel_bound_requires_odometry_before_admission(system):
 
 
 def test_search_goal_maps_query_region_and_budgets():
-    goal, parameters = task_goal('search', '{"query":" Any  Label ","region":{"x":1,"y":-2,"radius_m":1.5},'
-                                           '"max_duration_sec":30,"max_travel_m":4,"target_coverage":0.8}')
+    deadline = time.time() + 60
+    goal = task_goal('search', {'query': ' Any  Label ', 'region': {'x': 1, 'y': -2, 'radius_m': 1.5},
+                                'max_duration_sec': 30, 'max_travel_m': 4, 'target_coverage': 0.8,
+                                'deadline_unix_sec': deadline, 'camera_id': 'wrist',
+                                'recognizers': [['a' * 64, 'b' * 64], ['c' * 64, 'd' * 64]]})
     assert goal.query == ' Any  Label ' and (goal.region_x, goal.region_y, goal.region_radius_m) == (1.0, -2.0, 1.5)
     assert (goal.max_duration_sec, goal.max_travel_m, goal.target_coverage) == (30.0, 4.0, 0.8)
-    default, _ = task_goal('search', '{"query":"x"}')
+    assert (goal.deadline_unix_sec, goal.camera_id) == (deadline, 'wrist')
+    assert list(goal.model_sha256s) == ['a' * 64, 'c' * 64] and list(goal.proposal_revisions) == ['b' * 64, 'd' * 64]
+    default = task_goal('search', {'query': 'x'})
     assert default.region_radius_m == default.max_duration_sec == default.max_travel_m == default.target_coverage == 0.0
-    assert json.loads(parameters)['region'] == {'x': 1, 'y': -2, 'radius_m': 1.5}
+    assert default.deadline_unix_sec == 0.0 and default.camera_id == ''
+    assert not default.model_sha256s and not default.proposal_revisions
 
 
 def test_search_is_advertised_with_effective_limits_and_returns_coverage_evidence(system):
-    from std_msgs.msg import String
-
     peers, start, status, _, _ = system
     gateway = peers.gateway
+    peers.search_defaults.publish(String(data='{}'))
+    wait(lambda: gateway._search_defaults is None)
     catalog = json.loads(gateway._capabilities(None, Trigger.Response()).message)
     search = next(item for item in catalog['capabilities'] if item['name'] == 'search')
     assert search['required_parameters'] == ['query'] and search['effective_defaults'] is None
-    assert search['parameters'] == ['query', 'region', 'max_duration_sec', 'max_travel_m', 'target_coverage',
-                                    'minimum_score', 'minimum_blue_fraction']
+    assert search['parameters'] == ['query', 'deadline_unix_sec', 'camera_id', 'recognizers', 'region',
+                                    'max_duration_sec', 'max_travel_m', 'target_coverage', 'minimum_score',
+                                    'minimum_blue_fraction']
+    assert not search['available'] and search['schema']['together'] == [['camera_id', 'recognizers']]
+    assert start('search', '{"query":"cup"}').error == 'capability_unavailable'
     assert 'coverage_reached' in search['outcomes'] and search['labels'] == '/robot/perception/profile'
-    publisher = peers.create_publisher(String, '/robot/search/defaults',
-                                       QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-    publisher.publish(String(data=json.dumps({'max_duration_sec': 60.0, 'max_travel_m': 20.0, 'target_coverage': 0.9})))
+    peers.search_defaults.publish(String(data='{"max_duration_sec":60.0,"max_travel_m":20.0,"target_coverage":0.9}'))
     wait(lambda: gateway._search_defaults is not None)
     wait(lambda: gateway._action_clients['search'].server_is_ready())
     catalog = json.loads(gateway._capabilities(None, Trigger.Response()).message)
@@ -1065,11 +1085,9 @@ def test_disabled_search_profile_rejects_admission(tmp_path):
                                   '{"max_duration_sec":60,"max_travel_m":-1,"target_coverage":0.9}',
                                   '{"max_duration_sec":true,"max_travel_m":20,"target_coverage":0.9}'])
 def test_invalid_search_defaults_are_not_advertised(system, text):
-    from std_msgs.msg import String
-
     peers, _, _, _, _ = system
-    peers.gateway._search_defaults_message(String(data=text))
-    assert peers.gateway._search_defaults is None
+    peers.search_defaults.publish(String(data=text))
+    wait(lambda: peers.gateway._search_defaults is None)
 
 
 def test_capture_saves_a_fresh_frame_without_moving(system, tmp_path):

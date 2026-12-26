@@ -2,6 +2,7 @@
 """Read-only deployment qualification of navigation and current robot inputs."""
 
 import argparse
+import json
 import math
 import time
 
@@ -16,9 +17,42 @@ from rtabmap_msgs.msg import Info
 from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from lekiwi_rmf.deployment_contract import read_contract
+from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA
+from lekiwi_rmf.srv import QueryObservations, QuerySpatial, TaskApi
+from lekiwi_rmf.task_journal import TASK_API, TASK_API_SCHEMA
+
+
+def _probe(node, name, client, request, interpret, now):
+    future, sent = node.requests.get(name, (None, 0.0))
+    if future is not None:
+        if future.done():
+            try:
+                node.states[name] = (interpret(future.result()), now)
+            except Exception as error:
+                node.states.pop(name, None)
+                node.get_logger().warning(f'{name} readiness failed: {error}')
+            node.requests.pop(name, None)
+        elif now - sent >= 3:
+            client.remove_pending_request(future)
+            future.cancel()
+            node.requests.pop(name, None)
+    if name not in node.requests and now >= node._lifecycle_next_query.get(name, 0.0):
+        # Bound traffic independently of sensor callback frequency.
+        node._lifecycle_next_query[name] = now + 0.25
+        if client.service_is_ready():
+            node.requests[name] = (client.call_async(request), now)
+
+
+def _data_reply(reply, schema, *, current=False):
+    if not reply.success:
+        return False
+    data = json.loads(reply.response_json)
+    return data.get('schema') == schema and (not current or data.get('ready') is True)
+
 
 class StackReadiness(Node):
-    def __init__(self, **kwargs):
+    def __init__(self, *, stores=(), **kwargs):
         super().__init__('stack_readiness', **kwargs)
         self.inputs = {}
         self.states = {}
@@ -26,6 +60,25 @@ class StackReadiness(Node):
         self._lifecycle_next_query = {}
         self._lifecycle_clients = {name: self.create_client(GetState, f'/{name}/get_state')
                         for name in ('controller_server', 'planner_server', 'bt_navigator')}
+        self._store_queries = {}
+        if 'task_journal' in stores:
+            self._store_queries['task_journal'] = (
+                self.create_client(TaskApi, TASK_API['events']),
+                TaskApi.Request(schema=TASK_API_SCHEMA, request_json='{"limit":1}'),
+                lambda reply: reply.ok and reply.schema == TASK_API_SCHEMA,
+            )
+        if 'spatial_memory' in stores:
+            self._store_queries['spatial_memory'] = (
+                self.create_client(QuerySpatial, '/robot/spatial/query'),
+                QuerySpatial.Request(request_json='{"op":"current"}'),
+                lambda reply: _data_reply(reply, SPATIAL_SCHEMA, current=True),
+            )
+        if 'observations' in stores:
+            self._store_queries['observations'] = (
+                self.create_client(QueryObservations, '/robot/observations/query'),
+                QueryObservations.Request(request_json='{"limit":1}'),
+                lambda reply: _data_reply(reply, 1),
+            )
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -61,28 +114,16 @@ class StackReadiness(Node):
     def reason(self, *, armed, exploration):
         now = time.monotonic()
         for name, client in self._lifecycle_clients.items():
-            future, sent = self.requests.get(name, (None, 0.0))
-            if future is not None:
-                if future.done():
-                    try:
-                        self.states[name] = (future.result().current_state.id, now)
-                    except Exception as error:
-                        self.states.pop(name, None)
-                        self.get_logger().warning(f'{name} readiness failed: {error}')
-                    self.requests.pop(name, None)
-                elif now - sent >= 3:
-                    future.cancel()
-                    self.requests.pop(name, None)
-            if name not in self.requests and now >= self._lifecycle_next_query.get(name, 0.0):
-                # Sensor callbacks can make spin_once return immediately. Bound
-                # RPC/discovery traffic independently of callback frequency.
-                self._lifecycle_next_query[name] = now + 0.25
-                if client.service_is_ready():
-                    self.requests[name] = (client.call_async(GetState.Request()), now)
+            _probe(self, name, client, GetState.Request(), lambda reply: reply.current_state.id, now)
         for name in self._lifecycle_clients:
             state, received = self.states.get(name, (None, 0.0))
             if state != State.PRIMARY_STATE_ACTIVE or now - received > 3:
                 return f'{name} is not confirmed active'
+        for name, (client, request, interpret) in self._store_queries.items():
+            _probe(self, name, client, request, interpret, now)
+            success, received = self.states.get(name, (False, 0.0))
+            if not success or now - received > 3:
+                return f'{name} did not answer its native query'
         if not self.inputs.get('map', (False,))[0]:
             return 'no valid occupancy map'
         try:
@@ -108,18 +149,29 @@ def main(args=None):
     parser.add_argument('--timeout', type=float, default=120)
     parser.add_argument('--armed', action='store_true')
     parser.add_argument('--exploration', action='store_true')
+    parser.add_argument('--launch-contract')
+    parser.add_argument('--launcher-pid', type=int)
     options = parser.parse_args(args)
     if not math.isfinite(options.timeout) or options.timeout <= 0:
         parser.error('--timeout must be finite and positive')
+    if bool(options.launch_contract) != bool(options.launcher_pid):
+        parser.error('--launch-contract and --launcher-pid must be used together')
+    stores, exploration = (), options.exploration
+    if options.launch_contract:
+        try:
+            contract = read_contract(options.launch_contract, options.launcher_pid)
+        except (OSError, TypeError, ValueError) as error:
+            parser.error(str(error))
+        stores, exploration = contract['stores'], contract['exploration']
     rclpy.init(args=[])
-    node = StackReadiness()
+    node = StackReadiness(stores=stores)
     ready = False
     reason = 'waiting for ROS discovery'
     until = time.monotonic() + options.timeout
     try:
         while rclpy.ok() and time.monotonic() < until:
             rclpy.spin_once(node, timeout_sec=0.1)
-            reason = node.reason(armed=options.armed, exploration=options.exploration)
+            reason = node.reason(armed=options.armed, exploration=exploration)
             if not reason:
                 ready = True
                 break

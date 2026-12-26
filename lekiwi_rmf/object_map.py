@@ -62,14 +62,16 @@ class Limits:
 
 
 @dataclass(frozen=True)
-class Absence:
-    """What makes an empty view evidence of absence.
+class Instrument:
+    """The recognizer revisions and calibrated camera frames currently in force.
 
-    ``profile`` is the search's coverage_search.Profile; ``models`` maps each
-    admitted model_sha256 to ``(profile revision, normalized labels it can report)``.
+    ``models`` maps each model SHA-256 to its proposal revision and the labels it serves.
     """
-    profile: object
     models: dict
+    frames: dict
+
+    def admits(self, model, revision, camera):
+        return camera in self.frames and model in self.models and self.models[model][0] == revision
 
 
 def parse_query(text):
@@ -149,8 +151,9 @@ def _same_line(first, second, baseline):
 class ObjectMap:
     """Object entries, their supporting observations and history, in the spatial store's database."""
 
-    def __init__(self, store, limits=Limits()):
+    def __init__(self, store, limits=Limits(), *, instrument=None):
         self._store, self._db, self.limits = store, store.connection, limits
+        self.instrument = instrument if instrument is not None else Instrument({}, {})
         self._anchors = (None, {})
         # When each entry's place was last put to the visibility proof, so a place that cannot be proven
         # empty is not tried again by every capture.
@@ -210,6 +213,11 @@ class ObjectMap:
         cursor = self.cursor()
         if cursor is not None and cursor[0] == epoch and record['sequence'] <= cursor[1]:
             return {'skipped': 'already_ingested'}
+        model, revision = record.get('model_sha256'), (record.get('profile') or {}).get('revision')
+        camera_id = record.get('camera_id')
+        if (not self.instrument.admits(model, revision, camera_id)
+                or self.instrument.frames[camera_id] != record.get('frame_id')):
+            return {'skipped': 'instrument_unadmitted'}
         try:
             asked = observation_query_labels(record)
         except ValueError:
@@ -232,6 +240,7 @@ class ObjectMap:
             return {'skipped': 'invalid_map_pose'}
         # Estimates are made in the capture revision, where its octomap lives, and compared in the newest.
         capture = {'id': record['id'], 'stamp': stamp, 'epoch': epoch, 'sequence': record['sequence'],
+                   'model_sha256': model, 'profile_revision': revision, 'camera_id': camera_id,
                    'map_ref': anchored['map_ref'], 'anchor_ref': anchored['anchor_ref'], 'anchor': anchor,
                    'to_anchor': seen_from.inverse(), 'to_now': anchor.compose(seen_from.inverse())}
         counts = dict.fromkeys(('created', 'updated', 'ambiguous', 'unplaced', 'capacity', 'missed'), 0)
@@ -323,10 +332,17 @@ class ObjectMap:
             SELECT observation_id FROM object_support WHERE object_id=? ORDER BY stamp DESC, sequence DESC LIMIT ?)''',
                          (object_id, object_id, self.limits.max_support))
 
+    def _metric(self, object_id):
+        return self._db.execute('SELECT * FROM object_metric_evidence WHERE object_id=?', (object_id,)).fetchone()
+
+    def _metric_active(self, metric):
+        return metric is not None and self.instrument.admits(metric['model_sha256'], metric['profile_revision'],
+                                                             metric['camera_id'])
+
     def _metric_evidence(self, object_id, capture):
-        self._db.execute('''INSERT INTO object_metric_evidence VALUES (?,?,?)
-            ON CONFLICT(object_id) DO UPDATE SET observation_id=excluded.observation_id, stamp=excluded.stamp
-            WHERE excluded.stamp>=object_metric_evidence.stamp''', (object_id, capture['id'], capture['stamp']))
+        self._db.execute('INSERT OR REPLACE INTO object_metric_evidence VALUES (?,?,?,?,?,?)',
+                         (object_id, capture['id'], capture['stamp'], capture['model_sha256'],
+                          capture['profile_revision'], capture['camera_id']))
 
     def _note(self, object_id, label, stamp, event, observation_id, detail):
         """Bounded history: a repeated event is one row per ``history_interval_sec``."""
@@ -369,6 +385,7 @@ class ObjectMap:
     def _update(self, capture, sighting, entry):
         estimate, point, limits = sighting['estimate'], sighting['point'], self.limits
         changes, event = {}, 'confirmed'
+        measured = False
 
         def adopt(source, position, height_known):
             changes.update(self._position(capture, position, height_known), method=source['method'],
@@ -377,7 +394,13 @@ class ObjectMap:
             if entry['first_xyz'] is None:
                 changes['first_xyz'] = json.dumps(list(position))
 
-        if point is not None and (entry['point'] is None or estimate['qualified'] and not entry['qualified']):
+        if point is not None and estimate['qualified']:
+            metric = self._metric(entry['object_id'])
+            if not self._metric_active(metric) or capture['stamp'] >= metric['stamp']:
+                adopt(estimate, point, True)
+                measured = True
+                event = 'updated' if entry['qualified'] else 'placed'
+        elif point is not None and entry['point'] is None:
             adopt(estimate, point, True)
             event = 'placed'
         elif point is not None and entry['qualified'] and not estimate['qualified']:
@@ -412,7 +435,7 @@ class ObjectMap:
         self._db.execute('UPDATE objects SET %s WHERE object_id=?' % ','.join(f'{name}=?' for name in changes),
                          [*changes.values(), entry['object_id']])
         self._support(entry['object_id'], capture)
-        if estimate['qualified'] and point is not None:
+        if measured:
             self._metric_evidence(entry['object_id'], capture)
         self._note(entry['object_id'], entry['label'], capture['stamp'], event, capture['id'],
                    {'method': changes.get('method', entry['method']), 'was': entry['state']})
@@ -427,10 +450,9 @@ class ObjectMap:
         the search's: every column of the square, over the profile's height
         band, known free from the camera in the capture-time octomap.
         """
-        admitted = absence.models.get(record.get('model_sha256'))
-        profile, limits, stamp = absence.profile, self.limits, capture['stamp']
-        if (admitted is None or (record.get('profile') or {}).get('revision') != admitted[0]
-                or (profile.require_stationary and record.get('stationary') is not True)):
+        labels = self.instrument.models[capture['model_sha256']][1]
+        profile, limits, stamp = absence, self.limits, capture['stamp']
+        if profile.require_stationary and record.get('stationary') is not True:
             return 0
         reach = profile.range_limit(camera)
         back = capture['to_now'].inverse()
@@ -443,7 +465,7 @@ class ObjectMap:
             # Back in the capture revision, where the octomap and the camera pose are.
             centre = back.apply(entry['point'])
             radius = limits.gate_sigmas * entry['sigma_m']
-            if (entry['object_id'] in touched or entry['label'] not in admitted[1]
+            if (entry['object_id'] in touched or entry['label'] not in labels
                     or (asked is not None and entry['label'] not in asked) or radius > limits.absence_max_radius_m
                     or not profile.min_height_m <= centre[2] <= profile.max_height_m
                     or math.dist(centre[:2], (pose.x, pose.y)) > reach):
@@ -576,8 +598,12 @@ class ObjectMap:
         axes = 3 if entry['height_known'] else 2
         support = self._db.execute('SELECT * FROM object_support WHERE object_id=? ORDER BY stamp DESC, sequence DESC',
                                    (entry['object_id'],)).fetchall()
-        metric = self._db.execute('SELECT observation_id, stamp FROM object_metric_evidence WHERE object_id=?',
-                                  (entry['object_id'],)).fetchone()
+        metric = self._metric(entry['object_id'])
+        observations = [{'id': row['observation_id'], 'stamp_unix_sec': row['stamp'],
+                         'evidence_expired': cursor is None or row['epoch'] != cursor[0] or row['sequence'] <= cursor[2]}
+                        for row in support]
+        qualified = bool(entry['qualified'] and self._metric_active(metric) and any(
+            row['id'] == metric['observation_id'] and not row['evidence_expired'] for row in observations))
         document = {
             'object_id': entry['object_id'], 'label': entry['label'], 'state': entry['state'],
             'site_ref': self._store.site_ref,
@@ -587,8 +613,10 @@ class ObjectMap:
                 'x': round(point[0], 4), 'y': round(point[1], 4),
                 'z': round(point[2], 4) if entry['height_known'] else None},
             'bearings': [wedge.to_dict() for wedge in entry['wedges']] if point is None else [],
-            'method': entry['method'], 'sigma_m': entry['sigma_m'], 'qualified': bool(entry['qualified']),
-            'metric_observation': {'id': metric['observation_id'], 'stamp_unix_sec': metric['stamp']} if metric else None,
+            'method': entry['method'], 'sigma_m': entry['sigma_m'], 'qualified': qualified,
+            'metric_observation': {'id': metric['observation_id'], 'stamp_unix_sec': metric['stamp'],
+                                   **{key: metric[key] for key in ('model_sha256', 'profile_revision', 'camera_id')}}
+            if metric else None,
             'assumptions': json.loads(entry['assumptions']), 'calibration_sha256': entry['calibration_sha256'],
             'score': {'kind': 'detector_score', 'value': entry['score']},
             'first_seen_unix_sec': entry['first_seen'], 'last_seen_unix_sec': entry['last_seen'],
@@ -597,9 +625,7 @@ class ObjectMap:
             'shift_m': None if point is None or not first else round(math.dist(point[:axes], first[:axes]), 4),
             'anchor_ref': entry['anchor_ref'], 'projection': entry['projection'],
             # Expired: the observation store has evicted up to this record (a pinned record may still exist).
-            'observations': [{'id': row['observation_id'], 'stamp_unix_sec': row['stamp'],
-                              'evidence_expired': cursor is None or row['epoch'] != cursor[0] or row['sequence'] <= cursor[2]}
-                             for row in support]}
+            'observations': observations}
         if reason is not None:
             document['position_unavailable_reason'] = reason
         return document

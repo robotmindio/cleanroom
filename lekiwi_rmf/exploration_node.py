@@ -49,7 +49,7 @@ from lekiwi_rmf.exploration import (
     laser_free_grid, region_entered, region_in_reach, sweep_is_free, unobserved_boundary,
 )
 from lekiwi_rmf.navigation_distance import NavigationDistance
-from lekiwi_rmf.perception_query import normalize_label as query_label
+from lekiwi_rmf.perception_query import normalize_label as query_label, recognizer_pairs
 from lekiwi_rmf.search_evidence import SearchEvidence
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA, valid_ref
 
@@ -672,7 +672,7 @@ class RobotExplorer(Node):
             if handle.accepted:
                 result = self._nav_result or handle.get_result_async()
                 if not result.done():
-                    self._wait(handle.cancel_goal_async(), self.config["service_timeout_sec"])
+                    handle.cancel_goal_async()
                 response = self._wait(result, self.config["service_timeout_sec"])
                 if response.status not in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED,
                                            GoalStatus.STATUS_ABORTED):
@@ -822,10 +822,11 @@ class RobotExplorer(Node):
                     result.message += f"; checkpoint cleanup failed: {error}"
                     self.get_logger().error(result.message)
             result.visited_targets, result.unreachable_targets = len(visited), len(blocked)
-            if self._nav_uncertain:
+            result.navigation_stopped = not self._nav_uncertain
+            if not result.navigation_stopped:
                 result.complete = False
                 result.message += "; navigation stop unconfirmed; further exploration refused"
-            if goal.is_cancel_requested and not self._nav_uncertain:
+            if goal.is_cancel_requested and result.navigation_stopped:
                 goal.canceled()
             elif result.complete:
                 goal.succeed()
@@ -908,7 +909,15 @@ class RobotExplorer(Node):
         region = (request.region_x, request.region_y, request.region_radius_m)
         if not all(math.isfinite(v) for v in region) or not 0 <= region[2] <= 2 * self.config["max_radius_m"]:
             raise ValueError("search region must be finite with a radius up to twice max_radius_m")
-        return label, duration, radius, travel or maximum, target or self.config["search_target_coverage"]
+        if not math.isfinite(request.deadline_unix_sec) or not 0 <= request.deadline_unix_sec <= 1e12:
+            raise ValueError("invalid search deadline_unix_sec")
+        recognizers = None
+        if request.camera_id or request.model_sha256s or request.proposal_revisions:
+            if (not 1 <= len(request.camera_id) <= 128
+                    or len(request.model_sha256s) != len(request.proposal_revisions)):
+                raise ValueError("search requires a camera and matched lists of model and proposal revisions")
+            recognizers = recognizer_pairs([list(pair) for pair in zip(request.model_sha256s, request.proposal_revisions)])
+        return label, duration, radius, travel or maximum, target or self.config["search_target_coverage"], recognizers
 
     def _accept_search(self, request):
         try:
@@ -942,6 +951,9 @@ class RobotExplorer(Node):
                  "reason": "initial plan", "evidence": []}
         odometry = {"epoch": None, "base": 0.0, "last": 0.0, "before": 0.0}
         started_task = task_time()
+        request = goal.request
+        wall_deadline = request.deadline_unix_sec or math.inf
+        perception_timeout = config["search_perception_timeout_sec"]
 
         def now():
             return self.get_clock().now().nanoseconds / 1e9
@@ -970,21 +982,26 @@ class RobotExplorer(Node):
         def integrate():
             if self._map is None:
                 return []
+            if self._evidence.profile != session.perception:
+                raise SearchEnded("incapable", "the perception operating point changed during the search")
+            stamp = now()
             session.rebase(self._map)
             generation, revision, log = self._evidence.snapshot()
             if generation != state["generation"]:
                 # SLAM revised the map: earlier evidence moves with it before new captures are added.
                 state["generation"] = generation
                 state["serial"] = log[-1][0] if log else state["serial"]
-                if session.reproject([capture for _, capture in log], self._map[0], revision,
-                                     geometry_for=self._evidence.geometry_for):
+                if session.reproject([capture for _, capture in log if capture.stamp <= stamp], self._map[0], revision,
+                                     geometry_for=self._evidence.geometry_for, found_after=stamp - perception_timeout):
                     raise SearchEnded("found", f'found "{session.label}"; see evidence_ids')
                 if state["plan"] is not None:
                     raise Replan("map revised by SLAM optimization; coverage reprojected")
             fresh = self._evidence.since(state["serial"])
             for serial, capture in fresh:
                 state["serial"] = serial
-                if session.integrate(capture, self._map[0], self._evidence.geometry_for(capture)):
+                if capture.stamp <= stamp and session.integrate(
+                        capture, self._map[0], self._evidence.geometry_for(capture),
+                        found_after=stamp - perception_timeout):
                     raise SearchEnded("found", f'found "{session.label}"; see evidence_ids')
             return fresh
 
@@ -1014,13 +1031,14 @@ class RobotExplorer(Node):
                 raise RuntimeError("exploration server is shutting down")
             if goal.is_cancel_requested:
                 raise InterruptedError("search canceled")
-            if task_time() >= deadline:
+            if task_time() >= deadline or time.time() >= wall_deadline:
                 raise TimeoutError("search duration reached")
 
         def open_session():
             return SearchSession(label, self._evidence.profile, profile, self._map, started=now(),
-                                 target=target, region=region, minimum_score=goal.request.minimum_score,
-                                 minimum_blue_fraction=goal.request.minimum_blue_fraction)
+                                 target=target, region=region, minimum_score=request.minimum_score,
+                                 minimum_blue_fraction=request.minimum_blue_fraction,
+                                 camera_id=request.camera_id, recognizers=recognizers)
 
         def serving():
             """Stand still until a new frame can speak for the label; otherwise return why none could."""
@@ -1029,7 +1047,8 @@ class RobotExplorer(Node):
             while time.monotonic() < until:
                 waiting()
                 for _, capture in integrate():
-                    if capture.stamp < session.started:
+                    stamp = now()
+                    if not max(session.started, stamp - perception_timeout) <= capture.stamp <= stamp:
                         continue  # A buffered frame can inform coverage, but cannot prove current service.
                     reason = session.coverage.producer_rejection(capture)
                     if reason is None:
@@ -1040,14 +1059,19 @@ class RobotExplorer(Node):
             return unproductive_cause(counts)
 
         def check():
+            if time.time() >= wall_deadline:
+                raise TimeoutError("search deadline reached")
             current = self._checkpoint(goal, deadline, center, radius, mapping_quota=False)
             result.travel_m = travelled()
             if result.travel_m >= travel_limit:
                 raise SearchEnded("budget_exhausted", "search travel budget reached")
-            if not self._evidence.fresh(config["search_perception_timeout_sec"]):
-                raise Paused("perception observations are stale")
-            fresh = integrate()
             plan = state["plan"]
+            if self._evidence.profile != session.perception:
+                raise SearchEnded("incapable", "the perception operating point changed during the search")
+            camera_id = plan[1].camera_id if plan else request.camera_id
+            if not self._evidence.serving(session, now(), perception_timeout, camera_id=camera_id):
+                raise Paused("no fresh perception observation for the search instrument")
+            fresh = integrate()
             if state["revision"] != self._map_revision:
                 state["revision"] = self._map_revision
                 if plan is not None:
@@ -1061,14 +1085,14 @@ class RobotExplorer(Node):
             return current
 
         try:
-            label, duration, radius, travel_limit, target = self._search_limits(goal.request)
+            label, duration, radius, travel_limit, target, recognizers = self._search_limits(request)
+            deadline = started_task + duration
+            waiting()
             result.target_coverage = target
             if self._unmapped():
                 raise SearchEnded("unmapped", "this place has no map or map pose yet; explore it first, then search")
             pose = self._pose()
             center = (pose.pose.position.x, pose.pose.position.y)
-            deadline = started_task + duration
-            request = goal.request
             region = (((request.region_x, request.region_y), request.region_radius_m)
                       if request.region_radius_m > 0 else (center, radius))
             session = open_session()
@@ -1091,15 +1115,14 @@ class RobotExplorer(Node):
             if not session.supported:
                 if self._evidence.profile is None:
                     raise SearchEnded("incapable", self._evidence.profile_reason)
+                if not session.recognizers:
+                    raise SearchEnded("incapable", "the requested recognizers are unavailable")
                 if session.open_vocabulary:
                     raise SearchEnded("incapable", f'the open-vocabulary query was not set to "{label}": a search '
                                       "submitted through the task API reserves the query and has it set",
                                       "query_unconfirmed")
                 raise SearchEnded("incapable", f'"{label}" is outside the catalogue of the closed-vocabulary '
                                   "recognizer in force, which cannot be asked for other labels", "closed_vocabulary")
-            if not self._evidence.fresh(config["search_perception_timeout_sec"]):
-                raise SearchEnded("incapable", "no fresh perception observations; the instrument is not observing")
-            integrate()  # Retained captures: recent evidence of absence and prior sightings shape the first plan.
             cause = serving()
             if cause is not None:
                 detail = NO_INSTRUMENT.get(cause, "no fresh observation arrived for the search")
@@ -1112,7 +1135,8 @@ class RobotExplorer(Node):
                     outcome = session.outcome(searchable, now())
                     if outcome:
                         raise SearchEnded(outcome, "target coverage reached without finding the label")
-                    mounts = {mount.camera_id: mount for mount in self._evidence.mounts()}
+                    mounts = {mount.camera_id: mount for mount in self._evidence.mounts()
+                              if self._evidence.serving(session, now(), perception_timeout, camera_id=mount.camera_id)}
                     if not mounts:
                         raise SearchEnded("incapable", "no base camera has intrinsics and a mount transform")
                     grid, _ = self._navigation_grid(check, pose)
@@ -1208,11 +1232,12 @@ class RobotExplorer(Node):
                     self.get_logger().error(f"search report failed: {error}")
             result.found = result.outcome == "found"
             result.viewpoints_visited, result.viewpoints_unreachable = len(visited), len(blocked)
-            if self._nav_uncertain:
+            result.navigation_stopped = not self._nav_uncertain
+            if not result.navigation_stopped:
                 result.message += "; navigation stop unconfirmed; further navigation refused"
-            result.complete = result.outcome in ("found", "coverage_reached") and not self._nav_uncertain
+            result.complete = result.outcome in ("found", "coverage_reached") and result.navigation_stopped
             self.get_logger().info(f"search ended: {result.outcome}: {result.message}")
-            if goal.is_cancel_requested and not self._nav_uncertain:
+            if goal.is_cancel_requested and result.navigation_stopped:
                 goal.canceled()
             elif result.complete:
                 goal.succeed()
@@ -1310,6 +1335,7 @@ class RobotExplorer(Node):
                 raise Paused("navigation ownership guard did not acknowledge this goal")
             time.sleep(0.05)
         self._stage = stage
+        check()
         self._nav_request = self._navigation.send_goal_async(NavigateToPose.Goal(
             pose=destination, behavior_tree=behavior_tree or self.config["navigation_tree"]),
             goal_uuid=self._owned_id, feedback_callback=lambda message: feedback(message.feedback.current_pose))

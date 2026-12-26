@@ -15,7 +15,10 @@ attended operation; the physical qualification below remains outstanding.
 
 Fiber submits the same managed `search` task for moving find goals and
 search steps in a plan. Cleanroom chooses viewpoints and reports the area
-it covered. `minimum_score` and `minimum_blue_fraction` are optional candidate
+it covered. Fiber sends the absolute `deadline_unix_sec` and the admitted
+`camera_id` and `recognizers` used for its evidence receipt. The wall deadline
+includes queue time and pauses. A direct native caller can leave the instrument
+selection empty to use the tracked deployment. `minimum_score` and `minimum_blue_fraction` are optional candidate
 thresholds in `[0, 1]`. A blue-cup find sends the admitted profile's thresholds.
 A red cup or a cup with no color measurement leaves the same search running with
 its original budget. All detections of the label still block negative evidence
@@ -50,8 +53,9 @@ client sets the detector's query first or restores it afterwards.
   (`searching: awaiting the perception query`, at most `service_timeout_sec`), and
   then until a frame captured after the search began can speak for the label
   (at most `search_dwell_sec`). Buffered views can contribute to coverage when
-  they match the admitted query, profile and model. Starting motion requires a
-  fresh frame from a recognizer that can answer the current query.
+  they match the admitted instrument and query. The robot requires a recent
+  eligible frame before sending a goal and keeps checking the planned camera
+  while Nav2 executes it.
 
 A search that cannot get an instrument ends `incapable` before any motion, with
 the cause in `report_json.cause` and as the task's `reason_code`:
@@ -70,8 +74,8 @@ The detector publishes its operating points on the latched
 `/robot/perception/profile` topic: the camera bindings and, for the primary and
 any fallback recognizer, the model SHA-256, proposal profile (revision and
 parameters), label catalogue and whether it is open-vocabulary. A search session
-credits only frames under the profile revision it admitted at its start; frames
-after a profile change count as `ignored_other_profile`. An open-vocabulary primary's
+credits frames from its admitted camera and proposal revisions. A change in
+the active operating point ends the session. An open-vocabulary primary's
 catalogue is the active query (see `object-observations.md`), and the topic
 republishes when it changes. Each stored frame keeps the SHA-256 of the
 recognizer that served it, and an open frame also keeps the query it ran under:

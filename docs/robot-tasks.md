@@ -55,8 +55,10 @@ can be asked for, or a label of a closed recognizer's catalogue), an optional
 map-frame `region` `{x, y, radius_m}`, and `max_duration_sec`, `max_travel_m` and
 `target_coverage`; see [active search](active-search.md). Optional `minimum_score` and
 `minimum_blue_fraction` set the candidate thresholds. A zero threshold imposes no
-restriction on that attribute. One call is enough: the
-task reserves the perception query, the detector asks for exactly its label while
+restriction on that attribute. `camera_id` and `recognizers` are supplied together
+to use a specific camera and exact `[model_sha256, profile_revision]` pairs.
+`deadline_unix_sec` caps the full task, including queueing and recoverable pauses.
+The task reserves the perception query. The detector asks for exactly its label while
 it runs, and the query that was in force is back when the task is terminal,
 however it ended. While only a closed-vocabulary recognizer serves, a label
 outside its catalogue ends `incapable` with reason `closed_vocabulary` and no
@@ -124,9 +126,13 @@ the explorer's `data_timeout_sec`. Nav2 still plans and validates the route.
 An object target is the point target of a `present` entry with qualified metric
 geometry in the active map revision. Its metric observation must fall within the
 tracked `search_max_age_sec` evidence window. The result carries the object ID,
-method, uncertainty, measurement ID and time, map revision and `last_observed`
-verification label. Inferred sightings cannot refresh that measurement. The
-request is refused with `field` `target.object` unless specified below.
+method, uncertainty, measurement ID and time, camera and recognizer provenance,
+map revision and `last_observed` verification label. The gateway reads the
+current map and evidence again before sending or resuming Nav2. A changed map
+revision, stale admission evidence, or displacement beyond the admitted
+uncertainty bound ends the task before dispatch. A fresh metric measurement is
+required to renew the evidence window. The request is refused with `field`
+`target.object` unless specified below.
 
 | Refusal | `next_condition` | When |
 | --- | --- | --- |
@@ -172,28 +178,27 @@ can be sent once or canceled without sending; attempted deliveries are observed
 without resubmission. Existing version-1 rows migrate conservatively as attempted
 deliveries; version-2 rows preserve their dispatch marker. Schema 4 persists
 navigation budget, pause intent, confirmed stop and the dispatch server instance.
-A restart during a pending pause restores that intent and still waits for native
-terminal proof before resuming. Terminal results cannot be overwritten by late callbacks, and a
-repeated user cancellation preserves an earlier navigation deadline failure. Exploration can continue in its local server; navigation's
-independent owner guard cancels a lost lease, which a restarted gateway never
-revives. If ROS has forgotten the goal/result, state stays `unknown` unless the gateway
-can prove that the original action server instance was replaced. Reconciliation
-requires the unique replacement server to return UNKNOWN for both result and
-cancellation, an expired lease grace period, no observed active ROS goals and
-a fresh ready owner guard. Nav2 controller/recovery action status is also
-observed: a forgotten parent cannot release admission while a child executes.
-The owner guard reconciles its forgotten parent only after the same replacement
-server evidence and child termination. It then records `failed` with `outcome_known=false`
-and `termination_confirmed=true`; it never replays that task or claims success.
-The original server instance gives the same proof for an exploration, search,
-skill or reach task once the gateway that dispatched it has restarted: that
-server returns UNKNOWN for both result and cancellation, the sender is gone, so
-the goal ended or never arrived. The same grace period, no observed active ROS
-goals and a ready owner guard are required, and the record is the same `failed`
-with `outcome_known=false`. A goal the running gateway sent itself, any
-navigation task on its original server and legacy rows without a recorded
-server instance remain blocked until native terminal evidence becomes
-available. A canceled request alone is never proof that motion stopped.
+A restart during a pending pause restores that intent and waits for native
+terminal proof before resuming. Late callbacks cannot overwrite a terminal result,
+and repeated cancellation preserves a deadline failure. Exploration can continue
+in its local server. Navigation's independent owner guard cancels a lost lease,
+and a restarted gateway lets that lease expire.
+
+For a forgotten ROS goal, reconciliation requires a recorded dispatch server
+instance, matching UNKNOWN replies to result and cancellation from one current
+server, an expired lease grace period, a fresh ready owner guard, and no observed
+active ROS goals or Nav2 children. Direct Nav2 tasks require a replacement server.
+For reach and gripper, the original server may provide the UNKNOWN replies
+after the sending gateway has restarted. A reconciled task is
+recorded as `failed` with `outcome_known=false` and `termination_confirmed=true`.
+
+A missing dispatch server identity or a missing or negative stop proof for
+explore, search or skill keeps the reservation until correlated terminal proof
+is available. Use task status and events to identify the holder and
+cancel the active task through the original release before replacing its ROS
+interfaces. A cancellation receipt records the request. The release scripts
+require queued and dispatched tasks to be settled before activation so unresolved work
+keeps its original server and journal context.
 
 ## Task API (schema 2)
 
@@ -232,24 +237,25 @@ the descriptors to admit and journal work, dispatch native actions, and
 reconcile their results. Each capability entry carries
 
 - `schema.properties`: per parameter `type` (`number`, `integer`, `boolean`,
-  `string`, `object`), `unit`, `min`, `max`, `exclusive_min`, `default`,
+  `string`, `object`, `recognizer_pairs`), `unit`, `min`, `max`, `exclusive_min`, `default`,
   `required`, `enum`, `pattern` (matches the whole string), `min_length` and
   `max_length` (of the text with its whitespace collapsed) and, for objects,
   nested `properties`. `max_ahead_sec` bounds a Unix time relative to now. Only
   the keys that apply are present, and unknown parameters are refused.
-- `schema.alternatives`: groups of parameters of which exactly one group is
-  given, each `{required, optional}`; `schema.excludes`: parameters that cannot
-  be combined with a non-default value of another.
+- `schema.alternatives` lists groups of parameters of which exactly one group is
+  given, each with `required` and optional `optional` fields. `schema.together`
+  lists groups that must be supplied together. `schema.excludes` declares
+  parameters that cannot be combined with a non-default value of another.
 - `schema.resources`, `schema.preconditions` (`capability_enabled` with its
-  `switch`, `action_server_ready` with its `action`, and for `skill`
-  `skill_registry`, each with `satisfied`;
-  `available` is their conjunction) and `schema.reason_codes`, the stable reasons
+  `switch`, `action_server_ready` with its `action`, `executor_limits` for
+  explore and search, and `skill_registry` for skill, each with `satisfied`).
+  `available` requires every precondition. `schema.reason_codes` lists the stable reasons
   a task of this capability can end with.
 
-Limits tracked by this deployment are part of the schema: the Explorer's
-exploration and search maxima and the claw's calibrated range appear as `max` and
-`min` once known. `parameters`, `required_parameters`, `defaults` and `units` are
-views of the same descriptor.
+The schema publishes the Explorer's exploration and search maxima and the
+claw's calibrated range. Explore and search admission waits for valid limits
+from the executor. `required_parameters` lists fields required in every
+request, and `schema.alternatives` supplies the requirements for each form.
 
 A refusal answers with `ok: false`, the `error` code, a readable `detail` and a
 `response_json` that always holds `retryable` (whether the unchanged request can
@@ -273,7 +279,7 @@ events. A state without one clears it. The manifest lists them under
 | --- | --- |
 | `terminal` | `succeeded`, `canceled`, `canceled_before_dispatch`, `goal_rejected`, `capability_disabled`, `executor_error` (a nonzero native error code), `executor_aborted`, `incomplete`, `outcome_unknown` (termination proven, outcome not), `budget_exhausted` (navigation deadline, active time or travel bound), and a search's own `found`, `coverage_reached`, `inaccessible`, `budget_exhausted`, `incapable`, `unmapped`, and the causes that narrow `incapable`: `closed_vocabulary`, `query_unconfirmed` (the result keeps `outcome: incapable` and states the `cause`) |
 | `paused` | `collision_stop`, `collision_settling`, `base_motion_denied`, `safety_input_stale`, `safety_inputs_unavailable`, `awaiting_navigation_stop`, `navigation_stopped`, `executor_paused` (an exploration or search pausing itself) |
-| `unknown` | `result_unconfirmed`, `acceptance_unconfirmed`, `arm_stop_unconfirmed`, `pause_stop_unconfirmed` |
+| `unknown` | `result_unconfirmed`, `acceptance_unconfirmed`, `arm_stop_unconfirmed`, `base_stop_unconfirmed`, `navigation_stop_unconfirmed`, `pause_stop_unconfirmed` |
 
 `skill` takes `skill_id`, an optional `parameters` object and optional `version`
 and `artifact_sha256` pins. `validate` and `submit` resolve the registry entry
@@ -345,11 +351,14 @@ While a task runs, `detail` is the executor's own feedback: the `stage` of an
 exploration, search or skill, MoveIt's `state` for a reach or gripper task, and
 `navigating` for Nav2. A goal the action server rejected is `failed` with `goal_rejected: true`
 in its result; it never executed, so `compensation_required` stays false.
-A skill's `result_json` carries `arm_stopped`. When it is `false` (or the report
-is unreadable) the arm controller never confirmed the last chunk terminal, so
-the task is `unknown` with `stop: uncertain` and keeps the arm and base, whatever
-terminal status the runner returned; a missing key means stopped. Only the
-replacement-server proof above releases it.
+Explore and search results carry `navigation_stopped`. A skill result carries
+`arm_stopped` and `base_stopped` in its native `result_json`, which the gateway
+also exposes as separate booleans in `result`. The runner confirms the arm after
+its last chunk is terminal and confirms the base from measured stationary
+odometry after its velocity stream ends. Each stop proof must be explicitly
+true. A missing or false proof leaves the task `unknown` with `stop: uncertain`
+and keeps its resources, including when the action has reported a terminal
+status. A server restart or an empty action result cannot clear that uncertainty.
 
 Events are journaled in the same transaction as the change they describe:
 admission, dispatch, state changes (with released resources), cancel requests,

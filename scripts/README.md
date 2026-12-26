@@ -67,14 +67,14 @@ before using them; the robot runtime does not require it.
 - `reload-moveit.py` reloads installed collision rules through the managed planner's respawn while the driver is already DISARMED. It preserves live poses and calibration and leaves motor services and torque alone. Source `scripts/setup.bash` first.
 - `build-native.sh` builds pinned class_loader 2.7.1, rclcpp 28.1.22 and Nav2 1.3.13 lifecycle, collision-status and full-body omnidirectional planning patches into the compute workspace. `/opt/ros` remains a dependency underlay.
 - `rebuild-all.sh` verifies and vendors the LeKiwi model, renders it, rebuilds and runs the CTest suite.
-- `thirdparty-common.sh` (sourced) holds the pinned third-party sources and download helpers; `checkout_with_patches <dependency> <url> <dest> <revision>` checks out a pinned revision and applies every `thirdparty/<dependency>/*.patch`.
+- `thirdparty-common.sh` holds the pinned third-party sources and download helpers. Both Ubuntu installers use its pinned Jazzy apt source. `checkout_with_patches <dependency> <url> <dest> <revision>` applies every `thirdparty/<dependency>/*.patch` to the pinned revision.
 
 ## Launchers
 
 - `up.sh` starts the LeRobot host and ROS stack on a wired robot.
 - `pi-up.sh` starts the device half of a split robot: motor host, cameras, LD06, Astra and zenoh bridge.
-- `workstation-up.sh [DEVICE] [launch args]` starts the ROS stack (remote sensors, MoveIt) and RViz, refusing while a recorded stack or `lekiwi-stack.service` runs.
-- `sim-up.sh [launch args]` checks the renderer and starts a managed headless simulation.
+- `workstation-up.sh [DEVICE] [launch args]` starts the split ROS stack and RViz. Select the device with `DEVICE` or `LEKIWI_ROBOT_HOST`. The wrapper refuses while a recorded stack or `lekiwi-stack.service` runs.
+- `sim-up.sh [launch args]` checks the renderer and starts a headless stack with the `sim` profile. The wrapper reserves the profile argument.
 - `ros-start.sh [launch args]` runs the real stack with `profile:=wired` by default. `workstation-up.sh` chooses `profile:=split` and the compute installer records the service profile.
 - `inhibit-robot-sleep.py COMMAND...` takes logind's sleep inhibitor and execs the command, so `ros-start.sh` keeps the machine awake while the stack runs.
 - `ros-stop.sh` stops the process groups the launchers recorded and leaves systemd units alone.
@@ -132,7 +132,7 @@ before using them; the robot runtime does not require it.
 - `vendor-lekiwi-model.py` vendors the generated LeKiwi Xacro as the physical model.
 - `prune-ros-logs.sh [LOGROTATE_STATE]` deletes stale ROS logs (run by `lekiwi-ros-logrotate.service`) and converges logrotate's state file: entries whose log is gone are dropped and future timestamps are moved to now.
 - `disk-hygiene.sh [--apply] [--user USER] [--workspace PATH]` reclaims disk for a whole host (run daily by `lekiwi-disk-hygiene.timer`): journal, rotated system logs, snap and apt caches, release workspaces, Trash and retired RTAB-Map databases. Dry-run by default. See [operations budgets and data](../docs/operations.md#disk-budget-and-automatic-cleanup).
-- `robot-data.py audit|backup|restore|verify` applies the robot-local data classes of `config/data_retention.yaml`: permission audit, online backup of the journals and records with artifact manifests, and a restore that keeps replaced files, rebuilds indexes and reconciles observations with their evidence. See [operations budgets and data](../docs/operations.md).
+- `robot-data.py audit|backup|restore|recover|verify` applies the robot-local data classes of `config/data_retention.yaml`: permission audit, coherent backup of stopped owners, and staged restore with recovery, index rebuild and observation evidence verification. See [operations budgets and data](../docs/operations.md).
 
 ## lib/
 

@@ -6,8 +6,6 @@ FREE_FLEET_REV=e178db662720e36116a5559e4c13847466d5be2d
 RMF_DEMOS_REV=2.3.0
 ASTRA_CAMERA_REV=f7e71d9ce806e788cb48d8580aac2c778fba4214
 # Downloaded packages are pinned by version and SHA-256; bump both together.
-ROS_APT_SOURCE_VERSION=1.3.0
-ROS_APT_SOURCE_SHA256=f31d84adf5054c7d60ded0e82c0f776a77ea33af53d08f40b9ad7c94cca55296 # noble
 FOXGLOVE_VERSION=3.2.1
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 WORKSPACE=${LEKIWI_WS:-"$HOME/lekiwi_ws"}
@@ -17,6 +15,8 @@ source "$PROJECT_ROOT/scripts/lib/runtime-common.sh"
 trap 'printf "error: installer failed at line %s\n" "$LINENO" >&2' ERR
 # shellcheck source=/dev/null
 source "$PROJECT_ROOT/scripts/thirdparty-common.sh"
+# shellcheck source=/dev/null
+source "$PROJECT_ROOT/scripts/lib/service-install-common.sh"
 load_lekiwi_env "$PROJECT_ROOT/.env"
 
 if [[ ${1:-} == --help ]]; then
@@ -50,8 +50,6 @@ case $(uname -m) in
 esac
 
 command -v sudo >/dev/null || [[ $EUID -eq 0 ]] || die "sudo is required"
-SUDO=()
-[[ $EUID -eq 0 ]] || SUDO=(sudo)
 
 apt_get() {
   local attempt
@@ -66,6 +64,7 @@ apt_get() {
 }
 
 log "Installing Ubuntu and ROS repository prerequisites"
+retire_legacy_ros_apt_source
 apt_get update
 apt_get install -y curl git locales python3-pip python3-venv software-properties-common unzip
 "${SUDO[@]}" add-apt-repository -y universe
@@ -79,26 +78,7 @@ apt_get install -y \
   shellcheck \
   unzip
 
-legacy_ros_source=/etc/apt/sources.list.d/ros2.list
-modern_ros_source=/etc/apt/sources.list.d/ros2.sources
-# Older ROS instructions create ros2.list directly. The current ros-apt-source
-# package creates ros2.sources with an inline key; apt refuses to read both for
-# the same repository because their Signed-By values differ. Keep the legacy
-# file beside it, disabled, so this migration is reversible.
-if [[ -e $legacy_ros_source ]]; then
-  log "Disabling the legacy ROS apt source"
-  "${SUDO[@]}" mv -f "$legacy_ros_source" "$legacy_ros_source.disabled"
-fi
-
-if [[ ! -e $modern_ros_source ]]; then
-  tmp_dir=$(mktemp -d)
-  download_verified \
-    "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.${VERSION_CODENAME}_all.deb" \
-    "$ROS_APT_SOURCE_SHA256" "$tmp_dir/ros2-apt-source.deb"
-  "${SUDO[@]}" dpkg -i "$tmp_dir/ros2-apt-source.deb"
-  find "$tmp_dir" -type f -delete
-  rmdir "$tmp_dir"
-fi
+install_ros_apt_source
 
 log "Installing ROS 2 ${ROS_DISTRO}, Nav2, Gazebo, RTAB-Map, and Open-RMF"
 apt_get update

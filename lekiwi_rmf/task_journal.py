@@ -8,16 +8,19 @@ responsibility (admission or handoff) takes a fresh, monotonic generation; a
 command that names an older generation is refused.
 """
 
-import fcntl
 import json
 from pathlib import Path
 import sqlite3
 import time
 import uuid
 
+from lekiwi_rmf.store_lock import lock_store
+
 TERMINAL = {'succeeded', 'canceled', 'failed'}
 SCHEMA = 5
 TASK_API_SCHEMA = 2
+TASK_API = {name: f'/robot/tasks/v{TASK_API_SCHEMA}/{name}'
+            for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')}
 CANCEL_REASONS = {1: 'requested', 2: 'deadline'}
 # Exclusive physical resources. Fixed cameras are read concurrently and are not
 # reserved; the wrist camera is aimed by the arm and so follows the arm.
@@ -133,9 +136,8 @@ class TaskJournal:
         path = Path(path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         # Two gateways must never race to submit the same journaled action.
-        self._lock = Path(f'{path}.lock').open('a')
+        self._lock = lock_store(path)
         try:
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._db = sqlite3.connect(path, check_same_thread=False)
             self._db.row_factory = sqlite3.Row
             version = self._db.execute('PRAGMA user_version').fetchone()[0]

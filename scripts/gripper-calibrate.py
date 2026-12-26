@@ -21,15 +21,15 @@ Previously measured endpoints can be supplied with --recorded-open and
 """
 
 import argparse
-import glob
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from lekiwi_rmf.operator_io import motor_serial_port, require_unowned  # noqa: E402
 
 GRIPPER = "arm_gripper"
 SERVO_ID = 6
@@ -37,29 +37,11 @@ MINIMUM_SPAN_TICKS = 100
 ENDPOINT_MARGIN_TICKS = 20
 
 
-def default_port():
-    matches = sorted(glob.glob("/dev/serial/by-id/*USB_Single_Serial*"))
-    if len(matches) != 1:
-        raise RuntimeError(
-            "expected exactly one motor serial device; pass --port explicitly "
-            f"(found: {', '.join(matches) or 'none'})"
-        )
-    return matches[0]
-
-
 def default_calibration_file():
     cache_root = os.environ.get("HF_LEROBOT_HOME")
     if not cache_root:
         cache_root = os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "lerobot")
     return Path(cache_root) / "calibration" / "robots" / "lekiwi" / "lekiwi_1.json"
-
-
-def require_unowned(port):
-    result = subprocess.run(["fuser", "-s", port], check=False)
-    if result.returncode == 0:
-        raise RuntimeError(f"refusing to calibrate {port}: another process owns the motor bus")
-    if result.returncode != 1:
-        raise RuntimeError(f"could not determine whether {port} is in use (fuser={result.returncode})")
 
 
 def load_calibration(path):
@@ -217,10 +199,10 @@ def main():
         raise RuntimeError("--recorded-open and --recorded-closed must be given together")
     if args.recorded_open is None and not sys.stdin.isatty():
         raise RuntimeError("interactive input is required; run this from a terminal")
-    port = args.port or default_port()
+    port = args.port or motor_serial_port()
     if not os.path.exists(port):
         raise RuntimeError(f"motor serial device does not exist: {port}")
-    require_unowned(os.path.realpath(port))
+    require_unowned(os.path.realpath(port), 'calibrate')
     result = calibrate(
         os.path.realpath(port), args.calibration_file.expanduser(),
         args.recorded_open, args.recorded_closed, args.verified_closed_goal,

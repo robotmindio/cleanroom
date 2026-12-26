@@ -21,6 +21,7 @@ SKILL_ID = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
 KINDS = ('lerobot_policy',)
 STATUSES = ('experimental', 'qualified')
 BASE_COMMANDS = ('base_x_vel', 'base_y_vel', 'base_yaw_rate')
+SKILL_STOP_FIELDS = ('arm_stopped', 'base_stopped')
 # LeRobot 0.4.1 policy types whose model reads the `task` text. config/trainers.yaml admits
 # `smolvla`; a skill that declares parameters is trained from it and its backbone is pinned in
 # config/base_models.yaml and copied into the checkpoint the artifact digest covers.
@@ -58,6 +59,11 @@ def camera_sources(path=None):
 
 
 CAMERAS = tuple(camera_sources())
+
+
+def skill_stop_proofs(report):
+    """An exact native boolean is required for each stop proof."""
+    return {field: isinstance(report, dict) and report.get(field) is True for field in SKILL_STOP_FIELDS}
 
 
 def conditioning(task, parameters):

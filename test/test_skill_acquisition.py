@@ -518,6 +518,7 @@ class FakeWorld(Node):
     def __init__(self, context, weights):
         super().__init__('fake_world', context=context)
         self.cup_present, self.runner_changes_world, self.weights = False, True, weights
+        self.base_stopped = True
         self.observations, self.pins, self.lock = [], {}, threading.Lock()
         self.server = ActionServer(self, RunSkill, '/robot/skills/run', self.execute,
                                    goal_callback=lambda _goal: GoalResponse.ACCEPT)
@@ -530,7 +531,8 @@ class FakeWorld(Node):
         if self.runner_changes_world:
             self.cup_present = True
         handle.succeed()
-        return RunSkill.Result(outcome='finished', result_json=json.dumps({'artifact_sha256': self.weights}))
+        return RunSkill.Result(outcome='finished', result_json=json.dumps(
+            {'artifact_sha256': self.weights, 'arm_stopped': True, 'base_stopped': self.base_stopped}))
 
     def capture(self):
         stamp = self.get_clock().now().nanoseconds
@@ -613,6 +615,16 @@ def test_trials_that_cannot_be_judged_count_against_the_skill(world):
     assert 'different checkpoint' in result['trials'][0]['reason']
 
 
+def test_an_uncertain_stop_cannot_qualify_even_when_the_goal_appears(world):
+    fake, evaluator = world
+    fake.base_stopped = False
+    resets = []
+    result = evaluate.evaluate(evaluator, protocol(2), 'skill-eval-stop', reset=resets.append, log=lambda _line: None)
+    assert fake.cup_present and result['trials'][0]['verdict'] == 'invalid' and not result['passed']
+    assert len(result['trials']) == 1 and resets == [1]
+    assert 'did not confirm both motion stops' in result['trials'][0]['reason']
+
+
 @pytest.mark.parametrize('acquisition', ['false', 'true'])
 def test_bringup_admits_experimental_skills_only_for_acquisition(acquisition):
     from launch_snapshot import find_nodes, resolve_bringup
@@ -620,6 +632,7 @@ def test_bringup_admits_experimental_skills_only_for_acquisition(acquisition):
         runners = find_nodes(resolve_bringup(profile=profile, skill_acquisition=acquisition), name='skill_runner')
         assert len(runners) == 1 and runners[0]['respawn']
         assert runners[0]['parameters']['allow_experimental'] is (acquisition == 'true')
+        assert runners[0]['parameters']['base_odometry_topic'] == ('/odom' if profile == 'sim' else '/wheel/odometry')
 
 
 def test_runner_uses_the_policy_environment_without_importing_torch_at_startup(monkeypatch, tmp_path):

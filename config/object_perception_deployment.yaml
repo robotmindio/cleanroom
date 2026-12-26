@@ -1,5 +1,5 @@
-# Enables observation; native search has its own exploration switch, reach stays off. Recognition
-# accuracy remains unqualified for any claim beyond the tracked label set.
+# Enables observation. Native search has its own exploration switch. Reach is governed by the
+# MoveIt capability profile. Recognition accuracy remains unqualified beyond the tracked label set.
 start: true
 # Every mounted camera is selected; the detector serves whichever selected streams
 # have a fresh frame, so one offline camera degrades only its own coverage.

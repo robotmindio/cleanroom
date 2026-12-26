@@ -8,7 +8,8 @@ string parameters_json
 # failed / canceled / rejected carry the reason in detail.
 string outcome
 string detail
-# JSON: skill version, weights digest, chunks executed, last applied targets.
+# JSON: skill version, weights digest, chunks executed, last applied targets,
+# and separate boolean confirmation for arm_stopped and base_stopped.
 string result_json
 ---
 string stage

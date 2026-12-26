@@ -8,6 +8,7 @@ import time
 
 from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 import numpy as np
 import pytest
 import rclpy
@@ -258,10 +259,9 @@ def test_links_subdirectories_writable_and_malformed_checkpoints_are_refused(tmp
 
 
 def test_gateway_bounds_the_skill_request_shape_only():
-    goal, parameters = task_goal('skill', '{"skill_id": "push", "parameters": {"force": 0.5}}')
+    goal = task_goal('skill', {'skill_id': 'push', 'parameters': {'force': .5}})
     assert goal.skill_id == 'push' and json.loads(goal.parameters_json) == {'force': .5}
-    assert json.loads(parameters) == {'parameters': {'force': .5}, 'skill_id': 'push'}
-    for bad in ['{}', '{"skill_id": "Push"}', '{"skill_id": "push", "parameters": []}', '{"skill_id": "push", "x": 1}']:
+    for bad in [{}, {'skill_id': 'Push'}, {'skill_id': 'push', 'parameters': []}, {'skill_id': 'push', 'x': 1}]:
         with pytest.raises(ValueError):
             task_goal('skill', bad)
 
@@ -297,6 +297,7 @@ class FakeArm(Node):
         # stop_delay: how long a canceled goal keeps moving; obey_cancel False: it never reports terminal.
         self.stop_delay, self.obey_cancel, self.stopped_at, self.cancels = 0., True, None, 0
         self.base = []
+        self.base_velocity = 0.0
         self.create_subscription(Twist, '/cmd_vel_manual',
                                  lambda message: self.base.append((message.linear.x, message.linear.y,
                                                                   message.angular.z)), 10)
@@ -340,6 +341,7 @@ def ros_runner(tmp_path):
         Parameter('artifact_directory', value=str(tmp_path))])
     arm, peer = FakeArm(context), Node('skill_peer', context=context)
     joints = peer.create_publisher(JointState, '/joint_states', 10)
+    odometry = peer.create_publisher(Odometry, '/wheel/odometry', 10)
     client = ActionClient(peer, RunSkill, '/robot/skills/run')
     executor = MultiThreadedExecutor(num_threads=4, context=context)
     for node in (runner, arm, peer):
@@ -354,6 +356,12 @@ def ros_runner(tmp_path):
             message = JointState(name=list(ARM_JOINTS), position=[0.0] * len(ARM_JOINTS))
             message.header.stamp = peer.get_clock().now().to_msg()
             joints.publish(message)
+            if arm.base_velocity is not None:
+                odom = Odometry()
+                odom.header.stamp = message.header.stamp
+                odom.pose.pose.orientation.w = 1.0
+                odom.twist.twist.linear.x = arm.base_velocity
+                odometry.publish(odom)
             time.sleep(.05)
     publisher = threading.Thread(target=publish, daemon=True)
     publisher.start()
@@ -430,6 +438,17 @@ def test_a_base_command_that_cannot_be_published_is_an_unconfirmed_stop(ros_runn
     runner._base = BrokenPublisher()
     result = run(client, 'drive', cancel_after=.3)
     assert json.loads(result.result_json)['base_stopped'] is False
+
+
+@pytest.mark.parametrize('velocity', [None, .1])
+def test_zero_commands_alone_do_not_confirm_the_base_stopped(ros_runner, velocity):
+    _, arm, client, _ = ros_runner
+    arm.base_velocity = velocity
+    result = run(client, 'drive')
+    report = json.loads(result.result_json)
+    assert result.outcome == 'failed' and report['arm_stopped'] and not report['base_stopped']
+    assert arm.base[-1] == (0.0, 0.0, 0.0) and len(arm.goals) == 1
+    assert run(client, 'push') is None
 
 
 def test_runner_fails_on_stale_state_and_reports_controller_rejection(ros_runner):

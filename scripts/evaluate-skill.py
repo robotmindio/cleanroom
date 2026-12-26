@@ -44,7 +44,9 @@ import time
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY))
+from lekiwi_rmf.operator_io import wait_for_reply  # noqa: E402
 from lekiwi_rmf.qualification import canonical_sha256  # noqa: E402
+from lekiwi_rmf.skills import skill_stop_proofs  # noqa: E402
 
 PREDICATE_FIELDS = {'label', 'present', 'min_score', 'camera_id', 'region', 'volume', 'min_observations'}
 PROTOCOL_FIELDS = ('domain', 'success', 'parameters', 'trials', 'min_trials', 'confidence', 'required_lower_bound',
@@ -156,38 +158,50 @@ class SkillTrials:
     def now(self):
         return self.node.get_clock().now().nanoseconds * 1e-9
 
-    def _wait(self, future, timeout, what):
-        deadline = time.monotonic() + timeout
-        while not future.done():
-            if time.monotonic() > deadline:
-                raise RuntimeError(f'{what} did not answer within {timeout:.0f} s')
-            time.sleep(.02)
-        return future.result()
-
     def ready(self, timeout=10.0):
         if not self.run_client.wait_for_server(timeout_sec=timeout):
             raise RuntimeError('/robot/skills/run is not available; is the skill runner running?')
 
+    def _cancel_unconfirmed(self, handle):
+        try:
+            if handle.accepted:
+                handle.cancel_goal_async()
+        except (RuntimeError, OSError) as error:
+            self.node.get_logger().error(f'skill cancellation could not be requested: {error}')
+
     def run_skill(self, parameters):
+        from action_msgs.msg import GoalStatus
+
         goal = self.RunSkill.Goal(skill_id=self.skill.skill_id, parameters_json=json.dumps(parameters, sort_keys=True))
-        handle = self._wait(self.run_client.send_goal_async(goal), 10.0, 'skill runner')
+        try:
+            handle = wait_for_reply(self.run_client.send_goal_async(goal), 10.0, 'skill runner')
+        except (RuntimeError, OSError) as error:
+            return {'outcome': 'unknown', 'detail': str(error), 'result': None, 'stop_confirmed': False}
         if not handle.accepted:
             return {'outcome': 'rejected', 'detail': 'the runner rejected the goal (unknown, experimental, busy or '
-                                                     'invalid parameters)', 'result': None}
-        result = self._wait(handle.get_result_async(), self.skill.max_duration_sec + self.timeout_sec, 'skill run')
+                                                     'invalid parameters)', 'result': None, 'stop_confirmed': True}
+        try:
+            result = wait_for_reply(handle.get_result_async(), self.skill.max_duration_sec + self.timeout_sec, 'skill run')
+        except (RuntimeError, OSError) as error:
+            self._cancel_unconfirmed(handle)
+            return {'outcome': 'unknown', 'detail': str(error), 'result': None, 'stop_confirmed': False}
         try:
             report = json.loads(result.result.result_json)
-        except ValueError:
+        except (ValueError, RecursionError):
             report = None
-        return {'outcome': result.result.outcome, 'detail': result.result.detail, 'result': report}
+        terminal = result.status in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_ABORTED)
+        return {'outcome': result.result.outcome, 'detail': result.result.detail, 'result': report,
+                'stop_confirmed': terminal and all(skill_stop_proofs(report).values())}
 
     def checked_run(self, trial, parameters):
-        """The run, or the trial as invalid when the runner refused or ran other weights."""
+        """Invalidate a trial whose attempt, stop or artifact identity cannot be confirmed."""
         run = self.run_skill(parameters)
         trial['runner'] = run
         if run['outcome'] == 'rejected':
             return {**trial, 'verdict': 'invalid', 'reason': run['detail']}
-        if run['result'] is not None and run['result'].get('artifact_sha256') != self.skill.artifact_sha256:
+        if not run['stop_confirmed']:
+            return {**trial, 'verdict': 'invalid', 'reason': 'the runner did not confirm both motion stops'}
+        if run['result'].get('artifact_sha256') != self.skill.artifact_sha256:
             return {**trial, 'verdict': 'invalid', 'reason': 'the runner executed a different checkpoint than registered'}
         return None
 
@@ -227,8 +241,8 @@ class Evaluator(SkillTrials):
     def _query(self, request):
         if self.epoch is not None and 'after_sequence' in request:
             request['epoch'] = self.epoch
-        response = self._wait(self.query_client.call_async(self.Query.Request(request_json=json.dumps(request))),
-                              10.0, 'observation query')
+        response = wait_for_reply(self.query_client.call_async(self.Query.Request(request_json=json.dumps(request))),
+                                  10.0, 'observation query')
         if not response.success:
             raise RuntimeError(f'observation query failed: {response.detail}')
         result = json.loads(response.response_json)
@@ -261,7 +275,7 @@ class Evaluator(SkillTrials):
             return False
         if not self.pin_client.wait_for_service(timeout_sec=2.0):
             return False
-        response = self._wait(self.pin_client.call_async(self.Pin.Request(request_json=json.dumps(
+        response = wait_for_reply(self.pin_client.call_async(self.Pin.Request(request_json=json.dumps(
             {'request_id': request_id, 'observation_ids': identifiers}))), 10.0, 'evidence pin')
         return bool(response.success)
 
@@ -342,12 +356,16 @@ def protocol_of(args, predicate, scene=None):
 
 def evaluate(evaluator, protocol, evaluation_id, reset=None, log=print, suite=None):
     trials = []
+    stopped_safely = True
     for index in range(1, protocol['trials'] + 1):
         if reset is not None:
             reset(index)
         trial = evaluator.trial(index, protocol['parameters'], evaluation_id)
         trials.append(trial)
         log(json.dumps({'trial': index, 'verdict': trial['verdict'], 'reason': trial['reason']}))
+        if trial.get('runner', {}).get('stop_confirmed') is False:
+            stopped_safely = False
+            break
     successes = sum(trial['verdict'] == 'success' for trial in trials)
     interval = wilson(successes, len(trials), protocol['confidence'])
     skill = evaluator.skill
@@ -366,7 +384,8 @@ def evaluate(evaluator, protocol, evaluation_id, reset=None, log=print, suite=No
         'invalid': sum(trial['verdict'] == 'invalid' for trial in trials),
         'success_rate': successes / len(trials), 'confidence': protocol['confidence'], 'wilson_interval': interval,
         'required_lower_bound': protocol['required_lower_bound'], 'min_trials': protocol['min_trials'],
-        'passed': len(trials) >= protocol['min_trials'] and interval[0] >= protocol['required_lower_bound'],
+        'passed': (stopped_safely and len(trials) >= protocol['min_trials']
+                   and interval[0] >= protocol['required_lower_bound']),
     }
 
 

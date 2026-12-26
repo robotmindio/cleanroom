@@ -6,6 +6,8 @@ skill_runner:
     allow_experimental: false
     max_observation_age_sec: 0.5
     # A skill that declares base commands drives them here while its arm chunk runs. The mux
-    # drops a manual command after 0.25 s without a fresh one; base_stop_sec holds zero longer.
+    # drops a manual command after 0.25 s without a fresh one. Hold zero through base_stop_sec.
+    # Stop confirmation uses measured wheel odometry. Simulation supplies its own odometry topic.
     base_command_topic: /cmd_vel_manual
+    base_odometry_topic: /wheel/odometry
     base_stop_sec: 0.5

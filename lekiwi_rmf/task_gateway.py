@@ -47,7 +47,7 @@ from lekiwi_rmf.task_capabilities import (
     SEARCH_LIMITS,
     SPATIAL_SERVICE,
     SRDF,
-    TASK_API,
+    STOP_UNCONFIRMED_CODES,
     TASK_PARAMETER_BYTES,
     TERMINAL_CODES,
     TRAVEL_STOP_RESERVE_M,
@@ -60,7 +60,7 @@ from lekiwi_rmf.task_capabilities import (
 )
 from lekiwi_rmf.task_capture import TaskCapture
 from lekiwi_rmf.task_journal import (
-    CANCEL_REASONS, CAPABILITY_RESOURCES, REFUSALS, TASK_API_SCHEMA, TERMINAL, Refused, TaskJournal,
+    CANCEL_REASONS, CAPABILITY_RESOURCES, REFUSALS, TASK_API, TASK_API_SCHEMA, TERMINAL, Refused, TaskJournal,
 )
 from lekiwi_rmf.navigation_pause import NavigationPause
 from lekiwi_rmf.navigation_targets import (
@@ -185,10 +185,14 @@ class TaskGateway(Node):
         # executed trajectory; the gateway keeps only the newest sample.
         self._measured = None
         self.create_subscription(JointState, '/joint_states', self._measured_joints, 10)
-        self._exploration_defaults = None
-        self.create_subscription(String, '/robot/explore/defaults', self._explore_defaults, latched)
-        self._search_defaults = None
-        self.create_subscription(String, '/robot/search/defaults', self._search_defaults_message, latched)
+        for capability, bounds in (
+            ('explore', {'max_duration_sec': math.inf, 'max_radius_m': math.inf}),
+            ('search', {**dict.fromkeys(SEARCH_LIMITS, math.inf), 'target_coverage': 1}),
+        ):
+            setattr(self, CAPABILITIES[capability]['defaults_attr'], None)
+            self.create_subscription(String, f'/robot/{capability}/defaults',
+                                     lambda msg, name=capability, limits=bounds: self._executor_defaults(
+                                         msg, name, limits), latched)
         self._owner = self.create_publisher(UUID, '/robot/explore/navigation_owner', 10)
         self.create_subscription(Bool, '/safety/base_motion_permitted',
                                  lambda msg: self._navigation.permission(msg.data, time.monotonic()), latched)
@@ -389,6 +393,9 @@ class TaskGateway(Node):
         if not self._authority.allows(request['owner'], capability):
             raise Refused('authority_denied', f'{request["owner"]} may not submit {capability}',
                           next_condition='use_owner')
+        if 'defaults_attr' in spec and getattr(self, spec['defaults_attr']) is None:
+            raise Refused('capability_unavailable', f'{capability} executor limits are unavailable',
+                          retryable=True, next_condition='wait_capability_ready')
         if 'check' in spec:
             spec['check'](self, values)
         resources = CAPABILITY_RESOURCES[capability]
@@ -575,7 +582,8 @@ class TaskGateway(Node):
         accepted = row['state'] not in TERMINAL
         if accepted:
             self._journal.request_cancel(row['id'], requester=requester or 'task_api')
-            self._update(row['id'], 'canceling', 'cancellation requested; awaiting terminal ROS result')
+            if row['state'] != 'unknown':
+                self._update(row['id'], 'canceling', 'cancellation requested; awaiting terminal ROS result')
         view = self._view(self._row(row['id']))
         return {'accepted': accepted, 'receipt': view['cancel'], 'stop': view['stop'], 'task': view}
 
@@ -712,35 +720,21 @@ class TaskGateway(Node):
             self._resource_snapshot = snapshot
             self._resources.publish(String(data=json.dumps(snapshot, sort_keys=True)))
 
-    def _explore_defaults(self, message):
+    def _executor_defaults(self, message, capability, limits):
+        defaults = CAPABILITIES[capability]['defaults_attr']
         try:
             if len(message.data.encode()) > 4096:
-                raise ValueError('exploration defaults exceed 4096 bytes')
+                raise ValueError('executor defaults exceed 4096 bytes')
             values = json.loads(message.data)
-            if (not isinstance(values, dict) or set(values) != {'max_duration_sec', 'max_radius_m'}
-                    or any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-                           for value in values.values())):
-                raise ValueError('invalid exploration defaults')
+            if (not isinstance(values, dict) or set(values) != limits.keys()
+                    or any(type(value) not in (int, float) or not math.isfinite(value)
+                           or not 0 < value <= limits[name] for name, value in values.items())):
+                raise ValueError('invalid executor limits')
         except (ValueError, TypeError, RecursionError, OverflowError):
-            self._exploration_defaults = None
-            self.get_logger().error('invalid exploration defaults contract')
+            setattr(self, defaults, None)
+            self.get_logger().error(f'invalid {capability} defaults contract')
             return
-        self._exploration_defaults = values
-
-    def _search_defaults_message(self, message):
-        try:
-            if len(message.data.encode()) > 4096:
-                raise ValueError('search defaults exceed 4096 bytes')
-            values = json.loads(message.data)
-            if (not isinstance(values, dict) or set(values) != {*SEARCH_LIMITS, 'target_coverage'}
-                    or any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-                           for value in values.values()) or values['target_coverage'] > 1):
-                raise ValueError('invalid search defaults')
-        except (ValueError, TypeError, RecursionError, OverflowError):
-            self._search_defaults = None
-            self.get_logger().error('invalid search defaults contract')
-            return
-        self._search_defaults = values
+        setattr(self, defaults, values)
 
     def _capability(self, name):
         """One manifest entry, derived from the descriptor that validates and executes the capability."""
@@ -753,6 +747,9 @@ class TaskGateway(Node):
         elif not spec.get('native'):
             preconditions.append({'condition': 'action_server_ready', 'action': spec['action'][0],
                                   'satisfied': self._action_clients[name].server_is_ready()})
+        if 'defaults_attr' in spec:
+            preconditions.append({'condition': 'executor_limits',
+                                  'satisfied': getattr(self, spec['defaults_attr']) is not None})
         if name == 'skill':
             # A ready runner with no qualified entry cannot run anything, so it is not available.
             preconditions.append({'condition': 'skill_registry', 'satisfied': any(
@@ -760,8 +757,7 @@ class TaskGateway(Node):
         return {
             'name': name, 'available': all(item['satisfied'] for item in preconditions),
             'parameters': list(properties),
-            'required_parameters': [*(key for key, item in properties.items() if item.get('required')),
-                                    *schema.get('alternatives', [{'required': []}])[0]['required']],
+            'required_parameters': [key for key, item in properties.items() if item.get('required')],
             'defaults': {key: item['default'] for key, item in properties.items() if 'default' in item},
             'description': spec['description'], 'resources': list(CAPABILITY_RESOURCES[name]),
             'units': {key: item['unit'] for key, item in properties.items() if 'unit' in item},
@@ -878,7 +874,8 @@ class TaskGateway(Node):
         self._live.add(row['id'])
         if row['cancel_requested'] or row['navigation_stopped']:
             return
-        if row['id'] in self._pausing:
+        if (row['id'] in self._pausing or row['id'] in self._terminal_seen
+                or json.loads(row['result']).get('reason_code') in STOP_UNCONFIRMED_CODES):
             return
         # The feedback field that names what a running goal is doing; Nav2 reports poses, not a stage.
         field = CAPABILITIES[row['capability']].get('feedback')
@@ -920,18 +917,21 @@ class TaskGateway(Node):
         key = ('result', identifier)
         if self._pending.get(key) is future:
             self._pending.pop(key)
-        if self._row(identifier)['state'] in TERMINAL or self._row(identifier)['navigation_stopped']:
+        row = self._row(identifier)
+        if row['state'] in TERMINAL or row['navigation_stopped']:
             return
-        capability = self._row(identifier)['capability']
+        capability = row['capability']
         spec = CAPABILITIES[capability]
+        stop_uncertain = json.loads(row['result']).get('reason_code') in STOP_UNCONFIRMED_CODES
         try:
             response = future.result()
             result = spec.get('result', dict)(dict(message_to_ordereddict(response.result)))
             json.dumps(result, allow_nan=False)
         except Exception as error:
             self.get_logger().error(f'task result unconfirmed: {error}')
-            self._update(identifier, 'unknown', 'result transport failed; termination unconfirmed',
-                         code='result_unconfirmed')
+            if not stop_uncertain:
+                self._update(identifier, 'unknown', 'result transport failed; termination unconfirmed',
+                             code='result_unconfirmed')
             return
         if response.status == GoalStatus.STATUS_UNKNOWN:
             self._recovering.add(identifier)
@@ -939,19 +939,22 @@ class TaskGateway(Node):
                 if self._unknown_results.get(identifier) != server_id:
                     self._unknown_since[identifier] = time.monotonic()
                 self._unknown_results[identifier] = server_id
-            self._update(identifier, 'unknown', 'ROS server has no result; delivery or termination remains unconfirmed',
-                         code='result_unconfirmed')
+            if not stop_uncertain:
+                self._update(identifier, 'unknown', 'ROS server has no result; delivery or termination remains unconfirmed',
+                             code='result_unconfirmed')
             return
         states = {GoalStatus.STATUS_SUCCEEDED: 'succeeded', GoalStatus.STATUS_CANCELED: 'canceled', GoalStatus.STATUS_ABORTED: 'failed'}
         if response.status not in states:
-            self._update(identifier, 'unknown', 'nonterminal ROS result', code='result_unconfirmed')
+            if not stop_uncertain:
+                self._update(identifier, 'unknown', 'nonterminal ROS result', code='result_unconfirmed')
             return
         state = states[response.status]
-        if 'stopped' in spec and not spec['stopped'](result):
-            # The runner ended but the arm may still be moving: not a stop, so nothing is released.
-            detail = f'skill {state}, but the arm controller did not confirm the arm stopped'
-            if self._row(identifier)['detail'] != detail:
-                self._update(identifier, 'unknown', detail, {**result, 'arm_stopped': False}, 'arm_stop_unconfirmed')
+        missing = [field.removesuffix('_stopped') for field in spec.get('stop_fields', ())
+                   if result.get(field) is not True]
+        if missing:
+            detail = f'{capability} returned {state}; stop unconfirmed for {", ".join(missing)}'
+            if row['detail'] != detail:
+                self._update(identifier, 'unknown', detail, result, f'{missing[0]}_stop_unconfirmed')
             return
         if state == 'succeeded' and (result.get('complete') is False or result.get('error_code', 0)):
             state = 'failed'
@@ -961,9 +964,8 @@ class TaskGateway(Node):
                 result = {**result, 'final_joints': measured, 'final_joints_source': 'joint_states'}
         detail = result.get('message') or result.get('error_msg') or result.get('detail') or state
         code = reason_code(capability, state, result)
-        if self._row(identifier)['cancel_requested'] == 2:
+        if row['cancel_requested'] == 2:
             state, detail, code = 'failed', f'navigation deadline reached; ROS terminal state: {state}', 'budget_exhausted'
-        row = self._row(identifier)
         if row['capability'] == 'navigate' and identifier in self._pausing and not row['cancel_requested']:
             if response.status == GoalStatus.STATUS_SUCCEEDED and not result.get('error_code', 0):
                 self._update(identifier, state, detail, result, code)
@@ -996,7 +998,7 @@ class TaskGateway(Node):
                          'goal_rejected')
             return
         row = self._row(identifier)
-        if not row['cancel_requested'] and identifier not in self._pausing:
+        if row['state'] != 'unknown' and not row['cancel_requested'] and identifier not in self._pausing:
             self._update(identifier, 'running', 'ROS action accepted')
         self._lookup_result(self._row(identifier))
 
@@ -1020,6 +1022,16 @@ class TaskGateway(Node):
 
     def _dispatch(self, row, now):
         identifier, capability = row['id'], row['capability']
+        try:
+            requested = json.loads(row['parameters'])
+            if not isinstance(requested, dict):
+                raise ValueError('stored parameters must be an object')
+        except (ValueError, TypeError, RecursionError) as error:
+            self._update(identifier, 'failed', f'cannot read stored parameters: {error}', code='executor_error')
+            return
+        if time.time() >= requested.get('deadline_unix_sec', math.inf):
+            self._update(identifier, 'failed', 'task deadline reached before dispatch', code='budget_exhausted')
+            return
         goal_id = UUID(uuid=list(row['goal_id']))
         if not self._enabled[capability]:
             self._update(identifier, 'failed', 'capability disabled by this deployment profile before submission',
@@ -1038,14 +1050,16 @@ class TaskGateway(Node):
         client = self._action_clients[capability]
         if not client.server_is_ready():
             return
-        parameters = row['parameters']
-        # What admission resolved is what runs: captured limits, a target's pose, a named state's joints.
-        effective = json.loads(row['result']).get('_task', {}).get('effective_parameters')
-        if effective is not None:
-            declared = CAPABILITIES[capability]['schema']['properties']
-            parameters = json.dumps({name: value for name, value in effective.items() if name in declared},
-                                    allow_nan=False)
-        goal, _ = task_goal(capability, parameters)
+        declared = CAPABILITIES[capability]['schema']['properties']
+        try:
+            # Admission fixes the target pose. Object evidence must still corroborate it at dispatch.
+            effective = json.loads(row['result']).get('_task', {}).get('effective_parameters')
+            parameters = (requested if effective is None else
+                          {name: value for name, value in effective.items() if name in declared})
+            goal = task_goal(capability, parameters)
+        except (KeyError, ValueError, TypeError) as error:
+            self._update(identifier, 'failed', f'cannot dispatch stored parameters: {error}', code='executor_error')
+            return
         if capability == 'navigate':
             cause = self._navigation.cause(now)
             if cause:
@@ -1056,6 +1070,22 @@ class TaskGateway(Node):
         server_id = self._server_id(capability)
         if not server_id:
             return
+        if capability == 'navigate' and 'object' in requested.get('target', {}):
+            try:
+                self._check_object_dispatch(requested['target']['object'], effective)
+            except Refused as error:
+                self._update(identifier, 'failed', str(error), code=error.code)
+                return
+            now = time.monotonic()
+            if time.time() >= requested.get('deadline_unix_sec', math.inf):
+                self._update(identifier, 'failed', 'task deadline reached before dispatch', code='budget_exhausted')
+                return
+            # Re-evaluate the native guard after waiting for the object query.
+            if not (self._guard[0] and now - self._guard[1] < 1.0 and self._ack[0] == row['goal_id']
+                    and now - self._ack[1] < 1.0 and not self._children.busy() and not any(self._observed.values())):
+                return
+            if self._navigation.cause(now) or self._server_id(capability) != server_id:
+                return
         self._journal.mark_dispatched(identifier, server_id)
         self._sent.add(identifier)
         self._started[identifier] = now
@@ -1168,12 +1198,13 @@ class TaskGateway(Node):
         if not original or not current or self._unknown_cancels.get(identifier) != current:
             return False
         replaced = original != current
-        # The server that was sent the goal denies it. Once the sending process is gone nothing of its
-        # is in transit, so the goal ended or never arrived; a goal this process sent may still arrive.
-        # Navigation is released only by its owner guard's lease, which needs the replacement, and a
-        # skill whose arm stop was never confirmed did not end by leaving that server's memory.
-        if not replaced and (capability == 'navigate' or identifier in self._sent
-                             or json.loads(row['result']).get('arm_stopped') is False):
+        # A composite executor can return while its child is still stopping. Neither an empty
+        # action cache nor the gateway's independent base lease proves that child's termination.
+        if CAPABILITIES[capability].get('stop_fields'):
+            return False
+        # An original server can only deny a goal after the sender is gone. Direct navigation
+        # additionally relies on its independent owner guard and a replacement Nav2 server.
+        if not replaced and (capability == 'navigate' or identifier in self._sent):
             return False
         # Let the independent guard expire an orphan's lease before clearing uncertainty.
         if now - self._unknown_since.get(identifier, now) < 3.0:
@@ -1314,7 +1345,14 @@ class TaskGateway(Node):
             raise unavailable
         if not reply.success:
             raise Refused('precondition_failed', f'{name} refused the query: {reply.detail}', field=field)
-        return json.loads(reply.response_json)
+        try:
+            answer = json.loads(reply.response_json)
+        except (ValueError, RecursionError) as error:
+            raise Refused('precondition_failed', f'{name} returned invalid JSON', next_condition='fix_deployment',
+                          field=field) from error
+        if not isinstance(answer, dict):
+            raise Refused('precondition_failed', f'{name} returned a non-object', next_condition='fix_deployment', field=field)
+        return answer
 
     def _spatial_query(self, request):
         return self._query(self._spatial, request, 'spatial memory', 'wait_spatial_memory', 'target.anchored')
@@ -1372,13 +1410,33 @@ class TaskGateway(Node):
         identifier = target['object']['object_id']
         standoff = target['object'].get('standoff_m', DEFAULT_STANDOFF_M)
 
+        point, resolved = self._object_point(identifier, standoff)
+        x, y, yaw, approach = self._approach(point, standoff, 'target.object', 'target.object.standoff_m')
+        return x, y, yaw, {**approach, **resolved}
+
+    def _object_point(self, identifier, standoff):
         answer = self._query(self._objects, {'object_id': identifier, 'limit': 1}, 'the object map',
                              'wait_object_map', 'target.object')
         now = self.get_clock().now().nanoseconds / 1e9
-        point, resolved = object_standoff_target(answer, identifier, standoff, self._sigma_ratio,
-                                                  now, self._standoff['search_max_age_sec'])
-        x, y, yaw, approach = self._approach(point, standoff, 'target.object', 'target.object.standoff_m')
-        return x, y, yaw, {**approach, **resolved}
+        return object_standoff_target(answer, identifier, standoff, self._sigma_ratio,
+                                      now, self._standoff['search_max_age_sec'])
+
+    def _check_object_dispatch(self, target, effective):
+        standoff = target.get('standoff_m', DEFAULT_STANDOFF_M)
+        point, live = self._object_point(target['object_id'], standoff)
+        now = self.get_clock().now().nanoseconds / 1e9
+        try:
+            admitted = effective['resolved']
+            metric, latest = admitted['metric_observation'], live['metric_observation']
+            valid = (all(live[key] == admitted[key] for key in ('site_ref', 'map_ref', 'revision', 'object_id'))
+                     and all(metric[key] == latest[key] for key in ('model_sha256', 'profile_revision', 'camera_id'))
+                     and -0.3 <= now - metric['stamp_unix_sec'] <= self._standoff['search_max_age_sec']
+                     and live['sigma_m'] + math.dist(point, admitted['point']) <= self._sigma_ratio * standoff)
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise Refused('precondition_failed', 'object evidence no longer supports the admitted navigation target',
+                          retryable=True, next_condition='refresh_reference', field='target.object')
 
     def _approach(self, point, standoff, field, standoff_field):
         """Near a map point and facing it: a clear, known standoff pose, the one nearest the robot."""
