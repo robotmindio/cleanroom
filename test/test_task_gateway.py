@@ -1109,11 +1109,13 @@ def test_search_goal_maps_query_region_and_budgets():
     deadline = time.time() + 60
     goal = task_goal('search', {'query': ' Any  Label ', 'region': {'x': 1, 'y': -2, 'radius_m': 1.5},
                                 'max_duration_sec': 30, 'max_travel_m': 4, 'target_coverage': 0.8,
-                                'deadline_unix_sec': deadline, 'camera_id': 'wrist', 'camera_sha256': 'e' * 64,
+                                'deadline_unix_sec': deadline, 'camera_id': 'front', 'camera_sha256': 'e' * 64,
+                                'map_id': 'a' * 64, 'map_epoch': 'b' * 32,
                                 'recognizers': [['a' * 64, 'b' * 64], ['c' * 64, 'd' * 64]]})
     assert goal.query == ' Any  Label ' and (goal.region_x, goal.region_y, goal.region_radius_m) == (1.0, -2.0, 1.5)
     assert (goal.max_duration_sec, goal.max_travel_m, goal.target_coverage) == (30.0, 4.0, 0.8)
-    assert (goal.deadline_unix_sec, goal.camera_id) == (deadline, 'wrist')
+    assert (goal.deadline_unix_sec, goal.camera_id) == (deadline, 'front')
+    assert (goal.map_id, goal.map_epoch) == ('a' * 64, 'b' * 32)
     assert goal.camera_sha256 == 'e' * 64
     assert list(goal.model_sha256s) == ['a' * 64, 'c' * 64] and list(goal.proposal_revisions) == ['b' * 64, 'd' * 64]
     default = task_goal('search', {'query': 'x'})
@@ -1130,10 +1132,12 @@ def test_search_is_advertised_with_effective_limits_and_returns_coverage_evidenc
     catalog = json.loads(gateway._capabilities(None, Trigger.Response()).message)
     search = next(item for item in catalog['capabilities'] if item['name'] == 'search')
     assert search['required_parameters'] == ['query'] and search['effective_defaults'] is None
-    assert search['parameters'] == ['query', 'deadline_unix_sec', 'camera_id', 'camera_sha256', 'recognizers', 'region',
+    assert search['parameters'] == ['query', 'deadline_unix_sec', 'camera_id', 'camera_sha256', 'recognizers',
+                                    'map_id', 'map_epoch', 'region',
                                     'max_duration_sec', 'max_travel_m', 'target_coverage', 'minimum_score',
                                     'minimum_blue_fraction']
-    assert not search['available'] and search['schema']['together'] == [['camera_id', 'camera_sha256', 'recognizers']]
+    assert not search['available']
+    assert search['schema']['together'] == [['camera_id', 'camera_sha256', 'recognizers'], ['map_id', 'map_epoch']]
     assert start('search', '{"query":"cup"}').error == 'capability_unavailable'
     assert 'coverage_reached' in search['outcomes'] and search['labels'] == '/robot/perception/profile'
     peers.search_defaults.publish(String(data='{"max_duration_sec":60.0,"max_travel_m":20.0,"target_coverage":0.9}'))
