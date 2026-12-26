@@ -14,8 +14,10 @@ the surveyed site are outside this source review.
 
 ## Product decision
 
-The concrete delivery sequence, proposed contracts and robot-goal policy changes
-are in the [implementation plan](robot-intelligence-implementation-plan.md).
+The [execution plan below](#execution-sequence-and-completion-metrics) assigns
+the remaining software work to phases and defines the release gates. The
+[October implementation plan](robot-intelligence-implementation-plan.md)
+records the earlier design.
 
 The first attended release milestone is **“find the blue cup and show me
 where it is,” with fresh supporting evidence from the deployed robot**. Start with stationary observation,
@@ -445,24 +447,196 @@ completion condition and cannot be satisfied by the find-object result.
 
 ## Execution sequence and completion metrics
 
-1. Start E9 with stationary recorded/live observations, E10 with bounded object
-   and named-place records, and E11 using Fiber's existing goals. This makes
-   recognition and goal resolution assessable without introducing new motion.
-2. In parallel, close E1's predictive-response and evidence-applicability gaps
-   before treating the current release as physically qualified. Complete E2,
-   E4, E7 and E8 for the attended site pilot. Track physical task
-   success, destination error, cancellation-to-confirmed-stop time, outage
-   recovery time and sustained operating duration. Agree thresholds before
-   collecting trials; this review invents no physical performance targets.
-3. Combine E12/E13 with E14 to deliver the bounded find-object task. Release
-   only after negative scenarios show that ambiguous/stale observations cannot
-   produce false success or speculative motion targets.
-4. Complete E3 for broader safety claims. Add E5 grasp/carry/place using the same
-   goal/evidence chain; deliver E6 fleet/charging increments only when their
-   physical dependencies pass.
+The delivery target is one attended LeKiwi at one measured site, with one
+managed motion task at a time. The milestones are a recoverable operator task,
+bounded navigation and find, and one independently verified pick-and-place.
+Role names below identify responsible teams. Reviewers can record assignments
+and dates once engineering and robot access are scheduled.
 
-Keep [DEFERRED.md](../DEFERRED.md) as the authoritative external acceptance
-checklist; this report supplies prioritization and product outcomes.
+| Phase | Accountable role | Depends on | Release decision |
+| --- | --- | --- | --- |
+| 0. Establish the supported stack | Release owner | Current source and CI | One reproducible device/compute profile and one managed simulation profile |
+| 1. Close the operator task lifecycle | Fiber robot owner | 0 | An operator can recover the same task and its outcome after a disconnect |
+| 2A. Make base motion and mapping dependable | Cleanroom navigation owner | 0 | A guarded route and mapping recovery work through managed tasks |
+| 2B. Make the robot's observations trustworthy | Perception owner | 0 | The verifier can explain what each observation proves |
+| 3. Deliver native find end to end | Fiber robot owner | 1, 2A, 2B | Direct finds and plan steps obey the same target, budget, and evidence contract |
+| 4. Deliver one pick-and-place | Manipulation owner | 3 for composed delivery | One object reaches one approved destination with independent placement evidence |
+| 5. Retire superseded paths and extend supported tasks | Robot product owner | Completed replacement behavior for each retirement | Every production capability has an owner, a supported caller, and an acceptance scenario |
+
+After phase 0, lifecycle, navigation, and observation work can proceed in
+parallel. Recorded data and managed simulation cover software gates while the
+robot is unavailable. Site commissioning and moving promotion require the
+applicable gates in [DEFERRED.md](../DEFERRED.md).
+
+Start with a versioned operator scenario that submits a managed task through
+Fiber, loses the submit reply, reconnects with the same request ID, and cancels
+the owned task. Store the goal-to-task trace with the test result. Use that
+scenario to establish the current behavior before extracting gateway code or
+retiring an existing caller.
+
+### Phase 0 — Establish the supported stack (E1, E7, E8)
+
+- Record the supported device/compute and Gazebo launches, current profiles,
+  service owners, and consumers of each task command surface. Use a single
+  `robot_tasks` entry point for product motion. Inventory direct action calls,
+  developer utilities, optional transports, and alternate profiles so each has
+  a supported owner, a lab purpose, or a retirement condition.
+- Reuse the release and qualification tooling. Bind the software revision,
+  device and compute artifacts, compatible Fiber contract, model and camera
+  fingerprints, site map/calibration, and applicable evidence to the release
+  record. Expose those identifiers in the operator's task trace.
+- Establish the regression baseline on the actual Fiber connector and managed
+  Gazebo stack. Use the existing simulated action peers to cover failure paths
+  deterministically. Confirm the native-search changes in
+  [Cleanroom #196](https://github.com/robotmindio/cleanroom/pull/196) and
+  [Fiber #8426](https://github.com/robotmindio/robotmind/pull/8426) before
+  treating the new wire fields as part of the supported release.
+
+**Exit:** clean-start and recovery runs identify the exact release, runtime
+profile, service readiness, and capability contract. CI tests the same supported
+entry point and distinguishes software evidence from physical acceptance.
+
+### Phase 1 — Close the operator task lifecycle (E2, E11, E14)
+
+- In Fiber, converge find, compiled plans, dashboard, and MCP on the existing
+  governed dispatch, retry, cancellation, and evidence path. Keep intent,
+  clarification, policy, and final goal verification in Fiber. Cleanroom owns
+  task admission, resource reservations, execution state, and confirmed stop.
+- In [`task_gateway.py`](../lekiwi_rmf/task_gateway.py), isolate capability
+  descriptors, target resolution, and execution transitions where they can be
+  exercised independently. Keep the process, journal, scheduler, and task
+  contract shared. Pin task ID, generation, request intent, and original budgets
+  across retries. Preserve uncertain execution until it is reconciled.
+- Make the operator trace show readiness, admission, pause reasons, cancel
+  requested, stop confirmed, and goal verified as distinct stages. Link the
+  goal and plan revision to native tasks and evidence, and carry the same
+  correlation through reconnect and recovery diagnostics.
+
+**Exit:** one scenario suite covers duplicate requests, lost submit replies,
+busy resources, reconnect, gateway and action-server restart, policy denial,
+cancel before/after dispatch, and a native success with an unmet user goal.
+Assertions catch duplicate physical dispatch, early resource release, and
+false completion.
+
+### Phase 2A — Make base motion and mapping dependable (E1, E3, E4, E8)
+
+- Exercise the recorded supported profile from cold start through readiness,
+  guarded exploration, localization, a named destination, and recovery. Reuse
+  the same navigation and motion-ownership primitives for explore and search.
+  Trace stale inputs and workspace scheduling at their source. Keep current
+  speed, collision, stow, freshness, torque-hold, and independent stop rules.
+- Add managed simulation scenarios for a blocked initial map footprint, recovery
+  by observation, blocked routes, map revision and localization loss, withheld
+  motion permission, and interrupted navigation. Measure time to readiness,
+  stop confirmation, and recovery. Verify the running MoveIt and RViz defaults
+  when changing that configuration.
+- Prepare versioned commissioning for the site bundle, coordinate alignment,
+  camera and odometry calibration, and map archive/reopen. The attended site
+  gate uses the current prediction configuration and reviewed stopping evidence.
+  Record configuration, payload, surface, and limits with every physical claim.
+
+**Exit:** the managed stack recovers when new observations make the route safe
+and gives a typed failure when recovery is exhausted. The software gate uses
+simulation and controlled faults. Physical promotion follows E1, E3, and E4 as
+applicable to the intended scope.
+
+### Phase 2B — Make observations and world state trustworthy (E4, E9, E10, E14)
+
+- Choose one supported primary recognizer operating point and one explicit
+  fallback. Share the existing capture-time evidence rules across detector,
+  search, object memory, and Fiber verifier. Consolidate the duplicated
+  open-vocabulary query-label parsing in
+  [`search_evidence.py`](../lekiwi_rmf/search_evidence.py#L70) and
+  [`object_map.py`](../lekiwi_rmf/object_map.py#L74), with strict validation of
+  query, camera, model/profile revision, timestamps, and calibration.
+- Keep local geometric landmarks and captures in Cleanroom, durable identity
+  and history in Knowledge, and the Fiber world view as a rebuildable
+  projection. Carry observation ID, capture time, map/site/revision,
+  uncertainty, and the evidence's authority through each boundary. Only use
+  qualified geometry to drive to a landmark.
+- Use labeled replay fixtures for distractors, two same-class instances, a
+  moved object, stale input, and fallback vocabulary. Test loop closure, map
+  replacement, cursor replay, evidence expiry, and a restore from backup.
+  Record held-out scene groups and agree precision, recall, latency, stale
+  rejection, and metric error criteria before site trials.
+
+**Exit:** the same frame yields consistent eligibility decisions. Unaligned,
+stale, or ambiguous facts produce a scoped answer or clarification. The
+verifier can explain the evidence and its freshness, including image-only
+observations when metric calibration is unavailable.
+
+### Phase 3 — Deliver native find end to end (E11–E14)
+
+- Derive native search parameters from the same verified intent in the find
+  workflow and Fiber plan compiler. Pass the candidate threshold, label, and
+  remaining time/travel limits to the same managed `search` capability. Cleanroom
+  owns viewpoints, the detector query lease, and coverage. Fiber checks the
+  requested candidate after the native stop is confirmed.
+- Keep scoped misses, unobservable space, incapable recognizers, and ambiguous
+  candidates distinct. Require capture-time depth evidence for negative
+  coverage claims in changing scenes. Test early same-label distractors,
+  target outside the initial view, occlusion, blocked routes, model loss,
+  revision changes, cancel, and exhausted budgets from both Fiber callers.
+- Run the complete operator journey first in CI and managed simulation, then
+  as a stationary target canary. Promote moving find after the applicable
+  attended navigation, perception, and search gates are recorded.
+
+**Exit:** an eligible target is verified with fresh evidence, a bounded miss
+reports its observed scope, and an unresolved stop or unverifiable hit stays
+unresolved. Retries and replans preserve the original limits.
+
+### Phase 4 — Deliver one complete manipulation workflow (E5, E12, E14)
+
+- Select one object, payload, workspace, and destination under the intended
+  hardware envelope. Build the minimum reachable approach, grasp, carry, and
+  placement skill chain through existing MoveIt and guarded trajectories.
+  Connect it to the existing skill admission and Fiber planning contracts.
+  Start with empirical grasp and placement evidence before adding acquisition
+  routes. Keep training and evaluation in the existing offline workflow.
+- Add independent checks for contact, retention, and final placement. Cover a
+  missed grasp, a drop, occupied destination, pose uncertainty, sensor loss,
+  cancellation, and restart. Only promote a skill entry after its evidence,
+  limits, and regression suite have been reviewed. Unsupported bring requests
+  produce a typed capability gap.
+- Verify the separate arm workspace and payload gates before supervised
+  execution. Before any torque cut or service restart that removes torque,
+  confirm a supported rest from fresh joints as described in
+  [repository guidance](../AGENTS.md).
+
+**Exit:** the approved object is repeatedly picked up, transported, and placed
+at the approved destination. A fresh independent observation confirms placement
+and the original goal records the evidence. Error cases stop or recover within
+the admitted envelope and never claim delivery without evidence.
+
+### Phase 5 — Retire superseded paths and extend supported tasks (E3, E6, E7, E8)
+
+- Remove duplicate adapters, policies, launch routes, stale examples, and
+  unsupported product-facing planner routes as soon as each replacement has
+  a passing scenario and its supported consumers have moved. Keep RMF/fleet,
+  charging, extra recognizers, and experimental acquisition opt-in with owners
+  and their own release gates.
+- For a schema cutover, hold admission, reconcile unsettled tasks, preserve
+  receipts and evidence, and convert retained data with versioned offline
+  migrations. Verify backup and restore and reopen on the single current
+  contract. Use zero runtime backward-compatibility shims.
+- Promote each later object, destination, or skill through the same
+  capability, evidence, and operator tests. Generate interface references and
+  supported defaults from their owners. Keep operator runbooks tied to the
+  supported release, recovery, and retirement conditions.
+
+**Exit:** the supported task matrix matches the shipped capability manifest and
+docs. Each capability has an owner, a supported caller, a recovery path, and a
+repeatable verification scenario. Fleet, unattended operation, and charging
+have separate acceptance under their own hardware and site envelopes.
+
+For each release, record replay/simulation results, discovered capabilities,
+task success and false-success counts, duplicate dispatches, stop-confirmation
+time, navigation error, search coverage and effort, recognition and grounding
+error, outage recovery time, and sustained runtime. Record manipulation
+outcomes once the skill is in scope. Agree physical thresholds before the trials
+and link the reviewed measurements to the pinned release. Keep
+[DEFERRED.md](../DEFERRED.md) as the external acceptance checklist.
+
 Installation keeps one tracked upstream workaround: ROS and colcon setup files
 read unset variables, so scripts turn `set -u` off while sourcing them (#14,
 fixed upstream in ament/ament_package#170, ros/ros_environment#44,
