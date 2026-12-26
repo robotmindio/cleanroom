@@ -544,11 +544,10 @@ applicable to the intended scope.
 
 - Choose one supported primary recognizer operating point and one explicit
   fallback. Share the existing capture-time evidence rules across detector,
-  search, object memory, and Fiber verifier. Consolidate the duplicated
-  open-vocabulary query-label parsing in
-  [`search_evidence.py`](../lekiwi_rmf/search_evidence.py#L70) and
-  [`object_map.py`](../lekiwi_rmf/object_map.py#L74), with strict validation of
-  query, camera, model/profile revision, timestamps, and calibration.
+  search, object memory, and Fiber verifier. Search and object memory use
+  [one parser](../lekiwi_rmf/perception_query.py) for the capture's vocabulary
+  and query labels. Verify that the same camera, model and profile revision,
+  timestamp, and calibration qualify the frame at each boundary.
 - Keep local geometric landmarks and captures in Cleanroom, durable identity
   and history in Knowledge, and the Fiber world view as a rebuildable
   projection. Carry observation ID, capture time, map/site/revision,
