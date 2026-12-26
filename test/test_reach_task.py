@@ -200,8 +200,9 @@ def test_reach_and_the_motion_solver_are_advertised(reach):
     assert motion['operations'] == ['solve', 'verify'] and motion['execute'] == 'reach'
     assert motion['schema'] == 1
     assert (motion['planning_frame'], motion['tool_link']) == (PLANNING_FRAME, TOOL_LINK)
-    assert entry['parameters'] == ['joints', 'named'] and entry['required_parameters'] == []
-    assert entry['schema']['alternatives'] == [{'required': ['joints']}, {'required': ['named']}]
+    assert entry['parameters'] == ['joints', 'deadline_unix_sec', 'named'] and entry['required_parameters'] == []
+    assert entry['schema']['alternatives'] == [
+        {'required': ['joints'], 'optional': ['deadline_unix_sec']}, {'required': ['named']}]
 
 
 @pytest.mark.parametrize('code,state', [(MoveItErrorCodes.SUCCESS, 'succeeded'),
