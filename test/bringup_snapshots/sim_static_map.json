@@ -631,6 +631,7 @@
    "allow_reach": true,
    "allow_skills": true,
    "arm_calibration_file": "",
+   "allow_unreserved_skill_base": false,
    "base_authority": "gateway",
    "map_bundle": "$(share lekiwi_rmf)/maps/bundles/cleanroom-development.yaml",
    "navigation_params_file": "$(share lekiwi_rmf)/config/nav2_params.yaml",
@@ -693,7 +694,7 @@
   "output": "screen",
   "parameters": {
    "allow_experimental": false,
-   "base_command_topic": "/cmd_vel_manual",
+   "base_command_topic": "/cmd_vel_skill",
    "base_odometry_topic": "/odom",
    "base_stop_sec": 0.5,
    "max_observation_age_sec": 0.5,

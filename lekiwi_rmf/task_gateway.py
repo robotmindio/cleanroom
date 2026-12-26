@@ -12,7 +12,9 @@ import uuid
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
+from control_msgs.action import FollowJointTrajectory
 from diagnostic_msgs.msg import DiagnosticArray
+from moveit_msgs.msg import MoveItErrorCodes
 from nav_msgs.msg import OccupancyGrid, Odometry
 from nav2_msgs.msg import CollisionMonitorState
 import rclpy
@@ -30,11 +32,12 @@ from unique_identifier_msgs.msg import UUID
 import yaml
 
 from lekiwi_rmf.authority_policy import AuthorityPolicy
+from lekiwi_rmf.execution_stop import stop_service
 from lekiwi_rmf.exploration import load_navigation_footprint, map_geometry
 from lekiwi_rmf.exploration_owner_guard import owned_goal_id
 from lekiwi_rmf.latency_budget import LatencyBudget
 from lekiwi_rmf.srv import (
-    ApplyPerceptionProfile, QuerySpatial, SetPerceptionQuery, TaskApi,
+    ApplyPerceptionProfile, GetExecutionStop, QuerySpatial, SetPerceptionQuery, TaskApi,
 )
 from lekiwi_rmf.perception_query import limits as query_limits
 from lekiwi_rmf.task_capabilities import (
@@ -67,9 +70,9 @@ from lekiwi_rmf.navigation_targets import (
     DEFAULT_STANDOFF_M, OBJECT_MAP_SCHEMA, NoStandoff, approach_pose,
     object_standoff_target,
 )
-from lekiwi_rmf.navigation_observer import NavigationObserver, server_instance
+from lekiwi_rmf.navigation_observer import CHILD_ACTIONS, NavigationObserver, server_instance
 from lekiwi_rmf.navigation_distance import NavigationDistance
-from lekiwi_rmf.rmf_navigation import RmfNavigation, RmfTaskExecutor, load_waypoints, name_for_pose
+from lekiwi_rmf.rmf_navigation import RMF_EXECUTOR_PREFIX, RmfNavigation, RmfTaskExecutor, load_waypoints, name_for_pose
 from lekiwi_rmf.map_bundle import validate_map_bundle
 from lekiwi_rmf.motion_constraints import (
     GRIPPER_GROUP, GRIPPER_JOINT, MAX_CONSTRAINTS, MAX_REGION_M, MAX_TIME_SEC as MOTION_MAX_TIME_SEC,
@@ -77,7 +80,7 @@ from lekiwi_rmf.motion_constraints import (
 )
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA
-from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
+from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS, STOP_UNCONFIRMED
 from lekiwi_rmf.skills import (
     BASE_COMMANDS, UNDECLARED_EFFECTS, catalog, load_registry, skill_parameters,
 )
@@ -87,6 +90,10 @@ from lekiwi_rmf.skills import (
 BODY_PROFILE = 'lekiwi:' + hashlib.sha256(json.dumps([*ARM_JOINTS, *BASE_COMMANDS]).encode()).hexdigest()[:16]
 REFERENCE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$')
 TASK_ID = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+ARM_CONTROLLER_ACTION = '/arm_controller/follow_joint_trajectory'
+MOVEIT_EXECUTION_UNCERTAIN = {MoveItErrorCodes.CONTROL_FAILED, MoveItErrorCodes.PREEMPTED,
+                              MoveItErrorCodes.TIMED_OUT, MoveItErrorCodes.COMMUNICATION_FAILURE,
+                              MoveItErrorCodes.CRASH, MoveItErrorCodes.ABORT, MoveItErrorCodes.FAILURE}
 CHECKPOINT_FIELDS = {'summary', 'goal', 'interpretation', 'references', 'plan', 'remote_commands',
                      'generations', 'resources', 'progress', 'pending_verifications'}
 COMPENSATION_INTENTS = {'restore': ('reversible',), 'repair': ('reversible', 'compensable'),
@@ -109,6 +116,7 @@ class TaskGateway(Node):
         self._base_authority = self.declare_parameter('base_authority', 'gateway').value
         if self._base_authority not in ('rmf', 'gateway'):
             raise ValueError("base_authority must be 'rmf' or 'gateway'")
+        self._allow_unreserved_skill_base = self.declare_parameter('allow_unreserved_skill_base', False).value
         self._authority = AuthorityPolicy.load(
             self.declare_parameter('authority_policy_file',
                                    str(config_directory() / 'authority_policy.yaml')).value)
@@ -127,6 +135,10 @@ class TaskGateway(Node):
         self._sigma_ratio = self.declare_parameter('object_target_max_sigma_ratio', 0.5).value
         if type(self._sigma_ratio) not in (float, int) or not 0 < self._sigma_ratio <= 1:
             raise ValueError('object_target_max_sigma_ratio must be within (0, 1]')
+        self._object_target_age = self.declare_parameter('object_target_max_age_sec', 5.0).value
+        if (type(self._object_target_age) not in (float, int) or not math.isfinite(self._object_target_age)
+                or self._object_target_age <= 0):
+            raise ValueError('object_target_max_age_sec must be positive and finite')
         # The calibration MoveIt applies to the claw's limits and endpoints; empty in simulation.
         self.declare_parameter('arm_calibration_file', '')
         try:
@@ -141,12 +153,13 @@ class TaskGateway(Node):
             raise ValueError('navigation_timeout_sec must be positive and finite')
         self._journal = TaskJournal(self.get_parameter('database_path').value)
         self._waypoints = load_waypoints(self.get_parameter('nav_graph_file').value)
-        self._rmf_tasks = RmfTaskExecutor(self._journal, self._update, self._waypoints)
+        self._rmf_tasks = RmfTaskExecutor(self._journal, self._update)
         self._rmf = None
         self._skill_effects = {skill['skill_id']: skill['effects'] for skill in self._skills}
         # Dispatched tasks observed live by this process; recovered ones stay uncertain until then.
         self._live = set()
         self._resource_snapshot = None
+        self._authority_epoch = uuid.uuid4().hex
         self._pending = {}
         self._replies = SimpleQueue()
         self._queried = {}
@@ -158,7 +171,7 @@ class TaskGateway(Node):
         self._observed = {capability: set() for capability in CAPABILITIES}
         self._terminal_seen = {}
         self._navigation = NavigationPause()
-        self._children = NavigationObserver(self)
+        self._children = NavigationObserver(self, (*CHILD_ACTIONS, ARM_CONTROLLER_ACTION))
         self._pausing = {row['id'] for row in self._active()
                          if row['capability'] == 'navigate' and row['pause_requested']
                          and row['dispatched'] and not row['cancel_requested']}
@@ -171,6 +184,9 @@ class TaskGateway(Node):
         self._action_clients = {}
         self._result_clients = {}
         self._cancel_clients = {}
+        self._stop_clients = {}
+        self._arm_stop_client = self.create_client(FollowJointTrajectory.Impl.GetResultService,
+                                                   f'{ARM_CONTROLLER_ACTION}/_action/get_result')
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._events = self.create_publisher(String, '/robot/tasks/events', latched)
         self._map_publisher = self.create_publisher(String, '/robot/map_context', latched)
@@ -217,12 +233,14 @@ class TaskGateway(Node):
                                          lambda message, users=users: self._status(message, users), latched)
             (self._action_clients[capability], self._result_clients[capability],
              self._cancel_clients[capability]) = clients[name]
+            if spec.get('stop_fields'):
+                self._stop_clients[capability] = self.create_client(GetExecutionStop, stop_service(name))
         self.create_service(Trigger, '/robot/capabilities', self._capabilities)
         for name, handler in (('validate', self._api_validate), ('submit', self._api_submit),
                               ('status', self._api_status), ('events', self._api_events),
                               ('cancel', self._api_cancel), ('transfer', self._api_transfer),
                               ('compensate', self._api_compensate)):
-            self.create_service(TaskApi, TASK_API[name], self._api(handler))
+            self.create_service(TaskApi, TASK_API[name], self._api(handler, submit=name == 'submit'))
         # Holders of exclusive resources, for nodes that enforce them outside this gateway.
         self._resources = self.create_publisher(String, '/robot/resources', latched)
         self._publish_resources()
@@ -237,8 +255,7 @@ class TaskGateway(Node):
         self._resolver_setup()
         if self._base_authority == 'rmf':
             self._rmf = RmfNavigation(
-                self._resolver, self._resolver_executor,
-                self.get_parameter('nav_graph_file').value,
+                self,
                 submit_service=self.get_parameter('rmf_submit_service').value,
                 cancel_service=self.get_parameter('rmf_cancel_service').value,
                 summary_topic=self.get_parameter('rmf_summary_topic').value)
@@ -265,7 +282,7 @@ class TaskGateway(Node):
 
     def _check_navigation(self, values):
         """RMF owns the base only on its waypoint graph; a free pose is refused, never routed."""
-        if self._rmf is None:
+        if self._base_authority == 'gateway':
             if 'waypoint' in values and values['waypoint'] not in self._waypoints:
                 raise Refused('precondition_failed', f'unknown waypoint {values["waypoint"]}', field='waypoint')
             return
@@ -285,7 +302,7 @@ class TaskGateway(Node):
             if bounded in values:
                 raise Refused('precondition_failed', f'RMF owns the route; {bounded} cannot be enforced',
                               field=bounded)
-        if not self._rmf.available():
+        if self._rmf is None or not self._rmf.available():
             raise Refused('capability_unavailable', 'RMF dispatcher unavailable',
                           retryable=True, next_condition='wait_fleet')
 
@@ -329,6 +346,10 @@ class TaskGateway(Node):
         clients = ([('send', None), ('result', self._result_clients[row['capability']]),
                     ('cancel', self._cancel_clients[row['capability']])]
                    if 'action' in CAPABILITIES[row['capability']] else [])
+        if row['capability'] in self._stop_clients:
+            clients.append(('stop', self._stop_clients[row['capability']]))
+        if row['capability'] in FINAL_JOINT_GROUPS:
+            clients.append(('arm_stop', self._arm_stop_client))
         for kind, client in clients:
             key = (kind, identifier)
             future = self._pending.pop(key, None)
@@ -405,7 +426,7 @@ class TaskGateway(Node):
             raise Refused('resource_busy', 'another ROS client has an active navigation, exploration, search, skill or arm goal',
                           holders=[{'resource': 'base', 'task_id': '', 'owner': 'external ROS client'}])
         native = bool(spec.get('native'))
-        delegated = capability == 'navigate' and self._rmf is not None
+        delegated = capability == 'navigate' and self._base_authority == 'rmf'
         if not (native or delegated) and not self._action_clients[capability].server_is_ready():
             raise Refused('capability_unavailable', 'capability action server unavailable',
                           retryable=True, next_condition='wait_capability_ready')
@@ -441,7 +462,7 @@ class TaskGateway(Node):
                           if skill is None else f'{skill.skill_id} is {skill.status}, not qualified',
                           skill_id=values['skill_id'], status=skill.status if skill else None)
         for pin in ('version', 'artifact_sha256'):
-            if pin in values and values[pin] != getattr(skill, pin):
+            if values[pin] != getattr(skill, pin):
                 raise Refused('competence_insufficient', f'{skill.skill_id} is registered with {pin} '
                               f'{getattr(skill, pin)}, not {values[pin]}', skill_id=skill.skill_id,
                               version=skill.version, artifact_sha256=skill.artifact_sha256)
@@ -469,10 +490,11 @@ class TaskGateway(Node):
             self._journal.fence(compensates['task_id'], compensates['generation'], request['owner'], reconciled=True)
             self._journal.compensation_step(compensates['task_id'], capability, values)
 
-    def _api(self, handler):
+    def _api(self, handler, *, submit=False):
         """Decode and validate one task API request."""
         def call(request, response):
             response.schema = TASK_API_SCHEMA
+            task_id = None
             try:
                 if request.schema != TASK_API_SCHEMA:
                     raise Refused('schema_incompatible', f'this service requires schema {TASK_API_SCHEMA}',
@@ -482,11 +504,16 @@ class TaskGateway(Node):
                 values = json.loads(request.request_json or '{}')
                 if not isinstance(values, dict):
                     raise Refused('invalid_request', 'request must be a JSON object')
+                if submit:
+                    task_id = values.get('task_id')
                 result = handler(values)
                 response.ok, response.response_json = True, json.dumps(result, allow_nan=False, sort_keys=True)
             except Refused as error:
                 response.ok, response.error, response.detail = False, error.code, str(error)
-                response.response_json = json.dumps(error.data, allow_nan=False, sort_keys=True)
+                data = error.data
+                if isinstance(task_id, str) and TASK_ID.fullmatch(task_id) and self._row(task_id) is None:
+                    data = {**data, 'accepted': False}
+                response.response_json = json.dumps(data, allow_nan=False, sort_keys=True)
             except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as error:
                 response.ok, response.error, response.detail = False, 'invalid_request', str(error)
                 response.response_json = json.dumps(Refused('invalid_request', '').data, sort_keys=True)
@@ -646,10 +673,10 @@ class TaskGateway(Node):
         metadata = result.get('_task', {})
         state, identifier = row['state'], row['id']
         terminal = state in TERMINAL
-        if not terminal and not row['dispatched']:
-            phase = 'admitted'
-        elif state == 'unknown':
+        if state == 'unknown':
             phase = 'uncertain'
+        elif not terminal and not row['dispatched']:
+            phase = 'admitted'
         elif not terminal and row['navigation_stopped']:
             # Its native attempt already ended; the journal holds the pause, not a live executor.
             phase = 'paused'
@@ -679,6 +706,10 @@ class TaskGateway(Node):
         effects = self._effects(row['capability'], json.loads(row['parameters']))
         compensation = json.loads(row['compensation'] or 'null')
         request = metadata.get('request', {})
+        exploration = {}
+        if row['capability'] == 'explore' and row['dispatched']:
+            exploration['exploration_checkpoint_id'] = (
+                json.loads(row['parameters']).get('resume_task_id') or bytes(row['goal_id']).hex())
         return {
             'task_id': identifier, 'capability': row['capability'], 'state': state, 'detail': row['detail'],
             # The stable reason of a pause, an unconfirmed state or a terminal result; `detail` is for people.
@@ -700,6 +731,7 @@ class TaskGateway(Node):
             'parameters': metadata.get('parameters'), 'effective_parameters': metadata.get('effective_parameters'),
             'times': self._journal.times(identifier), 'cursor': self._journal.last_event(identifier),
             'journal_id': self._journal.journal_id,
+            **exploration,
             'result': {key: value for key, value in result.items() if key != '_task'}}
 
     def _publish_resources(self):
@@ -710,15 +742,32 @@ class TaskGateway(Node):
             # The label the detector asks for while this search holds the query; it restores its own on release.
             holder['query'] = [json.loads(row['parameters'])['query']]
         base = state['base']
-        if self._rmf is not None:
+        if self._base_authority == 'rmf':
             base_owner = 'rmf'
         else:
             base_owner = base['owner'] if base is not None and base.get('owner') else 'gateway'
         snapshot = {'schema': 1, 'journal_id': self._journal.journal_id, 'resources': state,
-                    'base_authority': self._base_authority, 'base_owner': base_owner}
-        if snapshot != self._resource_snapshot:
-            self._resource_snapshot = snapshot
-            self._resources.publish(String(data=json.dumps(snapshot, sort_keys=True)))
+                    'base_authority': self._base_authority, 'base_owner': base_owner,
+                    'authority_epoch': self._authority_epoch,
+                    'base_command_source': self._base_command_source(base)}
+        self._resource_snapshot = snapshot
+        self._resources.publish(String(data=json.dumps(snapshot, sort_keys=True)))
+
+    def _base_command_source(self, holder):
+        if holder is not None:
+            task = self._row(holder['task_id'])
+            if task is None or not task['dispatched'] or task['state'] not in ('starting', 'running'):
+                return 'none'
+            if task['capability'] in ('navigate', 'explore', 'search'):
+                return 'navigation'
+            return 'skill' if task['capability'] == 'skill' else 'none'
+        navigating = self._base_authority == 'rmf' or any(self._observed[name] for name in ('navigate', 'explore', 'search'))
+        skilling = bool(self._observed['skill'])
+        if self._observed['reach'] or self._observed['gripper'] or self._children.unfinished(ARM_CONTROLLER_ACTION):
+            return 'none'
+        if skilling:
+            return 'skill' if self._allow_unreserved_skill_base and not navigating else 'none'
+        return 'navigation' if navigating or self._children.busy() else 'manual'
 
     def _executor_defaults(self, message, capability, limits):
         defaults = CAPABILITIES[capability]['defaults_attr']
@@ -742,8 +791,8 @@ class TaskGateway(Node):
         properties, effects = schema['properties'], spec['effects']
         preconditions = [
             {'condition': 'capability_enabled', 'switch': spec['switch'][0], 'satisfied': bool(self._enabled[name])}]
-        if name == 'navigate' and self._rmf is not None:
-            preconditions.append({'condition': 'rmf_available', 'satisfied': self._rmf.available()})
+        if name == 'navigate' and self._base_authority == 'rmf':
+            preconditions.append({'condition': 'rmf_available', 'satisfied': self._rmf is not None and self._rmf.available()})
         elif not spec.get('native'):
             preconditions.append({'condition': 'action_server_ready', 'action': spec['action'][0],
                                   'satisfied': self._action_clients[name].server_is_ready()})
@@ -808,11 +857,10 @@ class TaskGateway(Node):
                                        'service': '/robot/perception/set_query',
                                        'type': 'lekiwi_rmf/srv/SetPerceptionQuery',
                                        'profile': '/robot/perception/profile', **query_limits(),
-                                       'description': 'Set the labels the detector localizes from the next frame. '
-                                                      'Empty labels restore the default query; expected_revision '
-                                                      'applies the change only while that revision is in force. '
-                                                      'part_of ties a label to its whole; concept_revisions add '
-                                                      'learned concepts matched by exemplar.'},
+                                       'description': 'The detector owns the query. Commissioning Set changes the '
+                                                      'baseline and can check expected_revision. Managed goals acquire '
+                                                      'and release a bounded lease by ID. The detector preserves the '
+                                                      'baseline, including part relationships and learned concepts.'},
                              # Thresholds, suppression, resolution and budget form a proposal profile per
                              # recognizer; every observation records the revision it ran under.
                              'proposal_profile': {
@@ -867,9 +915,18 @@ class TaskGateway(Node):
     def _guard_ack(self, message):
         self._ack = bytes(message.uuid), time.monotonic()
 
+    @staticmethod
+    def _navigation_backend(row):
+        backend = json.loads(row['result']).get('_task', {}).get('navigation_backend')
+        if backend == 'nav2' and row['server_id'].startswith(RMF_EXECUTOR_PREFIX):
+            return None
+        return backend
+
     def _feedback(self, message):
         row = self._journal.goal(bytes(message.goal_id.uuid))
         if row is None or row['state'] in TERMINAL:
+            return
+        if row['capability'] == 'navigate' and self._navigation_backend(row) != 'nav2':
             return
         self._live.add(row['id'])
         if row['cancel_requested'] or row['navigation_stopped']:
@@ -890,7 +947,10 @@ class TaskGateway(Node):
                 if status.status not in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_ABORTED)}
         for status in message.status_list:
             row = self._journal.goal(bytes(status.goal_info.goal_id.uuid))
-            if row is not None and row['state'] not in TERMINAL and not row['navigation_stopped']:
+            if (row is not None and row['capability'] in capabilities and row['state'] not in TERMINAL
+                    and not row['navigation_stopped']):
+                if row['capability'] == 'navigate' and self._navigation_backend(row) != 'nav2':
+                    continue
                 if status.status in (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING):
                     self._live.add(row['id'])
                 if status.status in (4, 5, 6):
@@ -949,12 +1009,24 @@ class TaskGateway(Node):
                 self._update(identifier, 'unknown', 'nonterminal ROS result', code='result_unconfirmed')
             return
         state = states[response.status]
+        if capability in FINAL_JOINT_GROUPS:
+            previous = json.loads(row['result'])
+            retained = previous.get('arm_trajectories', {})
+            children = self._arm_trajectories(retained)
+            interrupted = state == 'canceled' or result.get('moveit_error_code') in MOVEIT_EXECUTION_UNCERTAIN
+            if any(not child['stopped'] for child in children.values()) or (interrupted and not children):
+                if children != retained or previous.get('native_state') not in TERMINAL:
+                    self._update(identifier, 'unknown', 'MoveGroup ended with unconfirmed arm child motion',
+                                 {**result, 'arm_trajectories': children, 'arm_stopped': False, 'native_state': state},
+                                 'arm_stop_unconfirmed')
+                return
         missing = [field.removesuffix('_stopped') for field in spec.get('stop_fields', ())
                    if result.get(field) is not True]
         if missing:
             detail = f'{capability} returned {state}; stop unconfirmed for {", ".join(missing)}'
             if row['detail'] != detail:
-                self._update(identifier, 'unknown', detail, result, f'{missing[0]}_stop_unconfirmed')
+                self._update(identifier, 'unknown', detail, {**result, 'native_state': state},
+                             f'{missing[0]}_stop_unconfirmed')
             return
         if state == 'succeeded' and (result.get('complete') is False or result.get('error_code', 0)):
             state = 'failed'
@@ -976,6 +1048,149 @@ class TaskGateway(Node):
                              code='navigation_stopped')
             return
         self._update(identifier, state, detail, result, code)
+
+    def _lookup_stop_receipt(self, row, now):
+        identifier, capability, executor_id = row['id'], row['capability'], row['server_id']
+        client = self._stop_clients.get(capability)
+        if client is None or not executor_id or not row['dispatched']:
+            return
+        key = ('stop', identifier)
+        age = now - self._queried.get(key, 0.)
+        if key in self._pending and age >= 3.0:
+            pending = self._pending.pop(key)
+            client.remove_pending_request(pending)
+            pending.cancel()
+        if (key in self._pending or age < 1.0 or not client.service_is_ready()
+                or self._server_id(capability) != executor_id):
+            return
+        request = GetExecutionStop.Request(goal_id=list(row['goal_id']), executor_id=executor_id)
+        try:
+            future = client.call_async(request)
+        except RuntimeError as error:
+            self.get_logger().warning(f'stop receipt request unavailable: {error}', throttle_duration_sec=5)
+            return
+        self._queried[key], self._pending[key] = now, future
+        future.add_done_callback(lambda done: self._queue_reply('stop', row, done, executor_id))
+
+    def _received_stop(self, identifier, future, executor_id):
+        key = ('stop', identifier)
+        if future.cancelled() or self._pending.get(key) is not future:
+            return
+        self._pending.pop(key)
+        row = self._row(identifier)
+        capability = row['capability']
+        if (row['state'] in TERMINAL or row['server_id'] != executor_id
+                or self._server_id(capability) != executor_id):
+            return
+        try:
+            response = future.result()
+        except (RuntimeError, OSError) as error:
+            self.get_logger().warning(f'stop receipt unconfirmed: {error}', throttle_duration_sec=5)
+            return
+        proofs = {field: getattr(response, field) for field in CAPABILITIES[capability]['stop_fields']}
+        if response.finished is not True or not all(value is True for value in proofs.values()):
+            return
+        result = json.loads(row['result'])
+        result.update(proofs, stop_receipt={'goal_id': bytes(row['goal_id']).hex(), 'executor_id': executor_id},
+                      termination_confirmed=True)
+        self._finish_stop_receipt(row, result)
+
+    def _arm_trajectories(self, existing):
+        observed = self._children.unfinished(ARM_CONTROLLER_ACTION)
+        return {**{goal_id.hex(): {'executor_id': executor_id, 'stopped': False}
+                   for goal_id, executor_id in observed.items()}, **existing}
+
+    def _remember_arm_trajectories(self, row):
+        result = json.loads(row['result'])
+        existing = result.get('arm_trajectories', {})
+        known = self._arm_trajectories(existing)
+        if known != existing:
+            result['arm_trajectories'] = known
+            self._update(row['id'], row['state'], row['detail'], result, result.get('reason_code'))
+            return self._row(row['id'])
+        return row
+
+    def _lookup_arm_stop(self, row, now):
+        result = json.loads(row['result'])
+        if result.get('native_state') not in TERMINAL:
+            return
+        identifier = row['id']
+        key = ('arm_stop', identifier)
+        age = now - self._queried.get(key, 0.)
+        if key in self._pending and age >= 3.0:
+            future = self._pending.pop(key)
+            self._arm_stop_client.remove_pending_request(future)
+            future.cancel()
+        if key in self._pending or age < 1.0 or not self._arm_stop_client.service_is_ready():
+            return
+        current = server_instance(self, ARM_CONTROLLER_ACTION)
+        if not current:
+            return
+        goal_id = next((goal_id for goal_id, proof in result.get('arm_trajectories', {}).items()
+                        if not proof['stopped'] and proof['executor_id'] == current), None)
+        if goal_id is None:
+            return
+        action = FollowJointTrajectory.Impl.GetResultService
+        request = action.Request(goal_id=UUID(uuid=list(bytes.fromhex(goal_id))))
+        self._queried[key] = now
+        try:
+            future = self._arm_stop_client.call_async(request)
+        except RuntimeError as error:
+            self.get_logger().warning(f'arm stop result unavailable: {error}', throttle_duration_sec=5)
+            return
+        self._pending[key] = future
+        future.add_done_callback(lambda done: self._queue_reply('arm_stop', row, done, (goal_id, current)))
+
+    def _received_arm_stop(self, identifier, future, identity):
+        key = ('arm_stop', identifier)
+        if future.cancelled() or self._pending.get(key) is not future:
+            return
+        self._pending.pop(key)
+        row = self._row(identifier)
+        if row['state'] in TERMINAL:
+            return
+        goal_id, executor_id = identity
+        result = json.loads(row['result'])
+        children = result.get('arm_trajectories', {})
+        if (goal_id not in children or children[goal_id]['executor_id'] != executor_id
+                or server_instance(self, ARM_CONTROLLER_ACTION) != executor_id):
+            return
+        try:
+            response = future.result()
+        except (RuntimeError, OSError) as error:
+            self.get_logger().warning(f'arm stop result unconfirmed: {error}', throttle_duration_sec=5)
+            return
+        if (response.status not in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_ABORTED)
+                or response.result.error_code == STOP_UNCONFIRMED):
+            return
+        children[goal_id]['stopped'] = True
+        for observed, observed_executor in self._children.unfinished(ARM_CONTROLLER_ACTION).items():
+            children.setdefault(observed.hex(), {'executor_id': observed_executor, 'stopped': False})
+        if all(child['stopped'] for child in children.values()):
+            result.update(arm_stopped=True, termination_confirmed=True)
+            self._finish_stop_receipt(row, result)
+        else:
+            self._update(identifier, 'unknown', row['detail'], result, 'arm_stop_unconfirmed')
+
+    def _finish_stop_receipt(self, row, result):
+        identifier, capability = row['id'], row['capability']
+        # This receipt proves termination. A missing native outcome stays unknown.
+        native_state = result.pop('native_state', None)
+        if native_state not in TERMINAL:
+            result['outcome_known'] = False
+            self._update(identifier, 'failed', 'executor confirmed stop; native outcome unavailable', result,
+                         'outcome_unknown')
+            return
+        if native_state == 'succeeded' and (result.get('complete') is False or result.get('error_code', 0)):
+            native_state = 'failed'
+        if native_state == 'succeeded' and result.get('final_joints') is None and capability in FINAL_JOINT_GROUPS:
+            measured = measured_final_joints(self._measured, FINAL_JOINT_GROUPS[capability])
+            if measured is not None:
+                result.update(final_joints=measured, final_joints_source='joint_states')
+        state, code = native_state, reason_code(capability, native_state, result)
+        if row['cancel_requested'] == 2:
+            state, code = 'failed', 'budget_exhausted'
+        self._update(identifier, state, 'executor confirmed stop after its terminal result', result, code)
 
     def _delivery_failed(self, identifier, error):
         self.get_logger().error(f'task acceptance unconfirmed: {error}')
@@ -1022,6 +1237,10 @@ class TaskGateway(Node):
 
     def _dispatch(self, row, now):
         identifier, capability = row['id'], row['capability']
+        if capability == 'navigate' and self._base_authority != 'gateway':
+            self._update(identifier, 'failed', 'Nav2 submission unavailable under this base authority',
+                         code='capability_disabled')
+            return
         try:
             requested = json.loads(row['parameters'])
             if not isinstance(requested, dict):
@@ -1052,7 +1271,7 @@ class TaskGateway(Node):
             return
         declared = CAPABILITIES[capability]['schema']['properties']
         try:
-            # Admission fixes the target pose. Object evidence must still corroborate it at dispatch.
+            # Admission fixes the target pose. Derived targets must corroborate it at dispatch.
             effective = json.loads(row['result']).get('_task', {}).get('effective_parameters')
             parameters = (requested if effective is None else
                           {name: value for name, value in effective.items() if name in declared})
@@ -1070,9 +1289,9 @@ class TaskGateway(Node):
         server_id = self._server_id(capability)
         if not server_id:
             return
-        if capability == 'navigate' and 'object' in requested.get('target', {}):
+        if capability == 'navigate' and 'target' in requested:
             try:
-                self._check_object_dispatch(requested['target']['object'], effective)
+                self._check_target_dispatch(requested['target'], effective)
             except Refused as error:
                 self._update(identifier, 'failed', str(error), code=error.code)
                 return
@@ -1080,7 +1299,7 @@ class TaskGateway(Node):
             if time.time() >= requested.get('deadline_unix_sec', math.inf):
                 self._update(identifier, 'failed', 'task deadline reached before dispatch', code='budget_exhausted')
                 return
-            # Re-evaluate the native guard after waiting for the object query.
+            # Re-evaluate the native guard after waiting for the current target evidence.
             if not (self._guard[0] and now - self._guard[1] < 1.0 and self._ack[0] == row['goal_id']
                     and now - self._ack[1] < 1.0 and not self._children.busy() and not any(self._observed.values())):
                 return
@@ -1115,15 +1334,25 @@ class TaskGateway(Node):
             if kind == 'accepted':
                 self._accepted(identifier, future)
             else:
-                {'result': self._result, 'canceled': self._canceled}[kind](identifier, future, server_id)
+                {'result': self._result, 'canceled': self._canceled, 'stop': self._received_stop,
+                 'arm_stop': self._received_arm_stop}[kind](
+                    identifier, future, server_id)
         now = time.monotonic()
         for row in self._active():
             identifier, capability = row['id'], row['capability']
+            if capability in FINAL_JOINT_GROUPS and row['dispatched']:
+                row = self._remember_arm_trajectories(row)
             goal_id = UUID(uuid=list(row['goal_id']))
-            if capability == 'navigate' and self._rmf_tasks.owns(row, self._rmf is not None):
-                if self._rmf_tasks.advance(row, now, self._rmf, self._enabled[capability]):
-                    self._live.add(identifier)
-                continue
+            if capability == 'navigate':
+                backend = self._navigation_backend(row)
+                if backend == 'rmf':
+                    if self._rmf_tasks.advance(row, now, self._rmf, self._enabled[capability]):
+                        self._live.add(identifier)
+                    continue
+                if backend != 'nav2':
+                    self._update(identifier, 'unknown', 'navigation executor identity unproven; reservation retained',
+                                 code='executor_owner_unknown')
+                    continue
             if capability == 'navigate' and not row['cancel_requested']:
                 metadata = json.loads(row['result']).get('_task', {})
                 limits = metadata.get('parameters', {})
@@ -1139,6 +1368,10 @@ class TaskGateway(Node):
                     row = self._row(identifier)
             if self._reconcile(row, now):
                 continue
+            if row['state'] == 'unknown':
+                self._lookup_stop_receipt(row, now)
+                if capability in FINAL_JOINT_GROUPS:
+                    self._lookup_arm_stop(row, now)
             # Result calls wait through execution; only expire after observed termination.
             for kind in ('cancel', 'result'):
                 key = (kind, identifier)
@@ -1200,7 +1433,7 @@ class TaskGateway(Node):
         replaced = original != current
         # A composite executor can return while its child is still stopping. Neither an empty
         # action cache nor the gateway's independent base lease proves that child's termination.
-        if CAPABILITIES[capability].get('stop_fields'):
+        if capability in FINAL_JOINT_GROUPS or CAPABILITIES[capability].get('stop_fields'):
             return False
         # An original server can only deny a goal after the sender is gone. Direct navigation
         # additionally relies on its independent owner guard and a replacement Nav2 server.
@@ -1300,7 +1533,7 @@ class TaskGateway(Node):
         # A standoff pose is admitted with the explorer's own tracked clearance and the footprint Nav2 runs.
         explorer = yaml.safe_load((config_directory() / 'exploration.yaml').read_text())['robot_explorer']['ros__parameters']
         self._standoff = {name: explorer[name] for name in ('clearance_m', 'free_threshold', 'max_map_cells',
-                                                           'data_timeout_sec', 'search_max_age_sec')}
+                                                           'data_timeout_sec')}
         try:
             self._footprint, _, self._region_margin = load_navigation_footprint(
                 Path(self.get_parameter('navigation_params_file').value).expanduser())
@@ -1324,7 +1557,7 @@ class TaskGateway(Node):
                 'anchored': {'available': self._spatial.service_is_ready(), 'service': SPATIAL_SERVICE},
                 'point': {'available': point, 'map': '/map'},
                 'object': {'available': point and self._objects.service_is_ready(), 'service': OBJECTS_SERVICE,
-                           'map': '/map', 'max_sigma_ratio': self._sigma_ratio}}
+                           'map': '/map', 'max_sigma_ratio': self._sigma_ratio, 'max_age_sec': self._object_target_age}}
 
     def resolve_target(self, target):
         """The map pose a navigation target stands for now, and how it was found; one method per kind."""
@@ -1419,7 +1652,19 @@ class TaskGateway(Node):
                              'wait_object_map', 'target.object')
         now = self.get_clock().now().nanoseconds / 1e9
         return object_standoff_target(answer, identifier, standoff, self._sigma_ratio,
-                                      now, self._standoff['search_max_age_sec'])
+                                      now, self._object_target_age)
+
+    def _check_target_dispatch(self, target, effective):
+        if 'object' in target:
+            self._check_object_dispatch(target['object'], effective)
+            return
+        live = self.resolve_target(target)
+        if (effective is None or math.dist((live['x'], live['y']), (effective['x'], effective['y'])) > 1e-5
+                or abs(math.remainder(live['yaw'] - effective['yaw'], math.tau)) > 1e-5
+                or ('anchored' in target and any(live['resolved'][key] != effective['resolved'][key]
+                                                for key in ('site_ref', 'map_ref', 'revision')))):
+            raise Refused('precondition_failed', 'current map no longer corroborates the admitted navigation target',
+                          retryable=True, next_condition='refresh_reference', field='target')
 
     def _check_object_dispatch(self, target, effective):
         standoff = target.get('standoff_m', DEFAULT_STANDOFF_M)
@@ -1430,7 +1675,7 @@ class TaskGateway(Node):
             metric, latest = admitted['metric_observation'], live['metric_observation']
             valid = (all(live[key] == admitted[key] for key in ('site_ref', 'map_ref', 'revision', 'object_id'))
                      and all(metric[key] == latest[key] for key in ('model_sha256', 'profile_revision', 'camera_id'))
-                     and -0.3 <= now - metric['stamp_unix_sec'] <= self._standoff['search_max_age_sec']
+                     and -0.3 <= now - metric['stamp_unix_sec'] <= self._object_target_age
                      and live['sigma_m'] + math.dist(point, admitted['point']) <= self._sigma_ratio * standoff)
         except (KeyError, TypeError, ValueError):
             valid = False

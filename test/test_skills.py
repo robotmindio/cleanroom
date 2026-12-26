@@ -21,7 +21,7 @@ from sensor_msgs.msg import JointState
 import yaml
 
 from lekiwi_rmf.action import RunSkill
-from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
+from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS, STOP_UNCONFIRMED
 from lekiwi_rmf.skills import (
     CAMERAS, arm_targets, artifact_digest, base_targets, camera_sources, catalog, conditioning, load_registry,
     skill_parameters, verify_artifact)
@@ -259,9 +259,12 @@ def test_links_subdirectories_writable_and_malformed_checkpoints_are_refused(tmp
 
 
 def test_gateway_bounds_the_skill_request_shape_only():
-    goal = task_goal('skill', {'skill_id': 'push', 'parameters': {'force': .5}})
-    assert goal.skill_id == 'push' and json.loads(goal.parameters_json) == {'force': .5}
-    for bad in [{}, {'skill_id': 'Push'}, {'skill_id': 'push', 'parameters': []}, {'skill_id': 'push', 'x': 1}]:
+    pins = {'version': 1, 'artifact_sha256': 'a' * 64}
+    goal = task_goal('skill', {'skill_id': 'push', 'parameters': {'force': .5}, **pins})
+    assert (goal.skill_id, goal.version, goal.artifact_sha256) == ('push', 1, pins['artifact_sha256'])
+    assert json.loads(goal.parameters_json) == {'force': .5}
+    for bad in [{}, {'skill_id': 'push'}, {'skill_id': 'Push', **pins},
+                {'skill_id': 'push', 'parameters': [], **pins}, {'skill_id': 'push', 'x': 1, **pins}]:
         with pytest.raises(ValueError):
             task_goal('skill', bad)
 
@@ -296,9 +299,10 @@ class FakeArm(Node):
         self.goals, self.accept, self.hold = [], accept, threading.Event()
         # stop_delay: how long a canceled goal keeps moving; obey_cancel False: it never reports terminal.
         self.stop_delay, self.obey_cancel, self.stopped_at, self.cancels = 0., True, None, 0
+        self.host_stop_failed = False
         self.base = []
         self.base_velocity = 0.0
-        self.create_subscription(Twist, '/cmd_vel_manual',
+        self.create_subscription(Twist, '/cmd_vel_skill',
                                  lambda message: self.base.append((message.linear.x, message.linear.y,
                                                                   message.angular.z)), 10)
         self.hold.set()
@@ -311,6 +315,9 @@ class FakeArm(Node):
         while not self.hold.wait(.02):
             if handle.is_cancel_requested and self.obey_cancel:
                 self.cancels += 1
+                if self.host_stop_failed:
+                    handle.abort()
+                    return FollowJointTrajectory.Result(error_code=STOP_UNCONFIRMED)
                 time.sleep(self.stop_delay)
                 self.stopped_at = time.monotonic()
                 handle.canceled()
@@ -366,7 +373,7 @@ def ros_runner(tmp_path):
     publisher = threading.Thread(target=publish, daemon=True)
     publisher.start()
     try:
-        yield runner, arm, client, fresh
+        yield runner, arm, (client, skills), fresh
     finally:
         fresh.clear()
         arm.hold.set()
@@ -374,9 +381,13 @@ def ros_runner(tmp_path):
         release_graph(executor=executor, thread=thread, waitables=(client,), nodes=(runner, arm, peer), context=context)
 
 
-def run(client, skill_id, parameters='{}', cancel_after=None):
+def run(endpoint, skill_id, parameters='{}', cancel_after=None, *, version=None):
+    client, skills = endpoint
+    skill = skills.get(skill_id, skills['push'])
     assert client.wait_for_server(timeout_sec=5)
-    handle_future = client.send_goal_async(RunSkill.Goal(skill_id=skill_id, parameters_json=parameters))
+    handle_future = client.send_goal_async(RunSkill.Goal(skill_id=skill_id, parameters_json=parameters,
+                                                       version=skill['version'] if version is None else version,
+                                                       artifact_sha256=skill['artifact_sha256']))
     end = time.monotonic() + 5
     while not handle_future.done() and time.monotonic() < end:
         time.sleep(.02)
@@ -405,6 +416,7 @@ def test_runner_executes_rate_limited_chunks_through_the_arm_controller(ros_runn
     assert run(client, 'missing') is None
     assert run(client, 'trial') is None  # experimental needs an acquisition protocol
     assert run(client, 'push', '{"force": 9}') is None
+    assert run(client, 'push', version=2) is None
 
 
 def test_a_skill_that_commands_the_base_publishes_it_and_stops_it(ros_runner):
@@ -483,6 +495,15 @@ def test_a_cancel_the_arm_never_confirms_is_reported_as_an_unconfirmed_stop(ros_
     result = run(client, 'push', cancel_after=.2)
     assert result.outcome == 'failed' and 'did not confirm that the chunk stopped' in result.detail
     assert json.loads(result.result_json)['arm_stopped'] is False
+
+
+def test_a_driver_abort_without_host_cancellation_proof_keeps_the_arm_uncertain(ros_runner):
+    _, arm, client, _ = ros_runner
+    arm.hold.clear()
+    arm.host_stop_failed = True
+    result = run(client, 'push', cancel_after=.2)
+    assert result.outcome == 'failed' and json.loads(result.result_json)['arm_stopped'] is False
+    assert run(client, 'push') is None
 
 
 def test_a_chunk_that_overruns_is_canceled_and_its_stop_confirmed_before_failing(ros_runner, monkeypatch):

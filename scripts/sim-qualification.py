@@ -186,8 +186,9 @@ complete and attach the following to this evidence directory after reviewing
 the final revision on the qualified server:
 
 - [ ] Confirm the renderer evidence came from the service account and intended GPU.
-- [ ] With the clear simulated room, record manual-over-Nav2 mux priority and
-  zero output after the publishers stop (`/cmd_vel_muxed` and `/cmd_vel_safe`).
+- [ ] With the clear simulated room, record the mux rejecting manual input during
+  navigation and zero output after the owner grant or command expires
+  (`/cmd_vel_muxed` and `/cmd_vel_safe`).
 - [ ] Record collision-monitor active state, the `/cmd_vel_safe` publisher and
   subscriber topology, and a live delayed/noisy `/camera/depth/points` sample.
 - [ ] Launch MoveIt, place an arm-workspace obstacle, and record the fresh

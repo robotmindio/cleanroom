@@ -20,7 +20,7 @@ import numpy as np
 
 from lekiwi_rmf.coverage_search import normalize_label, pose_from_transform
 from lekiwi_rmf.object_estimates import METHODS, Wedge, estimates, triangulated
-from lekiwi_rmf.perception_query import observation_query_labels
+from lekiwi_rmf.perception_query import capture_quality_usable, observation_query_labels
 from lekiwi_rmf.spatial_anchors import SpatialError, Transform
 
 SCHEMA = 'lekiwi.object_map/1'
@@ -68,10 +68,10 @@ class Instrument:
     ``models`` maps each model SHA-256 to its proposal revision and the labels it serves.
     """
     models: dict
-    frames: dict
+    cameras: dict
 
     def admits(self, model, revision, camera):
-        return camera in self.frames and model in self.models and self.models[model][0] == revision
+        return camera in self.cameras and model in self.models and self.models[model][0] == revision
 
 
 def parse_query(text):
@@ -216,8 +216,10 @@ class ObjectMap:
         model, revision = record.get('model_sha256'), (record.get('profile') or {}).get('revision')
         camera_id = record.get('camera_id')
         if (not self.instrument.admits(model, revision, camera_id)
-                or self.instrument.frames[camera_id] != record.get('frame_id')):
+                or self.instrument.cameras[camera_id] != (record.get('frame_id'), record.get('camera_sha256'))):
             return {'skipped': 'instrument_unadmitted'}
+        if not capture_quality_usable(record):
+            return {'skipped': 'input_quality_unusable'}
         try:
             asked = observation_query_labels(record)
         except ValueError:
@@ -329,8 +331,10 @@ class ObjectMap:
         self._db.execute('INSERT OR REPLACE INTO object_support VALUES (?,?,?,?,?)',
                          (object_id, capture['id'], capture['epoch'], capture['sequence'], capture['stamp']))
         self._db.execute('''DELETE FROM object_support WHERE object_id=? AND observation_id NOT IN (
-            SELECT observation_id FROM object_support WHERE object_id=? ORDER BY stamp DESC, sequence DESC LIMIT ?)''',
-                         (object_id, object_id, self.limits.max_support))
+            SELECT observation_id FROM object_metric_evidence WHERE object_id=?
+            UNION SELECT observation_id FROM (
+                SELECT observation_id FROM object_support WHERE object_id=? ORDER BY stamp DESC, sequence DESC LIMIT ?
+            ))''', (object_id, object_id, object_id, self.limits.max_support))
 
     def _metric(self, object_id):
         return self._db.execute('SELECT * FROM object_metric_evidence WHERE object_id=?', (object_id,)).fetchone()
@@ -375,9 +379,9 @@ class ObjectMap:
             row.update(self._position(capture, point, True))
         self._db.execute('INSERT INTO objects (%s) VALUES (%s)' % (','.join(row), ','.join('?' * len(row))),
                          list(row.values()))
-        self._support(object_id, capture)
         if estimate['qualified'] and point is not None:
             self._metric_evidence(object_id, capture)
+        self._support(object_id, capture)
         self._note(object_id, sighting['label'], capture['stamp'], 'created', capture['id'],
                    {'method': estimate['method']})
         return True
@@ -434,9 +438,9 @@ class ObjectMap:
                        last_verified=max(entry['last_verified'], capture['stamp']))
         self._db.execute('UPDATE objects SET %s WHERE object_id=?' % ','.join(f'{name}=?' for name in changes),
                          [*changes.values(), entry['object_id']])
-        self._support(entry['object_id'], capture)
         if measured:
             self._metric_evidence(entry['object_id'], capture)
+        self._support(entry['object_id'], capture)
         self._note(entry['object_id'], entry['label'], capture['stamp'], event, capture['id'],
                    {'method': changes.get('method', entry['method']), 'was': entry['state']})
 

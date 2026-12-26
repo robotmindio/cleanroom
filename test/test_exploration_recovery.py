@@ -2,7 +2,6 @@
 
 import threading
 import time
-from types import SimpleNamespace
 
 from action_msgs.msg import GoalStatus
 from nav2_msgs.msg import CollisionMonitorState
@@ -11,17 +10,6 @@ from std_srvs.srv import Empty
 
 from lekiwi_rmf.action import Explore
 from test_exploration_ros import graph as graph, response, start, wait, TEST_TASK_DURATION
-
-
-def test_operator_prints_stage_changes_without_repeated_feedback(capsys):
-    from lekiwi_rmf.explore_client import ExploreClient
-
-    node = SimpleNamespace(_last_stage=None)
-    for stage in ("exploring_frontiers", "exploring_frontiers", "paused: depth blind",
-                  "paused: depth blind", "exploring_frontiers"):
-        ExploreClient._feedback(node, SimpleNamespace(feedback=SimpleNamespace(stage=stage)))
-    assert capsys.readouterr().out.splitlines() == [
-        "exploring_frontiers", "paused: depth blind", "exploring_frontiers"]
 
 
 @pytest.mark.parametrize('recovers', [False, True])
@@ -55,64 +43,6 @@ def test_resume_with_a_missing_checkpoint_is_rejected_without_navigation(graph):
     peers, explorer, client = graph
     assert not response(client.send_goal_async(Explore.Goal(resume_task_id='a' * 32))).accepted
     assert peers.nav_count == 0
-
-
-def test_operator_waits_for_recovering_startup_inputs_without_a_rejected_goal(graph):
-    from lekiwi_rmf.explore_client import ExploreClient
-
-    peers, explorer, _ = graph
-    # The simulated robot never moves, so an idle SLAM outage uses the idle window.
-    explorer.config['slam_idle_timeout_sec'] = explorer.config['slam_timeout_sec']
-    peers.publish_slam = False
-    wait(lambda: 'slam' in explorer._readiness_reason())
-    interrupted = threading.Event()
-    node = ExploreClient(context=explorer.context)
-
-    def recover():
-        time.sleep(0.5)
-        peers.publish_slam = True
-        wait(lambda: peers.nav_active)
-        interrupted.set()
-
-    worker = threading.Thread(target=recover)
-    worker.start()
-    try:
-        assert node.run(interrupted) == 130
-        assert not explorer._rejection
-        assert peers.nav_count == 1 and peers.nav_canceled == 1
-    finally:
-        peers.publish_slam = True
-        worker.join(timeout=5)
-        assert not worker.is_alive()
-        node.destroy_node()
-
-
-@pytest.mark.parametrize('success', [False, True])
-@pytest.mark.parametrize('unknown_reply', [False, True])
-def test_operator_recovers_a_lost_result_reply_from_an_idle_server(graph, monkeypatch, success, unknown_reply):
-    from lekiwi_rmf.explore_client import ExploreClient
-    from rclpy.task import Future
-
-    peers, explorer, _ = graph
-    if success:
-        peers.grid.data = [0 if 33 <= i % 80 < 47 and 33 <= i // 80 < 47 else 100
-                           for i in range(6400)]
-        wait(lambda: explorer._map[0][0, 0] == 100)
-    else:
-        explorer.config['max_duration_sec'] = 0.7
-    node = ExploreClient(context=explorer.context)
-    # Drop the first result RPC; the real server still completes and retains the result.
-    def lost_result(_goal):
-        future = Future()
-        if unknown_reply:
-            future.set_result(Explore.Impl.GetResultService.Response(status=GoalStatus.STATUS_UNKNOWN))
-        return future
-    monkeypatch.setattr(node.action, '_get_result_async', lost_result)
-    try:
-        assert node.run(threading.Event()) == (0 if success else 1)
-        assert not peers.nav_active and not explorer._busy
-    finally:
-        node.destroy_node()
 
 
 @pytest.mark.parametrize('failure', ['overlap', 'invalid_source', 'missing_status'])
@@ -250,26 +180,6 @@ def test_pause_reports_a_changed_blocking_reason(graph):
     assert response(handle.get_result_async()).status == GoalStatus.STATUS_CANCELED
 
 
-@pytest.mark.parametrize('accepted', [False, True])
-def test_operator_client_returns_failure_for_rejected_or_aborted_goals(graph, accepted, capsys):
-    from lekiwi_rmf.explore_client import ExploreClient
-
-    peers, explorer, _ = graph
-    if accepted:
-        explorer.config['max_duration_sec'] = 0.7
-    else:
-        peers.permitted = False
-        wait(lambda: not explorer._inputs['base_motion_permitted'][0])
-    node = ExploreClient(context=explorer.context)
-    try:
-        code = node.run(threading.Event())
-        assert code == (1 if accepted else 2)
-        output = capsys.readouterr().out
-        assert ('duration reached' if accepted else 'base_motion_permitted') in output
-    finally:
-        node.destroy_node()
-
-
 def test_readonly_deployment_check_requires_active_nav2_and_fresh_permission(graph):
     from lifecycle_msgs.msg import State
     from lifecycle_msgs.srv import GetState
@@ -311,44 +221,6 @@ def test_readonly_deployment_check_requires_active_nav2_and_fresh_permission(gra
         peers.destroy_publisher(driver)
         for service in services:
             peers.destroy_service(service)
-
-
-@pytest.mark.parametrize('outcome', ['success', 'cancel', 'late_acceptance'])
-def test_operator_client_success_and_interrupt_confirm_its_owned_stop(graph, outcome):
-    from lekiwi_rmf.explore_client import ExploreClient
-
-    peers, explorer, _ = graph
-    interrupted = threading.Event()
-    node = ExploreClient(context=explorer.context)
-    if outcome == 'success':
-        # No accessible observation targets: success must not race a revisit budget.
-        peers.grid.data = [0 if 33 <= i % 80 < 47 and 33 <= i // 80 < 47 else 100
-                           for i in range(6400)]
-        wait(lambda: explorer._map[0][0, 0] == 100)
-    else:
-        if outcome == 'late_acceptance':
-            def delayed(request):
-                time.sleep(0.6)
-                return explorer._accept(request)
-            explorer._action.register_goal_callback(delayed)
-        def cancel():
-            if outcome == 'cancel':
-                wait(lambda: peers.nav_active)
-            else:
-                wait(lambda: node._sent_id is not None)
-            interrupted.set()
-        worker = threading.Thread(target=cancel)
-        worker.start()
-    try:
-        assert node.run(interrupted) == (0 if outcome == 'success' else 130)
-        assert not peers.nav_active and not explorer._busy
-        if outcome == 'cancel':
-            assert peers.nav_canceled == 1
-    finally:
-        node.destroy_node()
-        if outcome != 'success':
-            worker.join(timeout=5)
-            assert not worker.is_alive()
 
 
 def test_lost_freeze_reply_is_retried_even_after_localization_is_observed(graph):

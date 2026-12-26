@@ -15,9 +15,10 @@ from test_object_estimates import CAMERA, HEIGHT, WIDTH, box, octree, voxel
 from test_spatial_anchors import NODE_CAMERA, corridor, yaw
 
 MODEL, REVISION, EPOCH = 'a' * 64, 'b' * 64, 'e' * 32
+CAMERA_SHA256 = 'c' * 64
 # The active search's criteria (config/exploration.yaml): 0.02..0.30 m band, stationary camera.
 ABSENCE = Profile(0.08, 24.0, 4.0, 0.02, 0.30, 900.0, True)
-INSTRUMENT = Instrument({MODEL: (REVISION, frozenset({'cup', 'bottle'}))}, {'front': 'front_optical'})
+INSTRUMENT = Instrument({MODEL: (REVISION, frozenset({'cup', 'bottle'}))}, {'front': ('front_optical', CAMERA_SHA256)})
 # Voxel centres in view of a camera at node 3, which sits at (3.1, 0, 0.3) looking along x.
 A, NEAR_A, B = (4.325, 0.025, 0.125), (4.325, 0.225, 0.125), (4.325, -0.575, 0.125)
 
@@ -39,7 +40,8 @@ def record(store, revision, node, targets, *, sequence, stamp, offset=Transform.
     camera = store.anchor_pose(revision, f'rtabmap:test:{node}')[0].compose(offset).compose(NODE_CAMERA)
     pose = pose_from_transform(camera.t, camera.q)
     return {'id': f'{sequence:064x}', 'sequence': sequence, 'stamp': {'sec': stamp, 'nanosec': 0},
-            'camera_id': 'front', 'frame_id': 'front_optical', 'width': WIDTH, 'height': HEIGHT,
+            'camera_id': 'front', 'frame_id': 'front_optical', 'camera_sha256': CAMERA_SHA256,
+            'width': WIDTH, 'height': HEIGHT, 'input_quality': {'flags': []},
             'model_sha256': MODEL, 'profile': {'revision': REVISION}, 'stationary': True, 'vocabulary': 'closed',
             'detections': [{'label': label, 'score': 0.9, 'bbox': box(pose, target)} for target in targets],
             'map_pose': {'site_ref': store.site_ref, 'map_ref': revision.map_ref, 'revision': revision.revision,
@@ -254,7 +256,7 @@ def test_a_measured_position_replaces_an_inference_and_is_not_diluted_by_one(sto
     assert later['metric_observation'] == {'id': measured['id'], 'stamp_unix_sec': 20,
                                            'model_sha256': MODEL, 'profile_revision': REVISION, 'camera_id': 'front'}
     assert objects.history(entry['object_id'])[-1]['event'] == 'confirmed'
-    objects.instrument = Instrument({MODEL: ('f' * 64, frozenset({'cup'}))}, INSTRUMENT.frames)
+    objects.instrument = Instrument({MODEL: ('f' * 64, frozenset({'cup'}))}, INSTRUMENT.cameras)
     assert ask(objects)['objects'][0]['qualified'] is False
     retired = {**measured, 'sequence': 4, 'stamp': {'sec': 40, 'nanosec': 0}}
     assert objects.ingest(retired, CAMERA, tree, epoch=EPOCH) == {'skipped': 'instrument_unadmitted'}

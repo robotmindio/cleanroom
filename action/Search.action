@@ -18,6 +18,7 @@ float64 minimum_blue_fraction
 float64 deadline_unix_sec
 # Empty selects the tracked instrument. Otherwise constrain the camera and exact model/profile pairs.
 string camera_id
+string camera_sha256
 string[] model_sha256s
 string[] proposal_revisions
 ---
@@ -37,6 +38,8 @@ float64 unobserved_area_m2
 uint32 viewpoints_visited
 uint32 viewpoints_unreachable
 float64 travel_m
+# True when travel was measured continuously through the confirmed stop, or no navigation was sent.
+bool travel_confirmed
 # Bounded JSON: negative evidence, unobserved space, plan revisions and perception identity.
 string report_json
 ---

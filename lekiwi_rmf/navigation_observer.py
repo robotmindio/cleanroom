@@ -22,20 +22,35 @@ def status_instance(node, name):
 
 
 class NavigationObserver:
-    def __init__(self, node):
+    def __init__(self, node, actions=CHILD_ACTIONS):
         self.node = node
         self.active = {}
+        self._unfinished = {name: {} for name in actions}
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        for name in CHILD_ACTIONS:
+        for name in actions:
             node.create_subscription(GoalStatusArray, f'{name}/_action/status',
                                      lambda msg, action=name: self._status(action, msg), latched)
 
     def _status(self, name, message):
-        self.active[name] = (status_instance(self.node, name),
+        unfinished = self._unfinished[name]
+        executor_id = status_instance(self.node, name)
+        for item in message.status_list:
+            goal_id = bytes(item.goal_info.goal_id.uuid)
+            if item.status in TERMINAL:
+                if executor_id and unfinished.get(goal_id) == executor_id:
+                    unfinished.pop(goal_id)
+            else:
+                unfinished.setdefault(goal_id, executor_id)
+        self.active[name] = (executor_id,
                              any(item.status not in TERMINAL for item in message.status_list))
 
-    def busy(self):
-        for name, (observed, active) in self.active.items():
+    def unfinished(self, action):
+        return dict(self._unfinished[action])
+
+    def busy(self, *, include_replaced=False):
+        if include_replaced and any(self._unfinished.values()):
+            return True
+        for name, (observed, active) in tuple(self.active.items()):
             publishers = self.node.get_publishers_info_by_topic(f'{name}/_action/status')
             if active and (not observed or any(bytes(item.endpoint_gid).hex() == observed for item in publishers)):
                 return True

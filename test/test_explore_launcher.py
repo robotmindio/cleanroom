@@ -36,12 +36,12 @@ def test_explore_launcher_sources_environment_and_preserves_failures(
     package = workspace / "install/site-packages/lekiwi_rmf"
     package.mkdir(parents=True)
     (package / "__init__.py").touch()
-    (package / "action.py").write_text('class Explore: pass\n')
+    (package / "srv.py").write_text('class TaskApi: pass\n')
     ros = package / "explore_client.py"
     ros.write_text(
         "#!/usr/bin/python3\n"
         "import json, os, sys\n"
-        "from lekiwi_rmf.action import Explore\n"
+        "from lekiwi_rmf.srv import TaskApi\n"
         "assert os.environ['EXPLORE_TEST_READY'] == '1'\n"
         "assert os.environ.get('LEKIWI_WS', '') == os.environ['EXPLORE_TEST_WORKSPACE']\n"
         "print(json.dumps(sys.argv[1:]))\n"
@@ -57,7 +57,7 @@ def test_explore_launcher_sources_environment_and_preserves_failures(
     elif workspace_kind in ("override", "current"):
         environment["LEKIWI_WS"] = str(workspace)
     result = subprocess.run(
-        ["bash", str(launcher)], cwd=tmp_path.parent,
+        ["bash", str(launcher), "--status", "inspection-1"], cwd=tmp_path.parent,
         env=environment,
         capture_output=True, text=True, timeout=5,
     )
@@ -66,4 +66,4 @@ def test_explore_launcher_sources_environment_and_preserves_failures(
         assert result.stdout == ""
     else:
         arguments = json.loads(result.stdout)
-        assert arguments == []
+        assert arguments == ["--status", "inspection-1"]

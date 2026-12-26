@@ -86,6 +86,12 @@ def _hex(value):
     return isinstance(value, str) and len(value) == 64 and all(char in '0123456789abcdef' for char in value)
 
 
+def capture_quality_usable(record):
+    """Only captures with an explicit, clean input-quality assessment are decision evidence."""
+    assessment = record.get('input_quality')
+    return isinstance(assessment, dict) and assessment.get('flags') == []
+
+
 def recognizer_pairs(value):
     """Validate exact model and proposal revisions at a request boundary."""
     if (not isinstance(value, list) or not 1 <= len(value) <= 17
@@ -163,15 +169,21 @@ def recorded_query(document):
     return query
 
 
-def observation_query_labels(record):
-    """Return the labels this capture can answer, or None for the model's closed catalogue."""
+def observation_query(record):
+    """Recover the exact query from an explicitly marked observation."""
     vocabulary = record.get('vocabulary')
     if vocabulary == 'closed' and 'query' not in record:
         return None
     query = record.get('query')
     if vocabulary != 'open':
         raise ValueError('invalid observation vocabulary or query')
-    return recorded_query(query).reportable
+    return recorded_query(query)
+
+
+def observation_query_labels(record):
+    """Return the labels this capture can answer, or None for the model's closed catalogue."""
+    query = observation_query(record)
+    return query.reportable if query is not None else None
 
 
 def limits():

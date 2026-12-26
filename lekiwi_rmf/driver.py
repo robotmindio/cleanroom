@@ -26,7 +26,7 @@ from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker
 
 from lekiwi_rmf.arm_trajectory import (
-    ARM_JOINTS, action_positions, joint_positions,
+    ARM_JOINTS, STOP_UNCONFIRMED, action_positions, joint_positions,
     raw_joint_positions, load_calibration,
     duration_seconds, position_tolerances, prepare_trajectory, sample_trajectory,
     stamp_nanoseconds, trajectory_rows,
@@ -402,21 +402,27 @@ class ArmTrajectoryBridge:
                     goal.finish(f"local arm upload failed: {error}", FollowJointTrajectory.Result.INVALID_GOAL)
                     node.trajectory = None
 
+        host_terminal = False
         while not goal.done.is_set():
             if goal_handle.is_cancel_requested:
                 with node.trajectory_lock:
                     if node.trajectory is goal:
                         node.trajectory = None
                     goal.finish("canceled")
-                goal_handle.canceled()
-                self._cancel_on_host(goal)
-                return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.SUCCESSFUL)
+                if self._cancel_on_host(goal):
+                    goal_handle.canceled()
+                    return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.SUCCESSFUL)
+                goal_handle.abort()
+                return FollowJointTrajectory.Result(error_code=STOP_UNCONFIRMED,
+                                                    error_string="motor host cancellation unconfirmed")
             status = node.robot.arm_trajectory_status
-            if status is not None and status["id"] == goal.host_id:
+            token = node.last_observation_token
+            if status is not None and token is not None and token[1] == goal.host_session and status["id"] == goal.host_id:
                 goal.host_elapsed = status["elapsed"]
                 if status["state"] in {"succeeded", "aborted", "canceled"}:
                     with node.trajectory_lock:
                         if node.trajectory is goal and not goal.done.is_set():
+                            host_terminal = True
                             goal.finish(
                                 "succeeded" if status["state"] == "succeeded" else status["detail"],
                                 status["code"],
@@ -436,7 +442,10 @@ class ArmTrajectoryBridge:
                     ).items()})
             goal_handle.succeed()
             return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.SUCCESSFUL)
-        self._cancel_on_host(goal)
+        if not host_terminal and not self._cancel_on_host(goal):
+            goal_handle.abort()
+            return FollowJointTrajectory.Result(error_code=STOP_UNCONFIRMED,
+                                                error_string="motor host cancellation unconfirmed")
         goal_handle.abort()
         return FollowJointTrajectory.Result(
             error_code=(
@@ -451,10 +460,12 @@ class ArmTrajectoryBridge:
             self.driver.torque.trajectory_request(
                 TorqueCommand.TRAJECTORY_CANCEL, id=goal.host_id, session=goal.host_session,
             )
+            return True
         except Exception as error:
             # The bounded Pi lease has already stopped advancement; report the
             # failed cancellation rather than assuming its retained goal is gone.
             self.driver.get_logger().error(f"Local arm cancellation was not confirmed: {error}")
+            return False
 
     def requested_tolerances(self, goal, names):
         node = self.driver

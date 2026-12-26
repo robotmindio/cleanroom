@@ -15,11 +15,13 @@ from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
 from lekiwi_rmf.coverage_search import INCAPABLE_CODES
 from lekiwi_rmf.exploration import region_in_reach, task_limits
 from lekiwi_rmf.motion_constraints import GRIPPER_GROUP, GRIPPER_JOINT, GROUP, group_states
+from lekiwi_rmf.navigation_distance import TRAVEL_STOP_RESERVE_M
 from lekiwi_rmf.navigation_pause import CODES as NAVIGATION_PAUSE_CODES
 from lekiwi_rmf.navigation_targets import DEFAULT_STANDOFF_M, MAX_STANDOFF_M, MIN_STANDOFF_M
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.perception_query import limits as query_limits, recognizer_pairs
-from lekiwi_rmf.skills import KINDS, SKILL_ID, SKILL_STOP_FIELDS, UNDECLARED_EFFECTS, skill_stop_proofs
+from lekiwi_rmf.rmf_navigation import name_for_pose
+from lekiwi_rmf.skills import KINDS, SKILL_ID, SKILL_STOP_FIELDS, SKILL_VERSION_MAX, UNDECLARED_EFFECTS, skill_stop_proofs
 from lekiwi_rmf.task_capture import CAMERAS as CAPTURE_CAMERAS
 from lekiwi_rmf.task_journal import Refused
 
@@ -41,10 +43,6 @@ SPATIAL_SERVICE = '/robot/spatial/query'
 OBJECTS_SERVICE = '/robot/objects/query'
 # The most entries one object query returns, newest sighting first.
 SEARCH_LIMITS = ('max_duration_sec', 'max_travel_m')
-# A bounded navigation is canceled this far before its travel budget, so the base stops inside
-# it: the accepted stopping distance (config/safety_acceptance.yaml, 0.45 m) rounded up. A budget
-# no larger than this could only be canceled at once, so it is refused instead.
-TRAVEL_STOP_RESERVE_M = 0.5
 TASK_PARAMETER_BYTES = 4096
 
 # Stable `reason_code` values beside the readable detail. Every capability can end with the
@@ -53,7 +51,8 @@ TERMINAL_CODES = ('succeeded', 'canceled', 'canceled_before_dispatch', 'goal_rej
                   'executor_error', 'executor_aborted', 'incomplete', 'outcome_unknown')
 PAUSE_CODES = (*NAVIGATION_PAUSE_CODES, 'awaiting_navigation_stop', 'navigation_stopped', 'executor_paused')
 STOP_UNCONFIRMED_CODES = ('arm_stop_unconfirmed', 'base_stop_unconfirmed', 'navigation_stop_unconfirmed')
-UNKNOWN_CODES = ('result_unconfirmed', 'acceptance_unconfirmed', 'pause_stop_unconfirmed', *STOP_UNCONFIRMED_CODES)
+UNKNOWN_CODES = ('result_unconfirmed', 'acceptance_unconfirmed', 'pause_stop_unconfirmed', 'executor_owner_unknown',
+                 *STOP_UNCONFIRMED_CODES)
 
 
 def check_value(spec, value, field, now=None):
@@ -159,12 +158,13 @@ def _search_goal(values):
                        minimum_score=float(values.get('minimum_score', 0.0)),
                        minimum_blue_fraction=float(values.get('minimum_blue_fraction', 0.0)),
                        deadline_unix_sec=float(values.get('deadline_unix_sec', 0.0)),
-                       camera_id=values.get('camera_id', ''), model_sha256s=[pair[0] for pair in recognizers],
+                       camera_id=values.get('camera_id', ''), camera_sha256=values.get('camera_sha256', ''),
+                       model_sha256s=[pair[0] for pair in recognizers],
                        proposal_revisions=[pair[1] for pair in recognizers])
 
 
 def _skill_goal(values):
-    return RunSkill.Goal(skill_id=values['skill_id'],
+    return RunSkill.Goal(skill_id=values['skill_id'], version=values['version'], artifact_sha256=values['artifact_sha256'],
                          parameters_json=json.dumps(values.get('parameters', {}), sort_keys=True, allow_nan=False))
 
 
@@ -228,10 +228,11 @@ def skill_result(result):
 
 
 def _navigate_effective(gateway, values):
+    if gateway._base_authority == 'rmf':
+        waypoint = values['waypoint'] if 'waypoint' in values else name_for_pose(
+            gateway._waypoints, values['x'], values['y'])
+        return {'waypoint': waypoint, 'max_duration_sec': gateway._timeout}
     if 'waypoint' in values:
-        if gateway._rmf is not None:
-            # RMF is the base owner: the waypoint name is the whole goal.
-            return {'waypoint': values['waypoint'], 'max_duration_sec': gateway._timeout}
         pose = gateway._waypoints.get(values['waypoint'])
         if pose is None:
             raise Refused('precondition_failed', f'unknown waypoint {values["waypoint"]}', field='waypoint')
@@ -388,10 +389,11 @@ CAPABILITIES = {
                         'preserves its original bounds and region.')},
     'search': {
         'action': ('/robot/search', Search), 'switch': ('allow_search', True), 'feedback': 'stage', 'frame': 'map',
-        'schema': {'together': [['camera_id', 'recognizers']], 'properties': {
+        'schema': {'together': [['camera_id', 'camera_sha256', 'recognizers']], 'properties': {
             'query': {'type': 'string', 'min_length': 1, 'max_length': 128, 'required': True},
             'deadline_unix_sec': {'type': 'number', 'unit': 's', 'exclusive_min': 0, 'max_ahead_sec': 600},
             'camera_id': {'type': 'string', 'pattern': '[A-Za-z0-9][A-Za-z0-9_-]{0,127}'},
+            'camera_sha256': {'type': 'string', 'pattern': '[0-9a-f]{64}'},
             'recognizers': {'type': 'recognizer_pairs', 'description': 'Exact model SHA-256 and proposal revision pairs.'},
             'region': _REGION,
             'max_duration_sec': {**_BUDGET, 'unit': 's'}, 'max_travel_m': {**_BUDGET, 'unit': 'm'},
@@ -434,8 +436,9 @@ CAPABILITIES = {
         # Only the shape; admission resolves the registry entry, its pins and its declared parameters.
         'schema': {'properties': {
             'skill_id': {'type': 'string', 'pattern': SKILL_ID.pattern, 'required': True},
-            'parameters': {'type': 'object', 'default': {}}, 'version': {'type': 'integer'},
-            'artifact_sha256': {'type': 'string'}}},
+            'parameters': {'type': 'object', 'default': {}},
+            'version': {'type': 'integer', 'min': 1, 'max': SKILL_VERSION_MAX, 'required': True},
+            'artifact_sha256': {'type': 'string', 'pattern': '[0-9a-f]{64}', 'required': True}}},
         'goal': _skill_goal, 'check': lambda gateway, values: gateway._check_skill(values),
         'effects': None, 'result': skill_result, 'stop_fields': SKILL_STOP_FIELDS,
         'advertise': _skill_advertisement,
@@ -452,8 +455,9 @@ CAPABILITIES = {
                 'joints': {'type': 'object', 'unit': 'rad', 'properties': {
                     name: {'type': 'number', 'unit': 'rad', 'min': JOINT_LIMITS[name][0], 'max': JOINT_LIMITS[name][1],
                            'required': True} for name in REACH_JOINTS}},
+                'deadline_unix_sec': {'type': 'number', 'unit': 's', 'exclusive_min': 0, 'max_ahead_sec': 600},
                 'named': {'type': 'string', 'enum': sorted(ARM_STATES)}},
-            'alternatives': [{'required': ['joints']}, {'required': ['named']}]},
+            'alternatives': [{'required': ['joints'], 'optional': ['deadline_unix_sec']}, {'required': ['named']}]},
         'goal': _reach_goal, 'result': reach_result,
         'effective': lambda _gateway, values: {'joints': ARM_STATES[values['named']]} if 'named' in values else None,
         'effects': {'reversibility': 'reversible',

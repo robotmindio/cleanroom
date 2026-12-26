@@ -529,7 +529,8 @@ class SearchSession:
     """One query's coverage, sightings, plan revisions and terminal report."""
 
     def __init__(self, query, perception, profile, geometry, *, started, target, region,
-                 minimum_score=0.0, minimum_blue_fraction=0.0, camera_id='', recognizers=None):
+                 minimum_score=0.0, minimum_blue_fraction=0.0, camera_id='', recognizers=None,
+                 require_location_in_region=False):
         self.label = normalize_label(query)
         self.perception = perception or {}
         self.recognizers = [{**item, 'label_supported': self.label in {normalize_label(label) for label in item['labels']}}
@@ -545,6 +546,7 @@ class SearchSession:
                                                    if item['label_supported']}, profile, grid.shape, resolution, origin,
                                       camera_id=camera_id)
         self.started, self.target, self.region = started, target, region
+        self.require_location_in_region = require_location_in_region
         self.minimum_score, self.minimum_blue_fraction = minimum_score, minimum_blue_fraction
         self.found = []
         self.prior_sightings = deque(maxlen=REPORT_ITEMS)
@@ -586,6 +588,10 @@ class SearchSession:
         matches = [d for d in self.coverage.add(capture, grid, geometry)
                    if d.score >= self.minimum_score and (self.minimum_blue_fraction == 0.0 or
                        d.blue_fraction is not None and d.blue_fraction >= self.minimum_blue_fraction)]
+        if self.require_location_in_region:
+            center, radius = self.region
+            matches = [d for d in matches if d.map_xyz is not None
+                       and math.dist(center, d.map_xyz[:2]) + d.map_uncertainty_m <= radius]
         if not matches:
             return False
         record = {'observation_id': capture.observation_id, 'camera_id': capture.camera_id, 'stamp': capture.stamp,

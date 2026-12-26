@@ -51,8 +51,8 @@ def wait(predicate, timeout=20):
     gateway_wait(predicate, timeout)
 
 
-SKILL = {'skill_id': 'insert_peg', 'parameters': {}}
 ARTIFACT = 'a' * 64
+SKILL = {'skill_id': 'insert_peg', 'parameters': {}, 'version': 2, 'artifact_sha256': ARTIFACT}
 REGISTRY = {name: {
     'version': 2, 'description': 'test double', 'status': status, 'kind': 'lerobot_policy',
     'checkpoint': f'{name}/2', 'artifact_sha256': ARTIFACT, 'action_names': ['arm_shoulder_pan'], 'cameras': [],
@@ -230,13 +230,14 @@ def test_t40_incompatible_requests_are_refused_before_dispatch(robot, capability
 
 
 @pytest.mark.parametrize('parameters,code', [
-    ({'skill_id': 'unknown_skill'}, 'competence_insufficient'),
-    ({'skill_id': 'trial'}, 'competence_insufficient'),
-    ({'skill_id': 'insert_peg', 'version': 1}, 'competence_insufficient'),
-    ({'skill_id': 'insert_peg', 'artifact_sha256': 'b' * 64}, 'competence_insufficient'),
-    ({'skill_id': 'insert_peg', 'parameters': {'depth_m': 0.5}}, 'invalid_request'),
-    ({'skill_id': 'insert_peg', 'parameters': {'speed': 1}}, 'invalid_request'),
-    ({'skill_id': 'insert_peg', 'version': '2'}, 'invalid_request'),
+    ({**SKILL, 'skill_id': 'unknown_skill'}, 'competence_insufficient'),
+    ({**SKILL, 'skill_id': 'trial'}, 'competence_insufficient'),
+    ({**SKILL, 'version': 1}, 'competence_insufficient'),
+    ({**SKILL, 'artifact_sha256': 'b' * 64}, 'competence_insufficient'),
+    ({**SKILL, 'parameters': {'depth_m': 0.5}}, 'invalid_request'),
+    ({**SKILL, 'parameters': {'speed': 1}}, 'invalid_request'),
+    ({**SKILL, 'version': '2'}, 'invalid_request'),
+    ({'skill_id': 'insert_peg'}, 'invalid_request'),
 ])
 def test_a_skill_the_runner_would_reject_is_refused_before_anything_is_held(robot, parameters, code):
     for operation in ('validate', 'submit'):
@@ -252,7 +253,9 @@ def test_a_qualified_skill_is_admitted_with_the_pins_its_plan_was_made_for(robot
     assert reply.ok and reply.data['valid'], reply.detail
     assert robot.submit('peg', 'skill', pinned).ok
     running(robot, 'peg')
-    assert json.loads(robot.peers.requests[0].parameters_json) == {'depth_m': 0.01}
+    sent = robot.peers.requests[0]
+    assert (sent.skill_id, sent.version, sent.artifact_sha256) == ('insert_peg', 2, ARTIFACT)
+    assert json.loads(sent.parameters_json) == {'depth_m': 0.01}
     assert robot.status('peg')['detail'] == 'chunk'
 
 
@@ -665,7 +668,8 @@ EXAMPLES = {
                  'region': {'x': 0, 'y': 0, 'radius_m': 1}}, {'resume_task_id': 'a' * 32}],
     'search': [{'query': 'cup', 'region': {'x': 0, 'y': 0, 'radius_m': 1}, 'max_duration_sec': 5,
                 'max_travel_m': 2, 'target_coverage': 0.5, 'minimum_score': 0.6, 'minimum_blue_fraction': 0.4,
-                'deadline_unix_sec': 60, 'camera_id': 'front', 'recognizers': [['a' * 64, 'b' * 64]]}],
+                'deadline_unix_sec': 60, 'camera_id': 'front', 'camera_sha256': 'e' * 64,
+                'recognizers': [['a' * 64, 'b' * 64]]}],
     'skill': [{'skill_id': 'insert_peg', 'parameters': {}, 'version': 2, 'artifact_sha256': ARTIFACT}],
     'reach': [{'joints': {'arm_shoulder_pan': 0.2, 'arm_shoulder_lift': 0.5, 'arm_elbow_flex': -0.4,
                           'arm_wrist_flex': 0.3, 'arm_wrist_roll': 0.0}}, {'named': 'home'}],

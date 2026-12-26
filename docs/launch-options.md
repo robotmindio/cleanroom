@@ -28,8 +28,8 @@ shared saved calibration, including negative pitch.
 | `rtabmap_database` | file path | sim: `~/.ros/lekiwi_rtabmap_sim.db`; real: `~/.ros/lekiwi_rtabmap_floor_v2.db` | RTAB-Map map database |
 | `rtabmap_wm_nodes` | integer | `300` | Nodes kept in RTAB-Map working memory before older ones move to the database |
 | `rtabmap_mapping_max_bytes`, `rtabmap_mapping_max_seconds` | integers | `17179869184`, `14400` | Mapping-session quota; reaching either switches RTAB-Map to localization |
-| `static_map` | `true`, `false` | `false` | Serve the checked-in floor plan on `/map` and move RTAB-Map's own grid to `/rtabmap/map` |
-| `map_bundle` | YAML path | `maps/bundles/cleanroom-development.yaml` | Immutable map bundle used for the map, graph and fleet config when `amcl`, `static_map` or RMF is selected |
+| `static_map` | `true`, `false` | `false` | Serve the approved bundle's occupancy map on `/map` and move RTAB-Map's own grid to `/rtabmap/map` |
+| `map_bundle` | YAML path | `maps/bundles/cleanroom-development.yaml` | Approved immutable map bundle for `amcl`, `static_map` or RMF. AMCL and RMF additionally require the site's measured `initial_pose` |
 | `publish_camera` | `true`, `false` | `true` | Enable the front-camera pipeline (local V4L2 or the remote relay) |
 | `publish_astra` | `true`, `false` | `true` | Start the Astra Pro driver on this machine in either wired profile. The split profile uses the device's `lekiwi-astra.service`. |
 | `hardware_config` | YAML path | `config/hardware.yaml` | Tracked hardware identities, including the required Astra serial when the Astra is launched |

@@ -276,7 +276,7 @@ def test_stored_observations_become_object_entries_and_the_robot_pose_is_answere
             {'role': 'primary', 'model_sha256': MODEL_SHA256, 'model_name': 'yolox', 'open_vocabulary': False,
              'labels': ['cup'], 'profile': {'revision': 'b' * 64}}]})))
         assert call(object_query, {})[1]['objects'] == []
-        image, found = capture(count=1)
+        image, found = capture(count=1, textured=True)
         image.header.frame_id = binding['optical_frame']
         image.header.stamp = peer.get_clock().now().to_msg()
         found.header = image.header

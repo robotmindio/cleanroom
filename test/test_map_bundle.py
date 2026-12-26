@@ -104,6 +104,19 @@ def test_valid_approved_bundle_resolves_immutable_artifacts(tmp_path):
     assert result.navigation_graph == tmp_path / "graph.yaml"
 
 
+def test_amcl_pose_is_bound_to_free_space_in_its_bundle(tmp_path):
+    bundle = _bundle(tmp_path)
+    manifest = yaml.safe_load(bundle.read_text())
+    manifest['initial_pose'] = {'x': 0.0, 'y': 0.0, 'yaw': 0.0, 'position_variance_m2': 0.25,
+                                'yaw_variance_rad2': 0.07}
+    bundle.write_text(yaml.safe_dump(manifest))
+    assert validate_map_bundle(bundle).initial_pose.x == 0.0
+    manifest['initial_pose']['x'] = 1000.0
+    bundle.write_text(yaml.safe_dump(manifest))
+    with pytest.raises(MapBundleError, match='AMCL initial pose'):
+        validate_map_bundle(bundle)
+
+
 def test_checksum_mismatch_is_rejected(tmp_path):
     bundle = _bundle(tmp_path)
     (tmp_path / "graph.yaml").write_text("changed", encoding="utf-8")

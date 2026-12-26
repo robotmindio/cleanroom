@@ -230,6 +230,7 @@ def promote(args):
     os.replace(staged, args.registry)
     first = reports[0][1]
     return {'skill_id': args.skill_id, 'version': entry['version'], 'status': 'qualified',
+            'artifact_sha256': skill.artifact_sha256,
             'suites': [suite['name'] for suite in updated], 'success_rate': first.get('success_rate'),
             'wilson_interval': first.get('wilson_interval')}
 

@@ -33,7 +33,8 @@ def main(argv=None):
     parser.add_argument('--quick', action='store_true', help='check the installed layout and cursors without scanning records')
     parser.add_argument('--present', action='store_true', help='check installed stores before starting their owners')
     parser.add_argument('--revision', help='selected source revision associated with an opening backup')
-    parser.add_argument('--release', help='restore the layout from this exact backup release for paired rollback')
+    parser.add_argument('--release', help='restore the layout from this exact backup revision for paired rollback')
+    parser.add_argument('--sealed-release', type=Path, help='sealed compute release that will open the rollback data')
     args = parser.parse_args(argv)
     if (args.path is None) == (args.command in ('backup', 'restore')):
         parser.error(f'{args.command} {"needs" if args.path is None else "takes no"} path')
@@ -44,8 +45,10 @@ def main(argv=None):
     if args.revision and (args.command != 'backup' or len(args.revision) != 40
                           or any(c not in '0123456789abcdef' for c in args.revision)):
         parser.error('--revision requires backup and a full 40-character Git SHA')
-    if args.release and args.command != 'restore':
-        parser.error('--release applies only to restore')
+    if (args.release or args.sealed_release) and args.command != 'restore':
+        parser.error('--release and --sealed-release apply only to restore')
+    if bool(args.release) != bool(args.sealed_release):
+        parser.error('paired rollback needs both --release and --sealed-release')
     failed = False
     try:
         if args.command == 'audit':
@@ -54,7 +57,7 @@ def main(argv=None):
         elif args.command == 'backup':
             result = backup(args.home, args.path, domain=args.domain, sim=args.sim, revision=args.revision)
         elif args.command == 'restore':
-            result = restore(args.path, args.home, release=args.release)
+            result = restore(args.path, args.home, release=args.release, release_path=args.sealed_release)
             failed = not result['verification']['healthy']
         elif args.command == 'recover':
             result = recover(args.home)

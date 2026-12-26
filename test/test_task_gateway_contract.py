@@ -115,10 +115,10 @@ def test_rmf_submits_a_station_task_and_follows_its_summary():
     cancel_response = CancelTask.Response(success=True, message='canceled')
     clients = {SubmitTask: Client(SubmitTask, submit_response), CancelTask: Client(CancelTask, cancel_response)}
     node = FakeNode(clients)
-    rmf = RmfNavigation(node, None, CONFIG.parent / 'maps' / 'nav_graph.yaml')
+    rmf = RmfNavigation(node)
 
-    ok, task_id, _detail = rmf.submit('workcell', 'openfactory/graphene')
-    assert (ok, task_id) == (True, 'rmf-1')
+    reply = rmf.submit('workcell', 'openfactory/graphene').result()
+    assert (reply.success, reply.task_id) == (True, 'rmf-1')
     request = clients[SubmitTask].requests[0]
     assert request.requester == 'openfactory/graphene'
     assert request.description.task_type.type == TaskType.TYPE_STATION
@@ -126,11 +126,18 @@ def test_rmf_submits_a_station_task_and_follows_its_summary():
 
     assert rmf.state('rmf-1') is None
     summary = TaskSummary()
-    summary.task_profile.task_id = 'rmf-1'
+    summary.task_id = 'rmf-1'
     summary.state = TaskSummary.STATE_COMPLETED
     node.subscription(summary)
+    assert rmf.state('rmf-1') is None
+    summary.task_profile.task_id = 'rmf-1'
+    summary.task_id = 'other-task'
+    node.subscription(summary)
+    assert rmf.state('rmf-1') is None
+    summary.task_id = ''
+    node.subscription(summary)
     assert rmf.state('rmf-1') == 'succeeded'
-    assert rmf.cancel('rmf-1', 'operator/alice') is True
+    assert rmf.cancel('rmf-1', 'operator/alice').result().success is True
     assert clients[CancelTask].requests[0].task_id == 'rmf-1'
 
 

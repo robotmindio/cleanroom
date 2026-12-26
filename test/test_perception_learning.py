@@ -272,6 +272,8 @@ def test_a_stored_capture_replays_byte_exact_and_another_operating_point_is_a_ne
     assert replay(record, artifact, recognizer)['reproduced'] is False
     with pytest.raises(ValueError, match='byte-exact'):
         replay(record, artifact + b'\0', recognizer)
+    with pytest.raises(ValueError, match='vocabulary'):
+        replay({**record, 'vocabulary': None}, artifact, recognizer)
     assert replay({**record, 'evidence': {**record['evidence'], 'model_input': False}}, artifact, recognizer)['reproduced'] is None
 
 

@@ -38,6 +38,12 @@ summary arrives. The journal keeps the fleet task ID for restart reconciliation.
 A lost submission reply leaves execution uncertain, holds the resources, and
 does not trigger a second submission.
 
+Admission records the navigation backend and resolves an RMF goal to a station
+name. Journal recovery routes through that recorded owner. An unresolved row
+with a missing backend, a conflicting executor identity, or an unproven RMF
+receipt keeps its reservation. Resolve outstanding tasks on their original
+release and with their original owner before switching executors.
+
 `explore` accepts `revisit_known`, `max_duration_sec`, `max_radius_m`, an
 optional map-frame `region` `{x, y, radius_m}` and `resume_task_id`; the Explorer
 enforces its tracked bounds, quotas and recovery policy. Without a region it maps
@@ -55,8 +61,9 @@ can be asked for, or a label of a closed recognizer's catalogue), an optional
 map-frame `region` `{x, y, radius_m}`, and `max_duration_sec`, `max_travel_m` and
 `target_coverage`; see [active search](active-search.md). Optional `minimum_score` and
 `minimum_blue_fraction` set the candidate thresholds. A zero threshold imposes no
-restriction on that attribute. `camera_id` and `recognizers` are supplied together
-to use a specific camera and exact `[model_sha256, profile_revision]` pairs.
+restriction on that attribute. `camera_id`, `camera_sha256` and `recognizers` are
+supplied together to select the exact camera binding and
+`[model_sha256, profile_revision]` pairs.
 `deadline_unix_sec` caps the full task, including queueing and recoverable pauses.
 The task reserves the perception query. The detector asks for exactly its label while
 it runs, and the query that was in force is back when the task is terminal,
@@ -279,15 +286,16 @@ events. A state without one clears it. The manifest lists them under
 | --- | --- |
 | `terminal` | `succeeded`, `canceled`, `canceled_before_dispatch`, `goal_rejected`, `capability_disabled`, `executor_error` (a nonzero native error code), `executor_aborted`, `incomplete`, `outcome_unknown` (termination proven, outcome not), `budget_exhausted` (navigation deadline, active time or travel bound), and a search's own `found`, `coverage_reached`, `inaccessible`, `budget_exhausted`, `incapable`, `unmapped`, and the causes that narrow `incapable`: `closed_vocabulary`, `query_unconfirmed` (the result keeps `outcome: incapable` and states the `cause`) |
 | `paused` | `collision_stop`, `collision_settling`, `base_motion_denied`, `safety_input_stale`, `safety_inputs_unavailable`, `awaiting_navigation_stop`, `navigation_stopped`, `executor_paused` (an exploration or search pausing itself) |
-| `unknown` | `result_unconfirmed`, `acceptance_unconfirmed`, `arm_stop_unconfirmed`, `base_stop_unconfirmed`, `navigation_stop_unconfirmed`, `pause_stop_unconfirmed` |
+| `unknown` | `result_unconfirmed`, `acceptance_unconfirmed`, `arm_stop_unconfirmed`, `base_stop_unconfirmed`, `navigation_stop_unconfirmed`, `pause_stop_unconfirmed`, `executor_owner_unknown` |
 
-`skill` takes `skill_id`, an optional `parameters` object and optional `version`
-and `artifact_sha256` pins. `validate` and `submit` resolve the registry entry
+`skill` requires `skill_id`, `version` and `artifact_sha256`. Its `parameters`
+object is optional. `validate` and `submit` resolve the registry entry
 before anything is held: an unregistered or experimental skill, or a pin that
 differs from the registered entry, is refused with `competence_insufficient`
 (the reply carries the registered `version` and `artifact_sha256` for a pin
 mismatch); parameters outside the entry's declared names, types and ranges are
-`invalid_request`. The gateway and the skill runner read the same registry:
+`invalid_request`. The gateway passes the pins to the runner, which checks its
+installed registry before accepting or executing the goal. Both read the same registry:
 `config/robot_skills.yaml`, or the `registry_file` parameter when both nodes set
 it. Experimental skills run only through the acquisition protocol, which calls
 the runner directly.
@@ -359,6 +367,11 @@ odometry after its velocity stream ends. Each stop proof must be explicitly
 true. A missing or false proof leaves the task `unknown` with `stop: uncertain`
 and keeps its resources, including when the action has reported a terminal
 status. A server restart or an empty action result cannot clear that uncertainty.
+
+Managed Explorer tasks report `exploration_checkpoint_id` after dispatch.
+The [operator CLI](exploration.md) uses that ID for explicit continuation after
+the previous task's stop is confirmed. The executor validates the checkpoint's
+map, boot, bounds and remaining duration.
 
 Events are journaled in the same transaction as the change they describe:
 admission, dispatch, state changes (with released resources), cancel requests,

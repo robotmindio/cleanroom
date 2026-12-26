@@ -18,6 +18,7 @@ from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
 from lekiwi_rmf.object_cameras import config_directory
 
 SKILL_ID = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
+SKILL_VERSION_MAX = 2**64 - 1
 KINDS = ('lerobot_policy',)
 STATUSES = ('experimental', 'qualified')
 BASE_COMMANDS = ('base_x_vel', 'base_y_vel', 'base_yaw_rate')
@@ -104,7 +105,8 @@ class Skill:
         return [name for name, held in used.items() if held]
 
     def catalog(self):
-        return {'skill_id': self.skill_id, 'version': self.version, 'status': self.status, 'kind': self.kind,
+        return {'skill_id': self.skill_id, 'version': self.version, 'artifact_sha256': self.artifact_sha256,
+                'status': self.status, 'kind': self.kind,
                 'description': self.description, 'parameters': self.parameters,
                 'max_duration_sec': self.max_duration_sec, 'effects': self.effects,
                 'resources': self.resources(), 'cameras': list(self.cameras)}
@@ -128,8 +130,8 @@ def _skill(skill_id, value, artifacts):
             or effects['reversibility'] not in REVERSIBILITY or not isinstance(effects['compensation'], str)
             or not 1 <= len(effects['compensation']) <= 500):
         raise ValueError(f'{skill_id}: effects needs reversibility {REVERSIBILITY} and a compensation description')
-    if type(value['version']) is not int or value['version'] < 1:
-        raise ValueError(f'{skill_id}: version must be a positive integer')
+    if type(value['version']) is not int or not 1 <= value['version'] <= SKILL_VERSION_MAX:
+        raise ValueError(f'{skill_id}: version must be a positive uint64')
     if value['status'] not in STATUSES or value['kind'] not in KINDS:
         raise ValueError(f'{skill_id}: status must be {STATUSES} and kind {KINDS}')
     if not isinstance(value['description'], str) or not 1 <= len(value['description']) <= 500:

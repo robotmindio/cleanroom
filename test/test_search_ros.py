@@ -154,6 +154,7 @@ class Perception(Node):
                 **({'vocabulary': 'open', 'query': make_query(query).document()} if query is not None
                    else {'vocabulary': 'closed'}),
                 'schema': 1, 'id': identity, 'sequence': sequence, 'camera_id': 'front',
+                'camera_sha256': camera_bindings(['front'])['front']['sha256'], 'input_quality': {'flags': []},
                 'frame_id': 'front_camera_optical_frame', 'stamp': {'sec': stamp.sec, 'nanosec': stamp.nanosec},
                 'model_sha256': self.model, 'profile': {'revision': PROFILE_REVISION},
                 'detections': detections, 'grounding': 'image_only',

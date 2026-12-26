@@ -301,6 +301,12 @@ After qualification, the deployer checks for client tasks that are still queued
 or executing. Settle those tasks through the running gateway before deployment. The deployer confirms
 torque-off and stops the compute stack before preparing any old data formats. It
 prints the opening backup directory and the release SHA that owns its layout.
+The activation record at `~/.ros/lekiwi/deployment-activation.json` records both
+opening pointers, the target, the data backup, and the last durable checkpoint.
+Older attempts are retained under `deployment-history`. When the opening
+launch supplies its active graph path, the archive includes a stopped RTAB-Map
+snapshot. For a release that predates the launch record, capture the graph
+separately before a format change.
 Once both stacks are stopped, it atomically selects each host's `current` symlink.
 Services use `current/source`
 and `current/install`; the initial migration needs administrator authentication
@@ -313,6 +319,9 @@ and observation services using their native query interfaces. The resolved launc
 supplies these requirements and the exploration setting, including any effective
 systemd drop-in arguments. It retains the existing verified-deployment re-arm unless
 `LEKIWI_DISARM_ON_FAILURE=true`, which keeps the robot disarmed for an operator.
+The managed compute unit must report effective `KillMode=mixed`. For an older
+installed unit the deployer signals the launcher once before stopping it, so
+RTAB-Map can complete its save before the new unit is installed.
 
 When the target release, service configuration, deployed revision markers, and
 running services already match, deployment exits without stopping the robot.
@@ -343,9 +352,12 @@ host records the last verified deployment. Inspect service logs and those marker
 before recovery. If a data restore was interrupted, use `scripts/robot-data.py recover`
 under the stopped-stack procedure before selecting a release. If returning to a
 release with the earlier data layout, use its associated opening backup and run
-`scripts/robot-data.py restore <opening-backup> --release <previous-release-sha>`.
-Use the new release's data tool for this offline step. Changes after the opening
-snapshot remain in the preserved pre-restore files. With both stacks stopped
+`scripts/robot-data.py restore <opening-backup> --release <previous-release-sha> --sealed-release <compute-release>`.
+Use the new release's data tool for this offline step. It verifies the old
+compute release and opens disposable copies with its owning readers before
+changing the data. Changes after the opening snapshot remain in the preserved
+pre-restore files. Inspect the activation record before starting either stack
+after an interrupted pair selection. With both stacks stopped
 and the arm supported, select the matching sealed compute and device releases
 and restore their tracked service settings with the service installers. Run the
 deployment checks and verify re-arm under the selected release. A deployment retry
@@ -380,9 +392,11 @@ scripts/teleop.sh
 ```
 
 Keys go to the terminal running it, and only while that terminal has focus.
-Teleoperation publishes `/cmd_vel_manual`; Nav2 publishes `/cmd_vel_smoothed`.
-The mux arbitrates them before collision monitoring, but drive or send goals,
-not both at once.
+Teleoperation publishes `/cmd_vel_manual`. Nav2 and skills use
+`/cmd_vel_smoothed` and `/cmd_vel_skill`. The mux forwards only the source the
+gateway grants before collision monitoring. Stop or cancel a managed task and
+wait for its confirmed stop before taking manual control. Press space once
+when manual control returns so an earlier command cannot resume driving.
 
 Arrows drive: up and down for forward and back, left and right to strafe, `1` and `2`
 to turn, space to stop, `9` and `0` for slower and faster. Those keys send the same
@@ -605,7 +619,11 @@ scripts/workstation-up.sh localization:=visual_slam slam_mode:=localization \
   rtabmap_database:=$HOME/.ros/lekiwi_cleanroom.db
 ```
 
-Then dispatch Nav2 goals. RMF tasks additionally need `localization:=amcl` and an approved map bundle (see [Immutable map bundles](../README.md#immutable-map-bundles)).
+Then dispatch Nav2 goals. RMF tasks additionally need `localization:=amcl` and an
+approved map bundle with a measured `initial_pose`. It names `x`, `y`, `yaw`,
+`position_variance_m2` and `yaw_variance_rad2`. Position the robot at that site
+pose before starting AMCL. The bundle validator checks footprint clearance at
+the pose. [Immutable map bundles](../README.md#immutable-map-bundles)
 
 
 RViz camera teardown uses `lekiwi_rmf/Image` for the three tracked image panels.

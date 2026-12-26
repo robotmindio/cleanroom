@@ -19,6 +19,15 @@ class MapBundleError(ValueError):
 
 
 @dataclass(frozen=True)
+class InitialPose:
+    x: float
+    y: float
+    yaw: float
+    position_variance_m2: float
+    yaw_variance_rad2: float
+
+
+@dataclass(frozen=True)
 class ValidatedMapBundle:
     map_id: str
     occupancy_yaml: Path
@@ -26,6 +35,7 @@ class ValidatedMapBundle:
     navigation_graph: Path
     fleet_config: Path
     footprint_radius: float
+    initial_pose: InitialPose | None = None
 
 
 @dataclass(frozen=True)
@@ -508,6 +518,19 @@ def validate_map_bundle(path: str | Path, require_approved: bool = True) -> Vali
     _validate_fleet_footprint(fleet, radius, footprint_tolerance)
     graph_points = _validate_graph(_load_yaml(navigation_graph))
     grid = _occupancy_map(occupancy, occupancy_image)
+    initial_pose = None
+    if 'initial_pose' in manifest:
+        raw_pose = manifest['initial_pose']
+        fields = ('x', 'y', 'yaw', 'position_variance_m2', 'yaw_variance_rad2')
+        if not isinstance(raw_pose, dict) or set(raw_pose) != set(fields) or any(
+            type(raw_pose[name]) not in (int, float) for name in fields
+        ):
+            raise MapBundleError('initial_pose requires x, y, yaw, position_variance_m2 and yaw_variance_rad2')
+        initial_pose = InitialPose(*(_finite_float(raw_pose[name], f'initial_pose.{name}', positive=index >= 3)
+                                     for index, name in enumerate(fields)))
+        if abs(initial_pose.yaw) > math.pi:
+            raise MapBundleError('initial_pose.yaw must be in [-pi, pi] radians')
+        _check_disk_free(grid, initial_pose.x, initial_pose.y, radius, 'AMCL initial pose')
     for level, points in graph_points.items():
         for index, point in enumerate(points):
             _check_disk_free(grid, *point, radius, f"vertex {index} on {level}")
@@ -551,4 +574,5 @@ def validate_map_bundle(path: str | Path, require_approved: bool = True) -> Vali
         navigation_graph=navigation_graph,
         fleet_config=fleet_config,
         footprint_radius=radius,
+        initial_pose=initial_pose,
     )

@@ -239,7 +239,7 @@ def _stack(context):
         *([ExecuteProcess(
             cmd=[
                 "ros2", "topic", "pub", "--once", "/initialpose", "geometry_msgs/msg/PoseWithCovarianceStamped",
-                "{header: {frame_id: map}, pose: {pose: {position: {x: -4.0, y: -2.5}, orientation: {w: 1.0}}, covariance: [0.25, 0, 0, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.07]}}",
+                LaunchConfiguration('selected_initial_pose'),
             ],
         )] if topology.amcl else []),
         *_include(nav2_launch("navigation_launch.py"), params_file=params_file, use_sim_time=use_sim_time,
@@ -377,6 +377,7 @@ def _stack(context):
                         {"use_sim_time": sim,
                          # RMF owns base motion when it runs; TaskApi delegates navigate to it.
                          "base_authority": "rmf" if topology.start_rmf else "gateway",
+                         "allow_unreserved_skill_base": flag("skill_acquisition"),
                          # The footprint Nav2 runs and the claw calibration MoveIt applies (none in simulation).
                          "navigation_params_file": params_file,
                          "arm_calibration_file": "" if sim else arm_calibration_file,
@@ -482,7 +483,11 @@ def _stack(context):
                 output="screen",
             ),
         ])
-    admit_managed_bringup(topology, observations=observations)
+    admit_managed_bringup(
+        topology, observations=observations,
+        rtabmap_database=LaunchConfiguration('rtabmap_database').perform(context),
+        map_bundle=LaunchConfiguration('map_bundle').perform(context) if topology.static_map or topology.amcl else '',
+    )
     return actions
 
 

@@ -178,7 +178,8 @@ class SpatialMemory(Node):
         self._objects.instrument = Instrument({
             item['model_sha256']: (item['profile']['revision'],
                                    frozenset(normalize_label(label) for label in item['labels']))
-            for item in profile['recognizers']}, {name: binding['optical_frame'] for name, binding in bindings.items()})
+            for item in profile['recognizers']},
+            {name: (binding['optical_frame'], binding['sha256']) for name, binding in bindings.items()})
         for name, binding in bindings.items():
             if name not in self._bindings:
                 self.create_subscription(CameraInfo, binding['camera_info_topic'],
@@ -248,7 +249,7 @@ class SpatialMemory(Node):
         try:
             response = future.result()
             if not response.success:
-                if 'epoch changed' in response.detail:
+                if response.error == 'epoch_changed':
                     self._cursor = None  # A new observation store is read from its start.
                 raise ValueError(response.detail)
             result = json.loads(response.response_json)
@@ -395,7 +396,7 @@ class SpatialMemory(Node):
                 revision = (self._store.revision(value['revision']) if 'revision' in value
                             else self._store.latest())
                 if revision is None:
-                    raise ValueError('revision unknown or pruned')
+                    raise SpatialError('revision_unknown', 'revision unknown or pruned')
                 anchors, truncated = self._store.anchors(revision, after=value.get('after_anchor', ''),
                                                          limit=value.get('limit', 1000))
                 result = {**revision.to_dict(), 'anchors': anchors, 'truncated': truncated,
@@ -408,6 +409,8 @@ class SpatialMemory(Node):
                     item['map_pose'], item.get('points', []), value.get('target')))}
             response.response_json = json.dumps(result, allow_nan=False)
             response.success = True
+        except SpatialError as error:
+            response.error, response.detail = error.code, str(error)
         except (ValueError, TypeError, sqlite3.Error) as error:
             response.detail = str(error)
         return response

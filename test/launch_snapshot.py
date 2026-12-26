@@ -302,6 +302,8 @@ def _patched_environment(tmp: Path, serial_devices, map_bundle_approved: bool):
             occupancy_yaml=share / "maps" / "cleanroom.yaml",
             navigation_graph=share / "maps" / "nav_graph.yaml",
             fleet_config=share / "config" / "fleet_config.yaml",
+            initial_pose=types.SimpleNamespace(x=0.25, y=-0.5, yaw=0.0, position_variance_m2=0.25,
+                                               yaw_variance_rad2=0.07),
         )
 
     environment = {"HOME": str(home),

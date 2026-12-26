@@ -205,7 +205,8 @@ def test_reach_and_the_motion_solver_are_advertised(reach):
 
 
 @pytest.mark.parametrize('code,state', [(MoveItErrorCodes.SUCCESS, 'succeeded'),
-                                        (MoveItErrorCodes.PLANNING_FAILED, 'failed')])
+                                        (MoveItErrorCodes.PLANNING_FAILED, 'failed'),
+                                        (MoveItErrorCodes.CONTROL_FAILED, 'unknown')])
 def test_reach_terminal_state_is_moveits_error_code(reach, code, state):
     fake, api, _ = reach
     fake.code = code
@@ -215,10 +216,12 @@ def test_reach_terminal_state_is_moveits_error_code(reach, code, state):
     assert view['admitted'] and view['task']['resources'] == ['arm', 'base']
 
     def terminal():
-        return api('status', {'task_id': f'reach-{code}'})[2]['task']['state'] in ('succeeded', 'failed')
+        return api('status', {'task_id': f'reach-{code}'})[2]['task']['state'] == state
     wait(terminal)
     view = api('status', {'task_id': f'reach-{code}'})[2]['task']
     assert view['state'] == state
+    if state == 'unknown':
+        assert view['holding_resources'] and view['reason_code'] == 'arm_stop_unconfirmed'
     assert len(fake.goals) == 1
 
 

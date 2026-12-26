@@ -74,9 +74,11 @@ ros_setup() {
   pid=$(systemctl show -P MainPID lekiwi-stack.service)
   [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/environ ]] || die "cannot read the running compute launcher environment"
   ROS_DOMAIN_ID=0
+  opening_launch_contract=""
   while IFS= read -r -d '' item; do
     case $item in
       ROS_DOMAIN_ID=*) ROS_DOMAIN_ID=${item#*=} ;;
+      LEKIWI_DEPLOYMENT_CONTRACT=*) opening_launch_contract=${item#*=} ;;
     esac
   done < "/proc/$pid/environ"
   ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
@@ -84,6 +86,7 @@ ros_setup() {
     die "invalid launched ROS domain"
   fi
   export ROS_DOMAIN_ID
+  opening_launcher_pid=$pid
   export LEKIWI_WS=$workspace
   [[ ! -L $workspace/current ]] || export LEKIWI_WS=$workspace/current
   set +u
@@ -135,7 +138,7 @@ staged_robot_data() {
   /usr/bin/python3 "$compute_release/source/scripts/robot-data.py" "$@" --domain "$ROS_DOMAIN_ID"
 }
 prepare_robot_data() { # After the compute unit and all its database owners have stopped.
-  local original selected backup_dir
+  local original selected backup_dir graph
   staged_robot_data require-settled || die "the stopped task journal retains active native execution"
   if staged_robot_data verify --present >/dev/null; then
     return 0
@@ -149,6 +152,12 @@ prepare_robot_data() { # After the compute unit and all its database owners have
   backup_dir="$logs/data-backups/$original--to--$target-$(date -u +%Y%m%dT%H%M%S%NZ)"
   install -d -m 0700 "$logs/data-backups"
   staged_robot_data backup "$backup_dir" --revision "$original" || die "could not snapshot the opening data"
+  graph=$(activation mapping rtabmap_database)
+  if [[ -n $graph ]]; then
+    /usr/bin/python3 "$project_root/scripts/rtabmap-db-maintenance.py" --backup "$graph" "$backup_dir/rtabmap" || \
+      die "could not snapshot the opening RTAB-Map graph"
+  fi
+  activation checkpoint "$target" backed_up --backup "$backup_dir"
   log "Opening data for $original retained at $backup_dir before preparing $target"
   staged_robot_data restore "$backup_dir" || die "could not prepare the stopped robot data for $target"
   staged_robot_data verify --present || die "prepared robot data did not verify"
@@ -196,6 +205,7 @@ refresh_compute_service() {
 }
 compute_configuration_current() {
   [[ $(systemctl show -P NeedDaemonReload lekiwi-stack.service) == no ]] &&
+    [[ $(systemctl show -P KillMode lekiwi-stack.service) == mixed ]] &&
     grep -Fq "remote_ip:=$device_address" /etc/default/lekiwi-stack &&
     grep -Fq 'profile:=split' /etc/default/lekiwi-stack &&
     [[ $(cat "$service_marker" 2>/dev/null || true) == "$expected_service_fingerprint" &&
@@ -264,6 +274,22 @@ done
 expected_service_fingerprint=$(service_fingerprint compute) || die "cannot calculate service configuration fingerprint"
 service_marker=$logs/service-fingerprint-compute
 remote_service_marker=$remote_home/.ros/lekiwi/service-fingerprint-device
+activation_record=$logs/deployment-activation.json
+activation() {
+  /usr/bin/python3 "$project_root/scripts/deployment-activation.py" "$activation_record" "$@"
+}
+opening_compute=$(readlink -f "$compute_current" 2>/dev/null || true)
+opening_device=$("${ssh_command[@]}" "readlink -f '$device_current' 2>/dev/null || true")
+[[ -L $compute_current ]] || opening_compute=""
+[[ $opening_device != "$device_current" ]] || opening_device=""
+guard_activation() {
+  local arguments=()
+  if /usr/bin/systemctl is-active --quiet lekiwi-stack.service && remote_unit_active_all "${device_units[@]}"; then
+    arguments+=(--running)
+  fi
+  activation guard "$target" "$opening_compute" "$opening_device" "${arguments[@]}"
+}
+guard_activation
 # A stale compute configuration is reinstalled only after the robot is disarmed and
 # its stack stopped (below). Check sudo access before changing the robot state.
 refresh_compute=false
@@ -362,10 +388,17 @@ verify_release() {
     /usr/bin/python3 "$compute_release/source/scripts/check-release.py" verify "$compute_release" "$target" compute &&
     "${ssh_command[@]}" /usr/bin/python3 "$device_release/source/scripts/check-release.py" verify "$device_release" "$target" device
 }
+finalize_activation() {
+  local selected_compute selected_device
+  selected_compute=$(readlink -f "$compute_current")
+  selected_device=$("${ssh_command[@]}" readlink -f "$device_current")
+  activation finalize "$target" "$selected_compute" "$selected_device"
+}
 record_deployment() {
   log "Recording the verified deployment revision"
   printf '%s\n' "$target" > "$marker"
   "${ssh_command[@]}" "mkdir -p '$remote_home/.ros/lekiwi' && printf '%s\\n' '$target' > '$remote_marker'"
+  finalize_activation
 }
 driver_state() {
   timeout 10 ros2 topic echo --once /safety/driver_state --field data | tr -d "'[:space:]-"
@@ -422,6 +455,7 @@ if [[ $release_selected == true &&
     remote_unit_active_all "${device_units[@]}"; then
   ros_setup
   if operational_ready 30 "$([[ ${LEKIWI_DISARM_ON_FAILURE:-false} == true ]] && echo false || echo true)"; then
+    finalize_activation
     echo "already deployed ${target:0:12}; sealed releases and robot readiness verified"
     exit 0
   fi
@@ -450,6 +484,16 @@ activate_release() { # activate_release <workspace> <release>, only after servic
   fi
   ln -s "$release" "$temporary"
   mv -Tf "$temporary" "$root/current"
+  /usr/bin/python3 - "$root" <<'PY'
+import os
+import sys
+
+directory = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+try:
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PY
 }
 
 trap 'echo "$0: deployment failed; previous releases are retained. If a data migration completed, use its opening backup and matching release for rollback." >&2' EXIT
@@ -457,6 +501,7 @@ trap 'echo "$0: deployment failed; previous releases are retained. If a data mig
 # A failed deployment can leave services stopped, and the stow check below needs the
 # driver. Starting a service cuts no torque, with one exception: lekiwi-astra resets the
 # USB hub the motor bus shares, so it is started only by the restart sequence below.
+guard_activation
 stack_started=false
 for unit in lekiwi-host.service lekiwi-cameras.service lekiwi-lidar.service lekiwi-zenoh.service; do
   if has_device_unit "$unit" && ! remote_unit_active "$unit"; then
@@ -500,6 +545,12 @@ fi
 
 log "Confirming torque-off and stopping the compute stack"
 staged_robot_data require-settled || die "settle native tasks through the current gateway before deploying"
+activation_context=()
+if [[ -f $opening_launch_contract ]]; then
+  activation_context+=(--contract "$opening_launch_contract" --launcher-pid "$opening_launcher_pid")
+fi
+activation begin --target "$target" --domain "$ROS_DOMAIN_ID" --compute "$workspace" --device "$remote_workspace" \
+  --host "$device" --opening-compute "$opening_compute" --opening-device "$opening_device" "${activation_context[@]}"
 # Disarming cuts arm torque; off travel_stow and its supports the unpowered arm falls.
 # The staged release is the one that will run, so it decides where the arm may rest.
 rest_check || die "move the arm onto travel_stow or its folded support before deploying"
@@ -539,8 +590,11 @@ done
 
 log "Selecting the qualified releases while both stacks are stopped"
 prepare_robot_data
+activation checkpoint "$target" data_ready
 activate_release "$workspace" "$compute_release"
+activation checkpoint "$target" compute_selected
 "${ssh_command[@]}" bash -se < <(declare -f activate_release; printf 'activate_release %q %q\n' "$remote_workspace" "$device_release")
+activation checkpoint "$target" device_selected
 if [[ $refresh_compute == true ]]; then
   refresh_compute_service
   verify_compute_configuration

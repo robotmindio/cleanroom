@@ -134,18 +134,25 @@ the fallback serves every frame.
 
 ## Open-vocabulary query
 
-An open-vocabulary recognizer localizes the **active query**, which is runtime
-state owned by the detector, not a parameter. Clients set it with
-`/robot/perception/set_query` (`lekiwi_rmf/srv/SetPerceptionQuery`):
+The detector owns the active query and exposes its operations through
+`/robot/perception/set_query` (`lekiwi_rmf/srv/SetPerceptionQuery`). Commissioning `SET` replaces the unreserved query. An
+expected revision fences concurrent commissioning changes. Empty labels and
+concepts select the tracked default. `part_of` ties parts to their whole and
+`concept_revisions` selects learned concepts. Robot workflows use `ACQUIRE`
+with an exact lease ID, query and bounded absolute deadline, then `RELEASE`
+with that ID. The detector preserves commissioning parts and concepts, holds
+the managed Search override until its task releases it, and exposes the lower
+lease or commissioning query when that override ends. Detector restart loads
+the tracked default. Workflows reacquire their query from the current detector.
 
 - Labels are NFKC-normalized, lower-cased and whitespace-collapsed, then
   de-duplicated in order. A label may contain only letters, digits, spaces,
   hyphens and apostrophes; `.` is Grounding DINO's phrase separator.
 - At most 16 labels of at most 48 characters, and a prompt (`a. b.`) of at most
   254 characters, so Grounding DINO's 256-token text limit never truncates it.
-- A [search](active-search.md#the-label-and-the-perception-query) task reserves the
-  query: the detector asks for exactly its label while it runs, refuses
-  `set_query` meanwhile and restores the query it replaced when the task ends.
+- A [search](active-search.md#the-label-and-the-perception-query) task reserves
+  the effective query until its confirmed stop. The detector can release an
+  underlying workflow lease while keeping that Search query active.
 - Empty labels restore the tracked `default_query` list in
   `config/object_perception_deployment.yaml`, which is also the startup query of
   every open-vocabulary recognizer. It is deployment configuration: extend the
@@ -154,11 +161,10 @@ state owned by the detector, not a parameter. Clients set it with
   the added labels. Name each kind of object once: cup/mug synonyms lowered
   confidence and produced fused labels in the native robot-camera trial.
 
-- `expected_revision` applies the change only while that revision is in force,
-  so a client restoring its predecessor never clobbers a newer query.
-- The response returns the query in force and the one it replaced; a rejection
-  leaves the query unchanged and says why. Closed-vocabulary primaries reject
-  every query.
+- `expected_revision` fences commissioning changes to the revision the
+  operator read. The response reports the effective revision, labels and any
+  successful lease ID. Closed-vocabulary primaries reject setting or acquiring
+  an open query.
 
 The query's revision is the SHA-256 of its canonical labels (plus parts and
 concepts when present). Each inference snapshots the query and the proposal
@@ -389,6 +395,13 @@ the store, the evidence service and Fiber's verifier share.
 history and does not prove freshness. `evicted_sequence` is the highest
 sequence ever evicted: every unpinned record up to it is gone.
 
+Use `{"latest":true,"camera_id":"front","limit":20}` to read the native
+camera tail without a cursor. The metadata bound keeps the newest records and
+the response lists them in sequence order. A cursor from another generation
+returns `error=epoch_changed`. The stream fields distinguish fresh ingestion
+(`ready`) from a fresh frame that passed the input-quality assessment
+(`evidence_ready`).
+
 A cursor query may add recall filters, all optional and combined: `labels`
 (1–20, matched case- and spacing-insensitively against any detection),
 `since_unix_sec` and `until_unix_sec` (capture stamp), `camera_id`, and `near`
@@ -535,30 +548,33 @@ behavior remain in force.
 
 ## Compound evidence preparation
 
-`/robot/observations/prepare` (`PrepareObservationEvidence`) is an explicit
-mutation: it selects the newest two distinct captures for a camera and admitted
-model/profile pairs, verifies the stored JPEG hashes, and reserves them under
-the pin quota in one serialized store operation. The response contains the
-native records, owned pin receipt, and each JPEG's verified digest and actual
-size. The robot recomputes SHA-256 from the stored bytes before pinning and
-returns `verification: "native_sha256_v1"` for each record. A corrupt JPEG
-produces neither a successful receipt nor a new reservation.
+`/robot/observations/prepare` (`PrepareObservationEvidence`) selects and reserves
+the newest two distinct eligible captures in one serialized store operation.
+The requested camera must be fresh and its tracked camera binding must match.
+The capture must record an admitted recognizer and proposal revision, an
+unflagged input-quality assessment, and an operating point that can answer the
+requested label. A usable capture that reports zero detections still counts as
+an observed view. Missing or stale requested cameras, insufficient eligible
+captures, and unusable pairs create no reservation. An unrelated camera can be
+offline while the requested camera prepares evidence.
 
-The caller accepts the receipt from the configured, authenticated robot
-authority and compares it with each immutable observation. Fiber verifies the
-goal, evidence window, live pins and final freshness. The evidence service
-retrieves a JPEG for explicit inspection or reidentification.
+The response has schema 2. It contains the native records, the owned pin receipt,
+and each JPEG's `mime_type`, recomputed SHA-256 and actual byte count.
+The robot verifies the stored bytes against their metadata before pinning.
+Fiber accepts receipts from its configured robot authority and checks the goal,
+evidence window, live pins and final freshness.
+`/robot/observations/evidence` retrieves the original JPEG for explicit inspection
+or reidentification.
 
-`config/fiber_perception_integration.json` declares the ROS endpoints and the
-receipt format. Apply it through Fiber's owning API during the coordinated
-release. Include the existing integration settings and credentials in the PUT,
-which replaces the configuration document.
+The request contains `request_id` (goal prefix, at most 63 ASCII alphanumeric,
+underscore or hyphen characters), `camera_id`, `camera_sha256`, `label`
+(the normalized requested label), `recognizers` (up to 17 distinct
+`[model_sha256, profile_revision]` pairs), `after` (capture Unix seconds) and
+`max_age_sec` (positive, at most 5 seconds). Each pair's receipt appends the
+SHA-256 of its sorted JSON ID array to the goal prefix. Retention and the
+existing half-quota limit bound its lifetime and disk use.
 
-The strict JSON request contains `request_id` (goal prefix, at most 63 ASCII
-alphanumeric/underscore/hyphen characters), `camera_id`, `recognizers` (up to
-17 distinct `[model_sha256, profile_revision]` pairs), `after` (capture Unix seconds),
-`max_age_sec` (positive, at most 5 seconds), and `evidence_format` with value
-`native_sha256_v1`. A missing or stale pair of captures returns empty evidence
-and creates no reservation. Each pair's receipt appends the SHA-256 of its sorted
-JSON ID array to the goal prefix, matching Fiber's immutable per-pair identity.
-The service uses the existing retention, corruption and half-quota protections.
+Deploy schema 2 together with the matching Fiber release after closing the old
+Find admissions. The Fiber integration migration removes the retired format
+field from saved connector configurations. The tracked allow-list remains in
+[the robot's Fiber integration configuration](../config/fiber_perception_integration.json).

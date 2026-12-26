@@ -1,0 +1,9 @@
+# The exact action attempt and its original executor instance.
+uint8[16] goal_id
+string executor_id
+---
+# True only after this executor finished the requested attempt.
+bool finished
+bool navigation_stopped
+bool arm_stopped
+bool base_stopped

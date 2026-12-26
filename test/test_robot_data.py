@@ -513,7 +513,7 @@ def test_interrupted_recovery_fences_owners_until_the_old_generation_is_recovere
     ObservationStore(paths['observations']).close()
 
 
-def test_opening_data_for_an_exact_release_refuses_unsettled_tasks(tmp_path):
+def test_opening_data_for_an_exact_release_requires_its_qualified_reader(tmp_path, monkeypatch):
     paths, _ = populated(tmp_path)
     with pytest.raises(RuntimeError, match='settle nonterminal robot tasks'):
         robot_data.require_settled(tmp_path)
@@ -523,6 +523,22 @@ def test_opening_data_for_an_exact_release_refuses_unsettled_tasks(tmp_path):
     archive = tmp_path / 'backup'
     release = 'b' * 40
     backup(tmp_path, archive, revision=release)
+    sealed = tmp_path / 'sealed'
+    sealed.mkdir()
     with pytest.raises(ValueError, match='does not belong'):
-        restore(archive, tmp_path, release='a' * 40)
-    assert restore(archive, tmp_path, release=release)['verification']['healthy']
+        restore(archive, tmp_path, release='a' * 40, release_path=sealed)
+    before = paths['task_journal'].read_bytes()
+    checked = []
+
+    def qualify(staged, path, revision):
+        assert path == sealed and revision == release
+        assert set(staged) == set(paths)
+        checked.append(True)
+        if len(checked) == 1:
+            raise ValueError('opening reader refused')
+
+    monkeypatch.setattr(robot_data, '_qualify_rollback', qualify)
+    with pytest.raises(ValueError, match='opening reader refused'):
+        restore(archive, tmp_path, release=release, release_path=sealed)
+    assert paths['task_journal'].read_bytes() == before
+    assert restore(archive, tmp_path, release=release, release_path=sealed)['verification']['healthy']

@@ -60,7 +60,7 @@ unless `--base-actions` exports a skill that drives the base too.
   The driver also reports the three base commands; an episode in which any of them
   is not zero is refused by the export unless `--base-actions` exports all nine.
   The registry entry then lists the base commands, `resources` includes `base`,
-  and the runner streams them on `/cmd_vel_manual` while the matching arm chunk
+  and the runner streams them on `/cmd_vel_skill` while the matching arm chunk
   runs: the mux, the base-motion lease and the collision monitor apply unchanged,
   and the driver still clamps to the tracked speed limits. The runner publishes
   zero and holds it past the mux's manual timeout whenever the chunk ends, is

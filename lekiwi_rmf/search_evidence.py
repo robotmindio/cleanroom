@@ -31,7 +31,7 @@ from lekiwi_rmf.object_cameras import camera_bindings
 from lekiwi_rmf.search_octomap import MAX_MAP_BYTES, SearchOctomap
 from lekiwi_rmf.motion_guards import FUTURE_STAMP_TOLERANCE_NS
 from lekiwi_rmf.object_observations import valid_id
-from lekiwi_rmf.perception_query import observation_query_labels
+from lekiwi_rmf.perception_query import capture_quality_usable, observation_query_labels
 from lekiwi_rmf.spatial_anchors import Transform, valid_ref
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA
 from lekiwi_rmf.srv import QueryObservations, QuerySpatial
@@ -363,8 +363,14 @@ class SearchEvidence:
         try:
             response = future.result()
             if not response.success:
-                if 'epoch changed' in response.detail:
-                    self._cursor = self._epoch = None
+                if response.error == 'epoch_changed':
+                    with self._lock:
+                        self._cursor = self._epoch = None
+                        self._captures.clear()
+                        self._anchors.clear()
+                        self._geometry_proofs.clear()
+                        self._reprojection = None
+                        self.generation += 1
                 raise ValueError(response.detail)
             result = json.loads(response.response_json)
         except (ValueError, RecursionError) as error:
@@ -406,8 +412,12 @@ class SearchEvidence:
             return None
         with self._lock:
             binding = self._bindings.get(record.get('camera_id'))
-        if binding is None or record.get('frame_id') != binding['optical_frame']:
+        if (binding is None or record.get('frame_id') != binding['optical_frame']
+                or record.get('camera_sha256') != binding['sha256']):
             self._reject('no_intrinsics_or_binding')
+            return None
+        if not capture_quality_usable(record):
+            self._reject('input_quality_unusable')
             return None
         try:
             observation_query_labels(record)
@@ -498,14 +508,20 @@ class SearchEvidence:
                        record.get('stationary') is True, detections, observation_query_labels(record),
                        profile_revision(record))
 
-    def snapshot(self):
-        """Log generation, its map revision and every capture, read together."""
+    def snapshot(self, *, generation=None, after=0):
+        """Read the full log after a generation change, or only the new suffix."""
         with self._lock:
-            return self.generation, (self.revision or {}).get('revision'), list(self._captures)
+            captures = list(self._captures) if generation != self.generation else self.since(after)
+            return self.generation, (self.revision or {}).get('revision'), captures
 
     def since(self, serial):
         with self._lock:
-            return [item for item in self._captures if item[0] > serial]
+            new = []
+            for item in reversed(self._captures):
+                if item[0] <= serial:
+                    break
+                new.append(item)
+            return new[::-1]
 
     def serving(self, session, now, timeout, *, camera_id=''):
         """A recent capture from the operating point and instrument the search is using."""

@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
@@ -484,7 +486,19 @@ def _activate(home, paths, staged, policy, domain, sim, stamp):
     return kept
 
 
-def restore(directory, home, *, policy=None, stamp=None, release=None):
+def _qualify_rollback(staged, release_path, revision):
+    tool = Path(__file__).resolve().parents[1] / 'scripts/check-robot-data-readers.py'
+    source = release_path / 'source'
+    try:
+        subprocess.run([sys.executable, '-B', str(tool.with_name('check-release.py')),
+                        'verify', str(release_path), revision, 'compute'], check=True)
+        subprocess.run([sys.executable, '-B', str(tool), str(source),
+                        *(f'{name}={path}' for name, path in staged.items())], check=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError('the sealed rollback release could not qualify the opening data') from error
+
+
+def restore(directory, home, *, policy=None, stamp=None, release=None, release_path=None):
     """Restore one validated generation while all database owners are fenced."""
     directory, home = Path(directory), Path(home)
     policy = policy or load_policy()
@@ -495,6 +509,8 @@ def restore(directory, home, *, policy=None, stamp=None, release=None):
         raise ValueError('the backup must declare every store in this policy')
     if not manifest['stores']:
         raise ValueError('the backup contains no robot data')
+    if (release is None) != (release_path is None):
+        raise ValueError('paired rollback requires the opening revision and its sealed compute release')
     if release is not None and (len(release) != 40 or any(c not in '0123456789abcdef' for c in release)
                                 or manifest.get('deployed_revision') != release):
         raise ValueError('the opening data backup does not belong to the selected release')
@@ -558,6 +574,8 @@ def restore(directory, home, *, policy=None, stamp=None, release=None):
                 previous = _previous(paths[name], stamp)
                 if any(Path(f'{previous}{suffix}').exists() for suffix in ('', '-wal', '-shm')):
                     raise ValueError(f'{name} pre-restore copy already exists')
+        if release is not None:
+            _qualify_rollback(staged, Path(release_path).resolve(strict=True), release)
         kept = _activate(home, paths, activation, policy, domain, sim, stamp)
         for entry in verification.values():
             if isinstance(entry, dict) and 'indexes_rebuilt' in entry:
@@ -727,11 +745,15 @@ def _verify_paths(paths, policy, *, required, release=None, thorough=True):
     return report
 
 
-def verify(home, *, policy=None, domain=0, sim=False, required=None, thorough=True):
+def verify(home, *, policy=None, domain=0, sim=False, required=None, thorough=True, selected=None):
     """Read-only check of the stores selected by the topology and their format and cursor."""
     home = Path(home)
     policy = policy or load_policy()
     paths = store_paths(policy, home, domain, sim)
+    if selected is not None:
+        if not set(selected) <= paths.keys():
+            raise ValueError('verification selected an unknown store')
+        paths = {name: paths[name] for name in selected}
     required = set(SUPPORTED_VERSIONS if required is None else required)
     if not required <= paths.keys():
         raise ValueError('verification requires an unknown store')

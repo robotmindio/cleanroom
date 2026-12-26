@@ -145,10 +145,19 @@ Deployment prepares an older format before selecting the release and logs the
 opening backup path with the previous release SHA. Keep the backup with that
 sealed release until its rollback window closes. A rollback across a data
 format change restores the opening backup with
-`scripts/robot-data.py restore <opening-backup> --release <previous-release-sha>`
+`scripts/robot-data.py restore <opening-backup> --release <previous-release-sha> --sealed-release <compute-release>`
 while both stacks are stopped. Use the matching sealed source and install on
-both machines for the next start. The explicit rollback command refuses a
-backup for another release and requires settled native tasks. See
+both machines for the next start. The rollback command requires settled tasks
+and checks the opening copies with the sealed release's owning readers before
+replacing the stores.
+
+The split deployment activation record binds the opening and selected releases
+on both hosts to the ROS domain and data backup. When the opening launch
+published its mapping inputs, the record includes its approved map manifest
+digest or RTAB-Map database path. An opening graph snapshot, when present,
+shares the same stopped-stack backup directory. Use
+`scripts/rtabmap-db-maintenance.py --verify <opening-backup>/rtabmap` to check its
+digest and SQLite integrity. Graph recovery is a separate offline step. See
 [real-robot deployment and rollback](real-robot.md#coordinated-split-deployment).
 
 An in-place format migration preserves the observation epoch when the retained

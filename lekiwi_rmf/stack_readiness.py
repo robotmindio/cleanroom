@@ -51,6 +51,15 @@ def _data_reply(reply, schema, *, current=False):
     return data.get('schema') == schema and (not current or data.get('ready') is True)
 
 
+def _observation_reply(reply):
+    if not _data_reply(reply, 1):
+        return 'observation query unavailable'
+    streams = json.loads(reply.response_json).get('streams', {})
+    if not any(stream.get('evidence_ready') is True for stream in streams.values()):
+        return 'configured cameras have no fresh usable observations'
+    return True
+
+
 class StackReadiness(Node):
     def __init__(self, *, stores=(), **kwargs):
         super().__init__('stack_readiness', **kwargs)
@@ -77,7 +86,7 @@ class StackReadiness(Node):
             self._store_queries['observations'] = (
                 self.create_client(QueryObservations, '/robot/observations/query'),
                 QueryObservations.Request(request_json='{"limit":1}'),
-                lambda reply: _data_reply(reply, 1),
+                _observation_reply,
             )
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
@@ -122,7 +131,9 @@ class StackReadiness(Node):
         for name, (client, request, interpret) in self._store_queries.items():
             _probe(self, name, client, request, interpret, now)
             success, received = self.states.get(name, (False, 0.0))
-            if not success or now - received > 3:
+            if now - received <= 3 and isinstance(success, str):
+                return success
+            if success is not True or now - received > 3:
                 return f'{name} did not answer its native query'
         if not self.inputs.get('map', (False,))[0]:
             return 'no valid occupancy map'

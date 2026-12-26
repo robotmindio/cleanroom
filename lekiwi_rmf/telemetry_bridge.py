@@ -107,9 +107,11 @@ class TelemetryBridge(Node):
         self._odom_at = 0.0
         self._supervisor: dict[str, Any] = {}
         self._base_permitted: bool | None = None
+        self._base_permitted_at = 0.0
         self._arm_permitted: bool | None = None
         self._obstacle = False
         self._task: dict[str, Any] = {}
+        self._resources_snapshot = None
         self._health = True
         self._client = None
         self._service_clients: dict[str, Any] = {}
@@ -282,6 +284,7 @@ class TelemetryBridge(Node):
 
     def _on_base(self, message: Bool) -> None:
         self._base_permitted = bool(message.data)
+        self._base_permitted_at = time.monotonic()
         self._publish('state/safety', self._safety(), stamp_ns=self.get_clock().now().nanoseconds, retain=True)
 
     def _on_obstacle(self, message: CollisionMonitorState) -> None:
@@ -302,6 +305,9 @@ class TelemetryBridge(Node):
                       retain=True)
 
     def _on_resources(self, message: String) -> None:
+        if message.data == self._resources_snapshot:
+            return
+        self._resources_snapshot = message.data
         value = _json_text(message.data)
         self._publish('state/resources', value, retain=True)
         if isinstance(value, dict):
@@ -381,6 +387,9 @@ class TelemetryBridge(Node):
             self._publish('state/velocity', {'linear_mps': 0.0, 'angular_radps': 0.0},
                           frame='base_footprint', quality='unavailable')
         self._publish('state/moving', moving, unit='bool')
+        if self._base_permitted is not None and time.monotonic() - self._base_permitted_at > self._stale:
+            self._base_permitted = None
+            self._publish('state/safety', self._safety(), retain=True)
         # Unknown permission is not permission: only a fresh supervisor "true" is ready.
         self._publish('state/ready', ready(self._health, self._base_permitted), unit='bool')
         self._publish('state/health', {'connected': self._health, 'pose_quality': quality})

@@ -22,6 +22,7 @@ from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.task import Future
 
 from lekiwi_rmf.action import Explore, Search
 from lekiwi_rmf.exploration_owner_guard import ExplorationOwnerGuard
@@ -215,6 +216,7 @@ def system(tmp_path):
         gateway = TaskGateway(context=context, parameter_overrides=[
             Parameter('database_path', value=path), Parameter('allow_navigation', value=allow_navigation)])
         gateway._rmf = rmf
+        gateway._base_authority = 'rmf' if rmf is not None else 'gateway'
         peers.gateway = gateway
         gateway_executor = SingleThreadedExecutor(context=context)
         gateway_executor.add_node(gateway)
@@ -575,13 +577,14 @@ def test_terminal_task_releases_lost_transport_requests(tmp_path):
     journal = TaskJournal(tmp_path / 'tasks.db')
     try:
         journal.admit('task', 'explore', '{}', bytes(16))
-        futures = {kind: Future() for kind in ('send', 'result', 'cancel')}
-        result_client, cancel_client = Mock(), Mock()
+        futures = {kind: Future() for kind in ('send', 'result', 'cancel', 'stop')}
+        result_client, cancel_client, stop_client = Mock(), Mock(), Mock()
         gateway = SimpleNamespace(
             _journal=journal, _row=journal.row, _events=Mock(),
             _pending={(kind, 'task'): future for kind, future in futures.items()},
             _queried={(kind, 'task'): 0 for kind in futures},
             _result_clients={'explore': result_client}, _cancel_clients={'explore': cancel_client},
+            _stop_clients={'explore': stop_client},
             _recovering={'task'}, _sent={'task'}, _started={'task': 0}, _terminal_seen={'task': 0},
             _pausing=set(), _pause_started={}, _unknown_results={}, _unknown_cancels={}, _unknown_since={},
             _budget=LatencyBudget('task'), _admitted_at={}, _dispatched_at={'task': 0.})
@@ -592,6 +595,7 @@ def test_terminal_task_releases_lost_transport_requests(tmp_path):
         assert all(future.cancelled() for future in futures.values())
         result_client.remove_pending_request.assert_called_once_with(futures['result'])
         cancel_client.remove_pending_request.assert_called_once_with(futures['cancel'])
+        stop_client.remove_pending_request.assert_called_once_with(futures['stop'])
         assert not gateway._recovering and not gateway._sent
     finally:
         journal.close()
@@ -619,6 +623,66 @@ def test_late_result_reply_preserves_current_lookup(tmp_path):
         TaskGateway._result(gateway, 'task', current)
         assert journal.row('task')['state'] == 'succeeded'
         assert not gateway._pending
+    finally:
+        journal.close()
+
+
+@pytest.mark.parametrize('original,current,finished,stopped,expected', [
+    ('old', 'new', True, True, 'unknown'), ('old', 'old', False, True, 'unknown'),
+    ('old', 'old', True, False, 'unknown'), ('old', 'old', True, True, 'failed'),
+])
+def test_late_stop_receipt_requires_the_original_executor_and_explicit_terminal_proof(
+        tmp_path, original, current, finished, stopped, expected):
+    from lekiwi_rmf.srv import GetExecutionStop
+    from lekiwi_rmf.task_journal import TaskJournal
+
+    journal = TaskJournal(tmp_path / 'tasks.db')
+    try:
+        goal_id = bytes(range(16))
+        journal.admit('task', 'explore', '{}', goal_id)
+        journal.mark_dispatched('task', original)
+        journal.update('task', 'unknown', 'result lost', code='result_unconfirmed')
+        future = Future()
+        future.set_result(GetExecutionStop.Response(finished=finished, navigation_stopped=stopped))
+        gateway = SimpleNamespace(_row=journal.row, _pending={('stop', 'task'): future},
+                                  _server_id=lambda _: current, _update=journal.update)
+        gateway._finish_stop_receipt = lambda row, result: TaskGateway._finish_stop_receipt(gateway, row, result)
+        TaskGateway._received_stop(gateway, 'task', future, original)
+        row = journal.row('task')
+        assert row['state'] == expected
+        if expected == 'failed':
+            result = json.loads(row['result'])
+            assert result['outcome_known'] is False and result['navigation_stopped'] is True
+            assert result['stop_receipt'] == {'goal_id': goal_id.hex(), 'executor_id': original}
+    finally:
+        journal.close()
+
+
+@pytest.mark.parametrize('current,error_code,expected', [('other', 0, 'unknown'), ('driver', -100, 'unknown'),
+                                                         ('driver', 0, 'canceled')])
+def test_movegroup_cannot_release_an_observed_child_on_the_wrong_controller_result(
+        tmp_path, monkeypatch, current, error_code, expected):
+    from action_msgs.msg import GoalStatus
+    from control_msgs.action import FollowJointTrajectory
+    from lekiwi_rmf.task_journal import TaskJournal
+
+    journal = TaskJournal(tmp_path / 'tasks.db')
+    try:
+        child = bytes(range(16)).hex()
+        journal.admit('task', 'reach', '{}', bytes(16))
+        journal.mark_dispatched('task', 'move-group')
+        journal.update('task', 'unknown', 'child stop unconfirmed',
+                       {'native_state': 'canceled', 'arm_trajectories': {
+                           child: {'executor_id': 'driver', 'stopped': False}}}, 'arm_stop_unconfirmed')
+        future = Future()
+        future.set_result(FollowJointTrajectory.Impl.GetResultService.Response(
+            status=GoalStatus.STATUS_CANCELED, result=FollowJointTrajectory.Result(error_code=error_code)))
+        gateway = SimpleNamespace(_row=journal.row, _pending={('arm_stop', 'task'): future}, _update=journal.update,
+                                  _children=SimpleNamespace(unfinished=lambda _: {}))
+        gateway._finish_stop_receipt = lambda row, result: TaskGateway._finish_stop_receipt(gateway, row, result)
+        monkeypatch.setattr('lekiwi_rmf.task_gateway.server_instance', lambda *_: current)
+        TaskGateway._received_arm_stop(gateway, 'task', future, (child, 'driver'))
+        assert journal.row('task')['state'] == expected
     finally:
         journal.close()
 
@@ -1014,11 +1078,12 @@ def test_search_goal_maps_query_region_and_budgets():
     deadline = time.time() + 60
     goal = task_goal('search', {'query': ' Any  Label ', 'region': {'x': 1, 'y': -2, 'radius_m': 1.5},
                                 'max_duration_sec': 30, 'max_travel_m': 4, 'target_coverage': 0.8,
-                                'deadline_unix_sec': deadline, 'camera_id': 'wrist',
+                                'deadline_unix_sec': deadline, 'camera_id': 'wrist', 'camera_sha256': 'e' * 64,
                                 'recognizers': [['a' * 64, 'b' * 64], ['c' * 64, 'd' * 64]]})
     assert goal.query == ' Any  Label ' and (goal.region_x, goal.region_y, goal.region_radius_m) == (1.0, -2.0, 1.5)
     assert (goal.max_duration_sec, goal.max_travel_m, goal.target_coverage) == (30.0, 4.0, 0.8)
     assert (goal.deadline_unix_sec, goal.camera_id) == (deadline, 'wrist')
+    assert goal.camera_sha256 == 'e' * 64
     assert list(goal.model_sha256s) == ['a' * 64, 'c' * 64] and list(goal.proposal_revisions) == ['b' * 64, 'd' * 64]
     default = task_goal('search', {'query': 'x'})
     assert default.region_radius_m == default.max_duration_sec == default.max_travel_m == default.target_coverage == 0.0
@@ -1034,10 +1099,10 @@ def test_search_is_advertised_with_effective_limits_and_returns_coverage_evidenc
     catalog = json.loads(gateway._capabilities(None, Trigger.Response()).message)
     search = next(item for item in catalog['capabilities'] if item['name'] == 'search')
     assert search['required_parameters'] == ['query'] and search['effective_defaults'] is None
-    assert search['parameters'] == ['query', 'deadline_unix_sec', 'camera_id', 'recognizers', 'region',
+    assert search['parameters'] == ['query', 'deadline_unix_sec', 'camera_id', 'camera_sha256', 'recognizers', 'region',
                                     'max_duration_sec', 'max_travel_m', 'target_coverage', 'minimum_score',
                                     'minimum_blue_fraction']
-    assert not search['available'] and search['schema']['together'] == [['camera_id', 'recognizers']]
+    assert not search['available'] and search['schema']['together'] == [['camera_id', 'camera_sha256', 'recognizers']]
     assert start('search', '{"query":"cup"}').error == 'capability_unavailable'
     assert 'coverage_reached' in search['outcomes'] and search['labels'] == '/robot/perception/profile'
     peers.search_defaults.publish(String(data='{"max_duration_sec":60.0,"max_travel_m":20.0,"target_coverage":0.9}'))
@@ -1148,13 +1213,19 @@ class FakeRmf:
         self.submits.append((waypoint, requester))
         task = f'rmf-{len(self.submits)}'
         self.states[task] = 'running'
-        if self.answer is None:
-            return None, '', 'reply lost'
-        return True, task, ''
+        self.submit_reply = Future()
+        if self.answer is not None:
+            self.submit_reply.set_result(SimpleNamespace(success=True, task_id=task, message=''))
+        return self.submit_reply
 
     def cancel(self, task, requester):
         self.cancels.append((task, requester))
-        return self.accept_cancel
+        reply = Future()
+        reply.set_result(SimpleNamespace(success=self.accept_cancel))
+        return reply
+
+    def drop_cancel(self, future):
+        future.cancel()
 
     def state(self, task):
         return self.states.get(task)
@@ -1166,6 +1237,7 @@ class FakeRmf:
 def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
     peers, start, status, _, _ = system
     rmf = FakeRmf()
+    peers.on_gateway(setattr, peers.gateway, '_base_authority', 'rmf')
     peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
 
     # RMF owns the route, so a budget this gateway cannot measure is refused.
@@ -1174,6 +1246,7 @@ def test_rmf_navigation_is_submitted_once_and_follows_the_summary(system):
 
     assert start(capability='navigate', parameters='{"x":0.0,"y":0.0}').ok
     wait(lambda: status()['state'] == 'running')
+    assert status()['effective_parameters']['waypoint'] == 'bench'
     time.sleep(0.6)
     assert rmf.submits == [('bench', 'test/robot-task-gateway')]
 
@@ -1187,6 +1260,7 @@ def test_rmf_cancel_retries_and_waits_for_terminal_proof_after_restart(system):
     peers, start, status, stop, restart = system
     rmf = FakeRmf()
     rmf.accept_cancel = False
+    peers.on_gateway(setattr, peers.gateway, '_base_authority', 'rmf')
     peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
     assert start(capability='navigate', parameters='{"waypoint":"bench"}').ok
     wait(lambda: status()['state'] == 'running')
@@ -1213,6 +1287,7 @@ def test_rmf_missing_submit_reply_holds_resources_and_never_resubmits(system):
     peers, start, status, stop, restart = system
     rmf = FakeRmf()
     rmf.answer = None
+    peers.on_gateway(setattr, peers.gateway, '_base_authority', 'rmf')
     peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
     assert start(capability='navigate', parameters='{"waypoint":"bench"}').ok
     wait(lambda: status()['state'] == 'unknown')
@@ -1222,6 +1297,111 @@ def test_rmf_missing_submit_reply_holds_resources_and_never_resubmits(system):
     assert status()['holding_resources']
     assert len(rmf.submits) == 1
     assert not rmf.cancels
+
+
+def test_rmf_late_submission_receipt_is_used_for_the_original_cancel(system):
+    peers, start, status, stop, _ = system
+    rmf = FakeRmf()
+    rmf.answer = None
+    peers.on_gateway(setattr, peers.gateway, '_base_authority', 'rmf')
+    peers.on_gateway(setattr, peers.gateway, '_rmf', rmf)
+    assert start('navigate', '{"waypoint":"bench"}').ok
+    wait(lambda: status()['state'] == 'unknown')
+    assert stop()['accepted'] and not rmf.cancels
+    rmf.submit_reply.set_result(SimpleNamespace(success=True, task_id='rmf-1', message=''))
+    wait(lambda: bool(rmf.cancels))
+    assert len(rmf.submits) == 1 and rmf.cancels[0][0] == 'rmf-1'
+    assert status()['holding_resources']
+    rmf.states['rmf-1'] = 'canceled'
+    wait(lambda: status()['stop'] == 'confirmed')
+
+
+@pytest.mark.parametrize('backend,server_id,code', [
+    (None, '42', 'executor_owner_unknown'), (None, 'station-request-9', 'executor_owner_unknown'),
+    (None, 'rmf:station-request-9', 'executor_owner_unknown'),
+    ('nav2', 'rmf:station-request-9', 'executor_owner_unknown'),
+    ('rmf', 'station-request-9', 'result_unconfirmed'),
+])
+def test_navigation_without_proven_executor_identity_never_uses_another_owner(system, backend, server_id, code):
+    peers, start, status, stop, restart = system
+    original = peers.gateway
+    for timer in original.timers:
+        timer.cancel()
+    assert start('navigate', '{"x":0,"y":0}').ok
+    row = peers.journal_row('task-1')
+    metadata = json.loads(row['result'])
+    if backend is None:
+        metadata['_task'].pop('navigation_backend')
+    else:
+        metadata['_task']['navigation_backend'] = backend
+    peers.on_gateway(original._journal.mark_dispatched, 'task-1', server_id)
+    peers.on_gateway(original._journal.update, 'task-1', 'unknown', 'unidentified owner', metadata)
+    rmf = FakeRmf()
+    rmf.states['station-request-9'] = 'succeeded'
+    restart(rmf=rmf)
+    assert stop()['accepted']
+    wait(lambda: status()['reason_code'] == code)
+    assert status()['stop'] == 'uncertain' and status()['holding_resources']
+    assert not rmf.submits and not rmf.cancels and not peers.received
+
+
+@pytest.mark.parametrize('outcome,code', [('succeeded', 0), ('failed', 1), ('uncertain', 2), ('canceled', 130)])
+def test_explore_cli_uses_registered_task_identity_and_gateway_stop(system, outcome, code):
+    from lekiwi_rmf.explore_client import ExploreClient
+
+    peers, _, status, _, _ = system
+    interrupted = threading.Event()
+    result = []
+    peers.abort = outcome in ('failed', 'uncertain')
+    peers.navigation_stopped = outcome != 'uncertain'
+    node = ExploreClient(context=peers.context)
+    worker = threading.Thread(target=lambda: result.append(node.run(interrupted, task_id='attended')), daemon=True)
+    worker.start()
+    try:
+        wait(lambda: len(peers.received) == 1)
+        if outcome == 'canceled':
+            interrupted.set()
+        else:
+            peers.finish = True
+        worker.join(timeout=10)
+        assert result == [code]
+        task = status('attended')
+        assert task['owner'] == 'operator/explore'
+        assert task['stop'] == ('uncertain' if outcome == 'uncertain' else 'confirmed')
+        assert task['exploration_checkpoint_id'] == peers.received[0].hex()
+        if outcome == 'canceled':
+            assert task['cancel']['requester'] == 'operator/explore'
+    finally:
+        interrupted.set()
+        peers.finish = True
+        worker.join(timeout=10)
+        node.destroy_node()
+
+
+def test_explore_cli_reuses_a_checkpoint_after_confirmed_stop_and_reads_lost_submit(system, monkeypatch):
+    from lekiwi_rmf.explore_client import ExploreClient
+
+    peers, _, status, _, _ = system
+    peers.abort = peers.finish = True
+    node = ExploreClient(context=peers.context)
+    try:
+        assert node.run(threading.Event(), task_id='previous') == 1
+        checkpoint = status('previous')['exploration_checkpoint_id']
+        submit = node._call
+
+        def lose_reply(operation, request, **kwargs):
+            task = submit(operation, request, **kwargs)
+            if operation == 'submit':
+                raise TimeoutError('lost submit reply')
+            return task
+
+        monkeypatch.setattr(node, '_call', lose_reply)
+        assert node.run(threading.Event(), task_id='continuation', resume='previous') == 1
+        assert len(peers.received) == 2
+        assert peers.requests[1].resume_task_id == checkpoint
+        assert status('continuation')['exploration_checkpoint_id'] == checkpoint
+    finally:
+        node.destroy_node()
 
 
 def test_arm_goals_plan_at_conservative_scaling():

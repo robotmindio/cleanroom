@@ -89,7 +89,7 @@ before using them; the robot runtime does not require it.
 - `rviz.sh` opens RViz on a running stack; `cameras.sh` opens one viewer per published camera.
 - `foxglove.sh` opens Foxglove Desktop on the local read-only bridge.
 - `teleop.sh` and `teleop.py` drive the robot from the keyboard.
-- `explore.sh` starts `/robot/explore` with feedback, revisits known space and uses the tracked duration/radius limits. Ctrl-C requests cancellation. See [ROS/MCP exploration](../docs/exploration.md).
+- `explore.sh` submits a managed `explore` task, revisits known space and uses the tracked duration and radius limits. Ctrl-C cancels by the printed task ID. See [exploration](../docs/exploration.md).
 
 ## Calibration and hardware tools
 

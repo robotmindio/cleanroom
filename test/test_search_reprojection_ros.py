@@ -160,7 +160,8 @@ class Store(Node):
             sequence = len(self.records) + 1
             self.records.append({
                 'schema': 1, 'id': hashlib.sha256(str(sequence).encode()).hexdigest(), 'sequence': sequence,
-                'camera_id': 'front', 'frame_id': self.binding['optical_frame'],
+                'camera_id': 'front', 'frame_id': self.binding['optical_frame'], 'camera_sha256': self.binding['sha256'],
+                'input_quality': {'flags': []},
                 'stamp': {'sec': stamp, 'nanosec': 0}, 'model_sha256': MODEL, 'profile': {'revision': PROFILE_REVISION}, 'stationary': True,
                 'grounding': 'camera_position', 'map_pose': map_pose,
                 'vocabulary': 'open', 'query': make_query(query).document(),

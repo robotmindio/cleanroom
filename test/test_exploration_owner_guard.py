@@ -8,6 +8,7 @@ import json
 import time
 
 from action_msgs.msg import GoalStatus
+from diagnostic_msgs.msg import DiagnosticArray
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
 import pytest
@@ -18,16 +19,16 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import Bool
 
-from lekiwi_rmf.explore_client import ExploreClient
+from lekiwi_rmf.action import Explore
 from test_exploration_ros import RobotPeers, response, wait
 
 
-@pytest.mark.parametrize('graceful,restart_guard,delayed_result,bootstrap', [
-    (False, False, False, False), (False, True, False, False), (True, False, False, False),
-    (True, True, False, False), (False, False, True, False), (False, True, False, True),
+@pytest.mark.parametrize('graceful,restart_guard,bootstrap', [
+    (False, False, False), (False, True, False), (True, False, False),
+    (True, True, False), (False, True, True),
 ])
 def test_restarted_explorer_resumes_original_bounds_and_preserves_unrelated_navigation(
-        tmp_path, monkeypatch, restart_guard, graceful, delayed_result, bootstrap):
+        tmp_path, restart_guard, graceful, bootstrap):
     context = Context()
     rclpy.init(context=context)
     peers = RobotPeers(context)
@@ -37,17 +38,14 @@ def test_restarted_explorer_resumes_original_bounds_and_preserves_unrelated_navi
     ready = []
     client_node.create_subscription(Bool, '/robot/explore/navigation_guard_ready',
                                     lambda msg: ready.append(msg.data), 1)
-    operator = ExploreClient(context=context)
-    if delayed_result:
-        ready_probe = operator.result.service_is_ready
-        probes = []
-        def result_ready():
-            probes.append(True)
-            return len(probes) > 1 and ready_probe()
-        monkeypatch.setattr(operator.result, 'service_is_ready', result_ready)
-    interrupted = threading.Event()
-    codes = []
-    operator_thread = threading.Thread(target=lambda: codes.append(operator.run(interrupted)))
+    exploration_readiness = []
+
+    def diagnostics(message):
+        exploration_readiness.extend(status.message for status in message.status
+                                      if status.name == 'lekiwi/exploration')
+
+    client_node.create_subscription(DiagnosticArray, '/diagnostics', diagnostics, 10)
+    explore = ActionClient(client_node, Explore, '/robot/explore')
     navigate = ActionClient(client_node, NavigateToPose, '/navigate_to_pose')
     executor = MultiThreadedExecutor(num_threads=6, context=context)
     for node in (peers, client_node):
@@ -63,8 +61,10 @@ def test_restarted_explorer_resumes_original_bounds_and_preserves_unrelated_navi
                                     '--ros-args', '-p', f'database_path:={tmp_path / "map.db"}'],
                                    stdout=log, stderr=subprocess.STDOUT, cwd=Path(__file__).parents[1])
         try:
-            wait(lambda: ready and ready[-1], timeout=10)
-            operator_thread.start()
+            wait(lambda: ready and ready[-1] and exploration_readiness
+                 and exploration_readiness[-1] == 'ready' and explore.server_is_ready(), timeout=10)
+            handle = response(explore.send_goal_async(Explore.Goal(revisit_known=True)))
+            assert handle.accepted
             wait(lambda: peers.nav_active, timeout=10)
             checkpoint = tmp_path / 'map.db.exploration.json'
             original = json.loads(checkpoint.read_text())
@@ -84,22 +84,25 @@ def test_restarted_explorer_resumes_original_bounds_and_preserves_unrelated_navi
                 raise AssertionError(log_path.read_text())
             wait(lambda: ready[-1], timeout=5)
             peers.position = (0.2, 0.1)
+            readiness_before = len(exploration_readiness)
             process = subprocess.Popen(['/usr/bin/python3', '-m', 'lekiwi_rmf.exploration_node',
                                         '--ros-args', '-p', f'database_path:={tmp_path / "map.db"}'],
                                        stdout=log, stderr=subprocess.STDOUT, cwd=Path(__file__).parents[1])
             try:
+                wait(lambda: len(exploration_readiness) > readiness_before and exploration_readiness[-1] == 'ready'
+                     and explore.server_is_ready(), timeout=10)
+                continuation = response(explore.send_goal_async(Explore.Goal(
+                    revisit_known=True, resume_task_id=original['id'])))
+                assert continuation.accepted
                 wait(lambda: peers.nav_active and peers.nav_count == 2, timeout=10)
             except AssertionError:
                 raise AssertionError(log_path.read_text())
             resumed = json.loads(checkpoint.read_text())
             for key in ('id', 'center', 'radius', 'deadline', 'previous_mapping'):
                 assert resumed[key] == original[key]
-            interrupted.set()
-            operator_thread.join(timeout=10)
-            assert not operator_thread.is_alive(), log_path.read_text()
-            assert codes == [130], log_path.read_text()
-            if delayed_result:
-                assert len(probes) > 1
+            response(continuation.cancel_goal_async())
+            ended = response(continuation.get_result_async())
+            assert ended.status == GoalStatus.STATUS_CANCELED and ended.result.navigation_stopped
             assert peers.nav_canceled == 2 and not checkpoint.exists()
             # A normal client UUID has no Explorer ownership namespace.
             other = response(navigate.send_goal_async(NavigateToPose.Goal(
@@ -111,10 +114,6 @@ def test_restarted_explorer_resumes_original_bounds_and_preserves_unrelated_navi
             response(other.cancel_goal_async())
             assert response(other.get_result_async()).status == GoalStatus.STATUS_CANCELED
         finally:
-            interrupted.set()
-            if operator_thread.is_alive():
-                operator_thread.join(timeout=15)
-            assert not operator_thread.is_alive()
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
@@ -126,7 +125,7 @@ def test_restarted_explorer_resumes_original_bounds_and_preserves_unrelated_navi
             thread.join(timeout=5)
             assert not thread.is_alive()
             assert executor.shutdown(timeout_sec=5)
-            operator.destroy_node()
+            explore.destroy()
             navigate.destroy()
             for node in (client_node, peers):
                 node.destroy_node()

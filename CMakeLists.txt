@@ -7,7 +7,7 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME} "action/Explore.action" "action/RunSkill.action" "action/Search.action"
-  "srv/TaskApi.srv"
+  "srv/TaskApi.srv" "srv/GetExecutionStop.srv"
   "srv/QueryObservations.srv" "srv/GetObservationEvidence.srv" "srv/PinObservationEvidence.srv"
   "srv/PrepareObservationEvidence.srv"
   "srv/QuerySpatial.srv" "srv/SetPerceptionQuery.srv" "srv/ApplyPerceptionProfile.srv"
