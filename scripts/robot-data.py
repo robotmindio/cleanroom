@@ -35,7 +35,7 @@ def main(argv=None):
     parser.add_argument('--revision', help='selected source revision associated with an opening backup')
     parser.add_argument('--release', help='restore the layout from this exact backup revision for paired rollback')
     parser.add_argument('--sealed-release', type=Path, help='sealed compute release that will open the rollback data')
-    parser.add_argument('--rtabmap', type=Path, help='managed graph path for a coordinated backup, restore or recover')
+    parser.add_argument('--rtabmap', type=Path, help='managed graph path for coordinated backup, restore, recovery and verification')
     args = parser.parse_args(argv)
     if (args.path is None) == (args.command in ('backup', 'restore')):
         parser.error(f'{args.command} {"needs" if args.path is None else "takes no"} path')
@@ -50,8 +50,8 @@ def main(argv=None):
         parser.error('--release and --sealed-release apply only to restore')
     if bool(args.release) != bool(args.sealed_release):
         parser.error('paired rollback needs both --release and --sealed-release')
-    if args.rtabmap is not None and args.command not in ('backup', 'restore', 'recover'):
-        parser.error('--rtabmap applies to backup, restore and recover')
+    if args.rtabmap is not None and args.command not in ('backup', 'restore', 'recover', 'verify'):
+        parser.error('--rtabmap applies to backup, restore, recover and verify')
     failed = False
     try:
         if args.command == 'audit':
@@ -69,7 +69,7 @@ def main(argv=None):
             result = {'settled': True}
         else:
             result = verify(args.home, domain=args.domain, sim=args.sim,
-                            required=() if args.present else None, thorough=not args.quick)
+                            required=() if args.present else None, thorough=not args.quick, rtabmap=args.rtabmap)
             failed = not result['healthy']
     except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError) as error:
         print(f'{parser.prog}: {error}', file=sys.stderr)
