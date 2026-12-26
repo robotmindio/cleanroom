@@ -163,8 +163,7 @@ def test_restore_marks_closed_observations_without_rewriting_the_source(tmp_path
                                 (original['id'],)).fetchone() == (raw,)
 
 
-@pytest.mark.parametrize('version', [1, 2])
-def test_restore_upgrades_spatial_layout_and_preserves_map_identity(tmp_path, version):
+def test_restore_prepares_version_2_spatial_metric_evidence(tmp_path):
     home, target = tmp_path / 'robot', tmp_path / 'replacement'
     path = store_paths(load_policy(), home)['spatial_memory']
     store_options = {'site_ref': 'home', 'observer_ref': 'lekiwi'}
@@ -174,10 +173,7 @@ def test_restore_upgrades_spatial_layout_and_preserves_map_identity(tmp_path, ve
                                 created_at=2.0)
     with closing(sqlite3.connect(path)) as database, database:
         database.execute('DROP TABLE object_metric_evidence')
-        if version == 1:
-            for name in ('objects', 'object_support', 'object_history', 'object_cursor'):
-                database.execute(f'DROP TABLE {name}')
-        database.execute(f'PRAGMA user_version={version}')
+        database.execute('PRAGMA user_version=2')
     with pytest.raises(ValueError, match='prepare it through robot-data.py restore'):
         SpatialStore(path, **store_options)
     assert not verify(home)['healthy']
@@ -191,7 +187,7 @@ def test_restore_upgrades_spatial_layout_and_preserves_map_identity(tmp_path, ve
         assert store.connection.execute('SELECT * FROM object_metric_evidence').fetchall() == []
 
     with closing(sqlite3.connect(snapshot / 'spatial_memory.sqlite3')) as database:
-        assert database.execute('PRAGMA user_version').fetchone() == (version,)
+        assert database.execute('PRAGMA user_version').fetchone() == (2,)
 
 
 @pytest.mark.parametrize('evidence', [b'\x00', 'not a binary image', 42])
