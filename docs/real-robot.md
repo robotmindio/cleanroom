@@ -545,7 +545,7 @@ The camera matrix `k` must not be all zeroes.
 
 ## 3. Calibrate wheel odometry
 
-Place LeKiwi at the RMF charger pose `[-4.0, -2.5, 0.0]`. Measure commanded versus actual straight-line travel and rotation, then tune these driver parameters if needed (`scripts/calibrate.sh wheels` shows the measurement procedure and saves the results):
+Place LeKiwi at the measured starting pose of the approved test area. Measure commanded versus actual straight-line travel and rotation, then tune these driver parameters if needed (`scripts/calibrate.sh wheels` shows the measurement procedure and saves the results):
 
 ```text
 xy_velocity_scale
