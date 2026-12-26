@@ -225,7 +225,7 @@ def _verify_backup_file(name, entry, path):
 
 
 def _upgrade_task_journal(database: sqlite3.Connection, version: int) -> None:
-    # DEBT: docs/operations.md#versioned-contracts-and-compatibility
+    # DEBT: docs/operations.md#versioned-contracts
     with database:
         database.execute('BEGIN')
         if version < 2:
@@ -622,10 +622,12 @@ def rehearse(directory, opening_release, revision):
     with TemporaryDirectory(prefix='lekiwi-data-rehearsal-') as scratch:
         home = Path(scratch)
         rtabmap = home / _relative(graph) if graph else None
-        opening = restore(directory, home, release=revision, release_path=Path(opening_release), rtabmap=rtabmap)
-        candidate = restore(directory, home, rtabmap=rtabmap)
+        opening = restore(directory, home, stamp='opening', release=revision,
+                          release_path=Path(opening_release), rtabmap=rtabmap)
+        candidate = restore(directory, home, stamp='candidate', rtabmap=rtabmap)
         require_settled(home, domain=manifest['domain'], sim=manifest['sim'])
-        rolled_back = restore(directory, home, release=revision, release_path=Path(opening_release), rtabmap=rtabmap)
+        rolled_back = restore(directory, home, stamp='rollback', release=revision,
+                              release_path=Path(opening_release), rtabmap=rtabmap)
         if graph and 'rtabmap' in manifest['stores'] and digest(rtabmap) != manifest['stores']['rtabmap']['sha256']:
             raise RuntimeError('rollback changed the sealed RTAB-Map graph')
     return {'opening_release': revision, 'manifest_sha256': digest(directory / 'manifest.json'),

@@ -2,6 +2,7 @@
 
 import json
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -542,3 +543,33 @@ def test_opening_data_for_an_exact_release_requires_its_qualified_reader(tmp_pat
         restore(archive, tmp_path, release=release, release_path=sealed)
     assert paths['task_journal'].read_bytes() == before
     assert restore(archive, tmp_path, release=release, release_path=sealed)['verification']['healthy']
+
+
+def test_rehearsal_retains_distinct_generations_within_one_clock_second(tmp_path, monkeypatch):
+    paths, _ = populated(tmp_path)
+    with closing(TaskJournal(paths['task_journal'])) as journal:
+        journal.update('task-1', 'canceled', 'confirmed stop')
+    revision = 'b' * 40
+    archive = tmp_path / 'backup'
+    backup(tmp_path, archive, revision=revision)
+    before = (archive / 'manifest.json').read_bytes()
+    sealed = tmp_path / 'sealed'
+    sealed.mkdir()
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 26, tzinfo=timezone.utc).astimezone(tz)
+
+    checked = []
+
+    def qualify(staged, path, original):
+        assert set(staged) == set(paths)
+        checked.append((path, original))
+
+    monkeypatch.setattr(robot_data.datetime, 'datetime', FixedClock)
+    monkeypatch.setattr(robot_data, '_qualify_rollback', qualify)
+    result = robot_data.rehearse(archive, sealed, revision)
+    assert all(result[stage]['healthy'] for stage in ('opening', 'candidate', 'rollback'))
+    assert checked == [(sealed, revision), (sealed, revision)]
+    assert (archive / 'manifest.json').read_bytes() == before
