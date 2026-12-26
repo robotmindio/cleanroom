@@ -678,12 +678,12 @@ def test_stop_receipt_survives_executor_restart_for_the_exact_identity(tmp_path,
     monkeypatch.setattr('lekiwi_rmf.execution_stop.server_instance', lambda *_: 'original')
     node = SimpleNamespace(create_service=lambda *_, **__: None)
     goal_id = bytes(range(16))
-    writer = ExecutionStops(node, '/robot/explore')
+    writer = ExecutionStops(node, '/robot/explore', None)
     writer.record(goal_id, finished=True, native_state='succeeded',
                   result=Explore.Result(complete=True, mapped_area_m2=2.5, navigation_stopped=True),
                   navigation_stopped=True)
     monkeypatch.setattr('lekiwi_rmf.execution_stop.server_instance', lambda *_: 'replacement')
-    reader = ExecutionStops(node, '/robot/explore')
+    reader = ExecutionStops(node, '/robot/explore', None)
     original = GetExecutionStop.Request(goal_id=list(goal_id), executor_id='original')
     proof = reader._read(original, GetExecutionStop.Response())
     assert proof.finished and proof.navigation_stopped and proof.native_state == 'succeeded'

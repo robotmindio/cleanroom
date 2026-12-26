@@ -35,7 +35,7 @@ def test_missing_battery_is_explicitly_unavailable_not_a_number():
 def test_request_routing_covers_the_negotiated_api_only():
     assert TASK_API == {
         name: f'/robot/tasks/v2/{name}'
-        for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')
+        for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate', 'verify_place')
     }
     assert 'motion' not in TASK_API
 

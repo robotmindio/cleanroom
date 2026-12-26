@@ -39,6 +39,7 @@ from test_exploration_ros import RobotPeers, response, wait
 MODEL = 'b' * 64
 FALLBACK = 'f' * 64
 PROFILE_REVISION = 'e' * 64
+MAP_ID, MAP_EPOCH = 'a' * 64, 'b' * 32
 FX, WIDTH, HEIGHT = 554.3, 640, 480
 MOUNT = (0.1, 0.0, 0.2)
 
@@ -117,6 +118,8 @@ class Perception(Node):
         self.info = self.create_publisher(CameraInfo, '/camera/front/camera_info', 10)
         self.geometry = self.create_publisher(Octomap, '/octomap_binary', latched)
         self.revisions = self.create_publisher(String, '/robot/spatial/revision', latched)
+        self.map_context = self.create_publisher(String, '/robot/map_context', latched)
+        self.map_context.publish(String(data=json.dumps({'ready': True, 'map_id': MAP_ID, 'epoch': MAP_EPOCH})))
         self.create_service(QueryObservations, '/robot/observations/query', self.query)
         self.static = StaticTransformBroadcaster(self)
         mount = TransformStamped()
@@ -162,7 +165,9 @@ class Perception(Node):
             u = WIDTH / 2 - FX * math.tan(bearing) if abs(bearing) < 0.5 else -1
             if 15 <= u <= WIDTH - 15 and math.dist((cx, cy), (tx, ty)) <= 1.8:
                 detections.append({'label': label, 'score': 0.9, 'blue_fraction': blue,
-                                   'bbox': [u - 15, 300.0, 30.0, 40.0]})
+                                   'bbox': [u - 15, 300.0, 30.0, 40.0],
+                                   'position': {'map': {'frame_id': 'map', 'map_id': MAP_ID, 'epoch': MAP_EPOCH,
+                                                        'xyz': [tx, ty, 0.1], 'uncertainty_m': 0.02}}})
         query = self.asked if self.model == MODEL else None
         with self.lock:
             sequence = len(self.records) + 1

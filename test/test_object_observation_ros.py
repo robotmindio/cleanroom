@@ -6,6 +6,7 @@ import threading
 import time
 
 from cv_bridge import CvBridge
+from nav_msgs.msg import Odometry
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
@@ -51,6 +52,15 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
     images = peer.create_publisher(Image, '/robot/perception/astra_color/source_image', 1)
     detections = peer.create_publisher(Detection2DArray, '/robot/perception/astra_color/detections', 1)
     points = peer.create_publisher(PerceptionOperatingPoint, '/robot/perception/astra_color/operating_point', 1)
+    odom = peer.create_publisher(Odometry, '/wheel/odometry', 10)
+
+    def stationary():
+        message = Odometry()
+        message.header.stamp = peer.get_clock().now().to_msg()
+        message.pose.pose.orientation.w = 1.0
+        odom.publish(message)
+
+    peer.create_timer(0.04, stationary)
     query = peer.create_client(QueryObservations, '/robot/observations/query')
     evidence = peer.create_client(GetObservationEvidence, '/robot/observations/evidence')
     pin = peer.create_client(PinObservationEvidence, '/robot/observations/pin')
@@ -70,6 +80,7 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
     try:
         wait(lambda: query.service_is_ready() and images.get_subscription_count() == 1 and detections.get_subscription_count() == 1)
         assert not call(status, Trigger.Request()).success
+        time.sleep(0.36)  # Qualifying observations require a measured stationary window.
         image, found = capture(count=2)
         bridge = CvBridge()
         pixels = bridge.imgmsg_to_cv2(image, 'bgr8').copy()
@@ -115,7 +126,8 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
             'recognizers': [{'role': 'primary', 'model_sha256': MODEL_SHA256,
                              'open_vocabulary': False, 'labels': ['cup'], 'profile': record['profile']}],
         })))
-        # The compound service reserves two captures with a verified digest and byte count.
+        # Supply a second exposure separated by the producer's confirmation interval.
+        time.sleep(0.3)
         image.header.stamp = peer.get_clock().now().to_msg()
         found.header = image.header
         for item in found.detections:
@@ -128,7 +140,7 @@ def test_synchronized_capture_query_evidence_and_stale_stream(tmp_path):
             'request_id': 'goal-ros-preparation', 'camera_id': 'astra_color',
             'camera_sha256': record['camera_sha256'], 'label': 'cup',
             'recognizers': [[MODEL_SHA256, record['profile']['revision']]],
-            'after': record['stamp']['sec'] - 1, 'max_age_sec': 2})))
+            'after': record['stamp']['sec'] - 1, 'max_age_sec': 2, 'confirmation_window_sec': 2})))
         assert prepared.success, prepared.detail
         bundle = json.loads(prepared.response_json)
         assert bundle['schema'] == 2 and bundle['stream_ready']
