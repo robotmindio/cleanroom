@@ -35,11 +35,13 @@ def _is_tailscale_address(address: str) -> bool:
         return False
 
 
-# Each deployment profile fills in topology arguments the operator did not
-# pass explicitly, so previously installed service arguments keep working.
+# Deployment profiles assign ownership of the devices and sensor streams.
 PROFILES = {
     "sim": {"mode": "sim", "camera_source": "local", "lidar_source": "local", "laser_source": "auto"},
     "wired": {"mode": "real", "camera_source": "local", "lidar_source": "local", "laser_source": "auto"},
+    "wired-lidar-service": {
+        "mode": "real", "camera_source": "local", "lidar_source": "remote", "laser_source": "ld06",
+    },
     "split": {"mode": "real", "camera_source": "remote", "lidar_source": "remote", "laser_source": "ld06"},
 }
 CHOICES = {
@@ -412,7 +414,14 @@ def validate_context(context, *_args, **_kwargs):
     """
     from launch.substitutions import LaunchConfiguration
 
-    values = {name: LaunchConfiguration(name).perform(context) for name in ARGUMENT_NAMES}
+    profile = PROFILES[LaunchConfiguration("profile").perform(context)]
+    ownership = {key: value for key, value in profile.items() if key != "laser_source"}
+    if overrides := ownership.keys() & context.launch_configurations.keys():
+        raise ValueError(f"use profile to select deployment topology instead of {', '.join(sorted(overrides))}")
+    values = {
+        name: ownership[name] if name in ownership else LaunchConfiguration(name).perform(context)
+        for name in ARGUMENT_NAMES
+    }
     bundle = validate_launch_arguments(
         values, trusted_rosbridge_addresses=_tailscale_ipv4_addresses()
     )

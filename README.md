@@ -267,7 +267,7 @@ On a compute host shared with Fiber through Tailscale, install the service with
 `scripts/install-compute-services.sh --remote DEVICE_ADDR --rosbridge-tailnet`.
 This binds rosbridge only to that host's authenticated `tailscale0` address.
 
-The disposable `mode:=sim` test topology deliberately permits an unprotected
+The disposable `profile:=sim` test topology deliberately permits an unprotected
 rosbridge endpoint. ZMQ is also permitted without CURVE for trusted device-LAN
 deployments; CURVE remains available when that network cannot be trusted.
 

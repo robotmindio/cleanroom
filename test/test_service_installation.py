@@ -202,7 +202,9 @@ class SystemBus:
             while not ros_args.exists() and time.monotonic() < deadline:
                 time.sleep(.02)
             assert ros_args.exists() and process.poll() is None
-            assert 'map:=/a path/map.yaml' in json.loads(ros_args.read_text())
+            launch_arguments = json.loads(ros_args.read_text())
+            assert launch_arguments.count('profile:=split') == 1
+            assert 'map:=/a path/map.yaml' in launch_arguments
             launcher = int((tmp_path / 'runtime/stack.pid').read_text())
             assert launcher == process.pid
             os.kill(launcher, signal.SIGINT)

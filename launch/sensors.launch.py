@@ -84,12 +84,14 @@ def _sensors(context):
             }],
             output="screen",
         ))
-    if topology.remote_camera or topology.remote_ld06:
-        # Device sensors cross the network only through zenoh: DDS stays on
-        # each machine (cyclonedds.xml), and the device's lekiwi-zenoh
-        # service exports exactly the topics this bridge imports.
-        # Separate client sessions retain isolation after a Zenoh 1.5 reconnect.
-        for traffic, priorities in (("scan", "0-1"), ("depth", "2-5"), ("images", "6-7")):
+    # Device sensors cross the network only through Zenoh. Separate client
+    # sessions retain traffic isolation after a reconnect.
+    for enabled, traffic, priorities in (
+        (topology.remote_ld06, "scan", "0-1"),
+        (topology.remote_camera, "depth", "2-5"),
+        (topology.remote_camera, "images", "6-7"),
+    ):
+        if enabled:
             actions.append(ExecuteProcess(
                 cmd=[
                     "zenoh-bridge-ros2dds",

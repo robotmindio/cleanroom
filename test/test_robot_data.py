@@ -118,6 +118,51 @@ def test_backup_restore_round_trip_rebuilds_indexes_and_reconciles_evidence(tmp_
         store.close()
 
 
+@pytest.mark.parametrize('provable', [True, False])
+def test_restore_marks_closed_observations_without_rewriting_the_source(tmp_path, provable):
+    home, target = tmp_path / 'robot', tmp_path / 'replacement'
+    paths, documents = populated(home)
+    original = documents[0]
+    unmarked = original.copy()
+    del unmarked['vocabulary']
+    if not provable:
+        unmarked['profile'] = {**unmarked['profile'], 'revision': '0' * 64}
+    raw = json.dumps(unmarked, sort_keys=True)
+    with closing(sqlite3.connect(paths['observations'])) as database, database:
+        before = database.execute(
+            'SELECT sequence, id, stored_at, evidence FROM observations WHERE id=?',
+            (original['id'],),
+        ).fetchone()
+        epoch = database.execute('SELECT epoch FROM metadata').fetchone()
+        database.execute(
+            'UPDATE observations SET document=?, bytes=? WHERE id=?',
+            (raw, len(raw.encode()) + len(before[3]), original['id']),
+        )
+    snapshot = tmp_path / 'backup'
+    backup(home, snapshot)
+    restored = store_paths(load_policy(), target)
+    if not provable:
+        with pytest.raises(ValueError, match='lacks a provable vocabulary marker'):
+            restore(snapshot, target)
+        assert not any(path.exists() for path in restored.values())
+        return
+
+    result = restore(snapshot, target)
+    assert result['verification']['visual_evidence'] == 'verified'
+    with closing(sqlite3.connect(restored['observations'])) as database:
+        sequence, identity, stored_at, evidence, document, size = database.execute(
+            'SELECT sequence, id, stored_at, evidence, document, bytes FROM observations WHERE id=?',
+            (original['id'],),
+        ).fetchone()
+        assert (sequence, identity, stored_at, evidence) == before
+        assert json.loads(document) == original
+        assert size == len(document.encode()) + len(evidence)
+        assert database.execute('SELECT epoch FROM metadata').fetchone() == epoch
+    with closing(sqlite3.connect(snapshot / 'observations.sqlite3')) as database:
+        assert database.execute('SELECT document FROM observations WHERE id=?',
+                                (original['id'],)).fetchone() == (raw,)
+
+
 @pytest.mark.parametrize('evidence', [b'\x00', 'not a binary image', 42])
 def test_records_without_matching_media_restore_history_but_not_visual_memory(tmp_path, evidence):
     home = tmp_path / 'robot'

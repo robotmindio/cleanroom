@@ -16,7 +16,7 @@
 #
 #   devices elsewhere (--remote <addr>): the base unit has no local host
 #     dependency, and
-#     LEKIWI_STACK_ARGS carries camera_source:=remote remote_ip:=<addr>. The
+#     LEKIWI_STACK_ARGS carries profile:=split remote_ip:=<addr>. The
 #     driver then republishes the host's front JPEG as if it were local.
 #
 # Either way the stack may come up before the other half of the robot does.
@@ -43,7 +43,7 @@ Environment=HOME=@SERVICE_HOME@
 Environment=LEKIWI_WS=@WORKSPACE@
 WorkingDirectory=@PROJECT_ROOT@
 # Launch arguments chosen by the installer for this topology, e.g.
-# camera_source:=remote remote_ip:=... . /etc/default/lekiwi-stack is rewritten
+# profile:=split remote_ip:=... . /etc/default/lekiwi-stack is rewritten
 # on every installer run; extra arguments (slam_mode:=localization) belong in a
 # drop-in that repeats ExecStart= with them appended.
 Environment=LEKIWI_SLEEP_INHIBITED=true

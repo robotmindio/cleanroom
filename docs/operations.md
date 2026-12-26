@@ -193,3 +193,13 @@ The task journal's v0–v4 migrations belong to `scripts/robot-data.py restore`
 while retained backups contain those versions. `scripts/robot-data.py verify`
 reports the installed schema and qualifies it for gateway startup. Retire an
 offline migration after the oldest supported backup passes without it.
+
+
+Restore observations from a verified backup before activating a Fiber image that
+requires an explicit vocabulary on archived captures. With the observation writer
+stopped, `robot-data.py backup` and `robot-data.py restore` mark a retained closed
+proposal only when its existing capture and inference IDs establish that operating
+point. Restore preserves the observation epoch, cursor sequence, pins, JPEGs and
+original backup. If provenance is incomplete, restore reports the sequence and
+leaves the destination untouched. Qualify the supported backup and the rollback
+writer before reopening observation ingestion and Fiber's archival sync.

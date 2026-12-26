@@ -233,6 +233,54 @@ def _restore_lock(path, cleanup):
         raise RuntimeError(f'{path.name} is open by its node; stop the robot services before restoring') from error
 
 
+def _prepare_observation_snapshot(staging):
+    """Record the vocabulary on a verified, offline copy without changing capture identity."""
+    with closing(sqlite3.connect(staging)) as database, database:
+        if database.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'"
+        ).fetchone() is None:
+            return
+        unmarked = database.execute(
+            """SELECT sequence, id, document FROM observations
+               WHERE json_type(document, '$.vocabulary') IS NULL ORDER BY sequence"""
+        )
+        for sequence, observation_id, raw in unmarked:
+            document = json.loads(raw)
+            # The original closed-proposal writer bound the model and proposal revision
+            # into the inference ID. Open captures also bind the query revision.
+            try:
+                capture = json.dumps(
+                    [document['camera_id'], document['frame_id'], document['stamp']],
+                    sort_keys=True,
+                ).encode()
+                capture_id = hashlib.sha256(capture).hexdigest()
+                inference = f"{capture_id}:{document['model_sha256']}:{document['profile']['revision']}"
+                if (document.get('query') is not None or document['capture_id'] != capture_id
+                        or document['id'] != observation_id
+                        or hashlib.sha256(inference.encode()).hexdigest() != observation_id):
+                    raise ValueError('capture identity does not identify a closed proposal')
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(
+                    f'observation sequence {sequence} lacks a provable vocabulary marker'
+                ) from error
+            document['vocabulary'] = 'closed'
+            marked = json.dumps(document, allow_nan=False, sort_keys=True)
+            database.execute(
+                'UPDATE observations SET document=?, bytes=bytes+? WHERE sequence=?',
+                (marked, len(marked.encode()) - len(raw.encode()), sequence),
+            )
+        if database.execute(
+            """SELECT 1 FROM observations WHERE
+               CASE json_extract(document, '$.vocabulary')
+                 WHEN 'closed' THEN json_type(document, '$.query') IS NULL
+                                 OR json_type(document, '$.query') = 'null'
+                 WHEN 'open' THEN json_type(document, '$.query') IS 'object'
+                 ELSE 0
+               END IS NOT TRUE LIMIT 1"""
+        ).fetchone():
+            raise ValueError('observation snapshot has an invalid vocabulary or query')
+
+
 def restore(directory, home, *, policy=None, stamp=None):
     """Replace the stores from a verified backup; each replaced file is kept beside it, never deleted."""
     with ExitStack() as cleanup:
@@ -266,6 +314,8 @@ def restore(directory, home, *, policy=None, stamp=None):
             _verify_backup_file(name, entry, staging)
             if name == 'task_journal':
                 _prepare_task_journal_snapshot(staging)
+            elif name == 'observations':
+                _prepare_observation_snapshot(staging)
             staged[name] = staging
         kept = {}
         for name, staging in staged.items():

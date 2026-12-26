@@ -65,14 +65,19 @@ def test_bridge_configs_require_the_same_private_ca_and_never_use_plaintext():
         assert f'root_ca_certificate: "{TLS_DIR}/ca.crt"' in config
     assert f'"{TLS_DIR}/device.key"' in device and f'"{TLS_DIR}/device.crt"' in device
     assert f'"{TLS_DIR}/compute.key"' in compute and f'"{TLS_DIR}/compute.crt"' in compute
-    for arguments in ({"profile": "split"}, {"profile": "wired", "camera_source": "remote",
-                                             "laser_source": "camera", "remote_ip": "192.0.2.4"}):
+    for arguments, priorities in (
+        ({"profile": "split"}, ["0-1", "2-5", "6-7"]),
+        ({"profile": "split", "remote_ip": "192.0.2.4"}, ["0-1", "2-5", "6-7"]),
+        ({
+            "profile": "split", "localization": "amcl", "publish_camera": "false",
+            "map_bundle_approved": True,
+        }, ["0-1"]),
+        ({"profile": "wired-lidar-service"}, ["0-1"]),
+    ):
         bridges = [record["process"] for record in resolve_bringup(**arguments)
                    if "process" in record and record["process"][0] == "zenoh-bridge-ros2dds"]
-        assert len(bridges) == 3
         endpoints = [bridge[bridge.index("-e") + 1] for bridge in bridges]
-        assert len(endpoints) == 3
-        assert sorted(endpoint.split("?prio=")[-1] for endpoint in endpoints) == ["0-1", "2-5", "6-7"]
+        assert sorted(endpoint.split("?prio=")[-1] for endpoint in endpoints) == priorities
         assert all(endpoint.startswith("tls/") and ":7447?prio=" in endpoint for endpoint in endpoints)
     for config in computes:
         assert 'mode: "client"' in config and "listen: { endpoints: [] }" in config
@@ -105,7 +110,7 @@ def test_sensor_bridge_caps_previews_and_drops_stale_sensor_samples_on_congestio
 def test_main_installers_provision_the_identities():
     compute = (ROOT / "scripts" / "install-compute-services.sh").read_text()
     assert 'setup-zenoh-tls.sh" --user "$LEKIWI_SERVICE_USER" "${REMOTE:-local}"' in compute
-    assert '$STACK_ARGS == *start_rmf:=true*' in compute
+    assert '$STACK_ARGS == profile:=split* || $STACK_ARGS == profile:=wired-lidar-service' in compute
     # test_service_installation checks that a change to setup-zenoh-tls.sh changes the
     # compute service fingerprint, so deploy-split refreshes the compute service.
 

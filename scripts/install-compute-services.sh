@@ -8,7 +8,7 @@
 #        [--service-user USER] [--workspace PATH] [--curve-dir PATH] [--no-start]
 #   no --remote and no LEKIWI_ROBOT_HOST in .env: the device side runs here too; the stack is
 #                 ordered after lekiwi-host.service and starts once its ZMQ
-#                 port answers (camera_source:=local).
+#                 port answers (profile:=wired).
 #   --remote    : motors and cameras live on DEVICE_ADDR instead; compressed
 #                 frames stream from there and relays in the bringup expand
 #                 them into the same canonical topics. The device-side LD06
@@ -131,13 +131,13 @@ else
     fi
     # The standard device installer owns the LD06 serial port through its
     # service, even when this compute stack shares the same machine.
-    [[ -f $lidar_unit ]] && STACK_ARGS="profile:=wired laser_source:=ld06 lidar_source:=remote" || STACK_ARGS="profile:=wired"
+    [[ -f $lidar_unit ]] && STACK_ARGS="profile:=wired-lidar-service" || STACK_ARGS="profile:=wired"
   fi
 fi
 
 # Device sensors cross the network through the mutual-TLS zenoh bridge; make sure both
 # ends have their identities (a no-op once they are installed).
-if [[ $STACK_ARGS == *remote* || $STACK_ARGS == *start_rmf:=true* ]]; then
+if [[ $STACK_ARGS == profile:=split* || $STACK_ARGS == profile:=wired-lidar-service ]]; then
   log "Ensuring the zenoh bridge TLS identities"
   as_root "$PROJECT_ROOT/scripts/setup-zenoh-tls.sh" --user "$LEKIWI_SERVICE_USER" "${REMOTE:-local}"
 fi
@@ -154,8 +154,10 @@ fi
 
 if [[ -n $REMOTE ]]; then
   log "Installing lekiwi-stack.service (--remote $REMOTE, device LD06)"
-elif [[ $STACK_ARGS == *remote* ]]; then
-  log "Installing lekiwi-stack.service (loopback camera_source:=remote)"
+elif [[ $STACK_ARGS == profile:=split* ]]; then
+  log "Installing lekiwi-stack.service (camera and lidar services over loopback)"
+elif [[ $STACK_ARGS == profile:=wired-lidar-service* ]]; then
+  log "Installing lekiwi-stack.service (local cameras and lidar service)"
 else
   log "Installing lekiwi-stack.service (local cameras)"
 fi

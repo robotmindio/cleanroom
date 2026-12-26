@@ -414,14 +414,85 @@
  {
   "arguments": [],
   "env": {},
-  "name": "camera_relay",
+  "name": "astra_cloud_filter",
   "namespace": "",
-  "node": "lekiwi_rmf/camera_relay",
+  "node": "lekiwi_rmf/astra_cloud_filter",
   "output": "screen",
-  "parameters": {},
+  "parameters": {
+   "image_max_rate_hz": 2.0,
+   "jpeg_quality": 70,
+   "max_rate_hz": 10.0,
+   "pixel_stride": 8
+  },
   "remappings": [],
   "respawn": false,
-  "respawn_delay": null,
+  "respawn_delay": 5.0,
+  "ros_arguments": []
+ },
+ {
+  "arguments": [],
+  "env": {},
+  "name": "astra_pro",
+  "namespace": "",
+  "node": "astra_camera/astra_camera_node",
+  "output": "screen",
+  "parameters": {
+   "camera_link_frame_id": "astra_camera_link",
+   "camera_name": "camera",
+   "color_camera_info_qos": "SENSOR_DATA",
+   "color_depth_synchronization": true,
+   "color_fps": 15,
+   "color_frame_id": "astra_camera_link",
+   "color_height": 480,
+   "color_optical_frame_id": "astra_camera_optical_frame",
+   "color_qos": "DEFAULT",
+   "color_width": 640,
+   "depth_camera_info_qos": "SENSOR_DATA",
+   "depth_fps": 30,
+   "depth_frame_id": "astra_camera_link",
+   "depth_height": 240,
+   "depth_optical_frame_id": "astra_camera_optical_frame",
+   "depth_qos": "SENSOR_DATA",
+   "depth_registration": true,
+   "depth_width": 320,
+   "enable_color": true,
+   "enable_colored_point_cloud": false,
+   "enable_depth": true,
+   "enable_ir": false,
+   "enable_point_cloud": true,
+   "point_cloud_qos": "SENSOR_DATA",
+   "publish_tf": false,
+   "serial_number": "17121112937",
+   "use_uvc_camera": true,
+   "uvc_camera_format": "mjpeg",
+   "uvc_product_id": 1281,
+   "uvc_retry_count": 100,
+   "uvc_vendor_id": 11205
+  },
+  "remappings": [
+   [
+    "/color/image_raw",
+    "/camera/astra/color/image_raw"
+   ],
+   [
+    "/color/camera_info",
+    "/camera/astra/color/camera_info"
+   ],
+   [
+    "/depth/image_raw",
+    "/camera/astra/depth/image_raw"
+   ],
+   [
+    "/depth/camera_info",
+    "/camera/astra/depth/camera_info"
+   ],
+   [
+    "/depth/points",
+    "/camera/depth/points_raw"
+   ]
+  ],
+  "respawn": false,
+  "respawn_delay": 5.0,
   "ros_arguments": []
  },
  {
@@ -530,39 +601,6 @@
  {
   "arguments": [],
   "env": {},
-  "name": "free_space",
-  "namespace": "",
-  "node": "lekiwi_rmf/free_space.py",
-  "output": "screen",
-  "parameters": {
-   "camera_height": 0.093,
-   "camera_offset_x": 0.03,
-   "camera_offset_y": 0.0,
-   "camera_pitch": 0.031,
-   "camera_roll": 0.0,
-   "camera_yaw": 0.0
-  },
-  "remappings": [
-   [
-    "image",
-    "/camera/front/image_raw"
-   ],
-   [
-    "camera_info",
-    "/camera/front/camera_info"
-   ],
-   [
-    "scan",
-    "/scan"
-   ]
-  ],
-  "respawn": false,
-  "respawn_delay": null,
-  "ros_arguments": []
- },
- {
-  "arguments": [],
-  "env": {},
   "name": "robot_tasks",
   "namespace": "",
   "node": "lekiwi_rmf/robot_tasks",
@@ -584,6 +622,42 @@
   "remappings": [],
   "respawn": true,
   "respawn_delay": 2.0,
+  "ros_arguments": []
+ },
+ {
+  "arguments": [],
+  "env": {},
+  "name": "scan_self_filter",
+  "namespace": "",
+  "node": "lekiwi_rmf/scan_self_filter",
+  "output": "screen",
+  "parameters": {
+   "body_end_deg": [
+    234.0,
+    284.0,
+    315.0,
+    342.0,
+    350.0
+   ],
+   "body_max_range_m": [
+    0.24,
+    0.228,
+    0.26,
+    0.226,
+    0.218
+   ],
+   "body_start_deg": [
+    210.0,
+    254.0,
+    299.0,
+    315.0,
+    342.0
+   ],
+   "input_topic": "/pi/lidar/scan"
+  },
+  "remappings": [],
+  "respawn": false,
+  "respawn_delay": null,
   "ros_arguments": []
  },
  {
@@ -867,28 +941,26 @@
   "name": null,
   "output": "screen",
   "process": [
-   "zenoh-bridge-ros2dds",
-   "-c",
-   "$(share lekiwi_rmf)/config/zenoh_compute_depth.json5",
-   "-e",
-   "tls/127.0.0.1:7447?prio=2-5"
+   "$(share lekiwi_rmf)/scripts/camera-supervisor.sh",
+   "--device",
+   "/dev/video0",
+   "--name",
+   "front_camera",
+   "--namespace",
+   "/camera/front",
+   "--camera-name",
+   "lekiwi_front",
+   "--frame",
+   "front_camera_optical_frame",
+   "--size",
+   "[320, 240]",
+   "--camera-info-url",
+   "file://$(env HOME)/.ros/camera_info/lekiwi_front.yaml",
+   "--jpeg-quality",
+   ""
   ],
-  "respawn": true,
-  "respawn_delay": 1.0
- },
- {
-  "env": {},
-  "name": null,
-  "output": "screen",
-  "process": [
-   "zenoh-bridge-ros2dds",
-   "-c",
-   "$(share lekiwi_rmf)/config/zenoh_compute_images.json5",
-   "-e",
-   "tls/127.0.0.1:7447?prio=6-7"
-  ],
-  "respawn": true,
-  "respawn_delay": 1.0
+  "respawn": false,
+  "respawn_delay": null
  },
  {
   "env": {},
