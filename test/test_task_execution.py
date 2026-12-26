@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import OccupancyGrid
 import pytest
@@ -29,9 +30,11 @@ from rtabmap_msgs.msg import MapGraph
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
+from trajectory_msgs.msg import JointTrajectoryPoint
 import yaml
 
 from lekiwi_rmf.action import Explore, RunSkill
+from lekiwi_rmf.arm_start_guard import ArmStartGuard, SKILL_SCOPE_PREFIX
 from lekiwi_rmf.exploration_owner_guard import ExplorationOwnerGuard
 from lekiwi_rmf import object_map, robot_data
 from lekiwi_rmf.object_detector import ObjectDetector
@@ -64,8 +67,9 @@ REGISTRY = {name: {
 class ExecutionPeers(Peers):
     """The gateway test doubles plus a skill runner."""
 
-    def __init__(self, context):
+    def __init__(self, context, arm_store):
         super().__init__(context)
+        self._arm_scope = ArmStartGuard(self, path=arm_store)
         self.reject_skill = False
         self.skill_report = '{"arm_stopped":true,"base_stopped":true}'
         self.skilling = ActionServer(self, RunSkill, '/robot/skills/run', self.skill,
@@ -75,12 +79,24 @@ class ExecutionPeers(Peers):
                                      callback_group=ReentrantCallbackGroup())
 
     def skill(self, goal):
-        return self.execute(goal, RunSkill.Result(outcome='finished', detail='ran to its end',
-                                                  result_json=self.skill_report),
-                            lambda: RunSkill.Feedback(stage='chunk'))
+        child = SimpleNamespace(goal_id=SimpleNamespace(uuid=list(uuid4().bytes)), request=FollowJointTrajectory.Goal())
+        child.request.trajectory.header.frame_id = SKILL_SCOPE_PREFIX + bytes(goal.goal_id.uuid).hex()
+        child.request.trajectory.points = [JointTrajectoryPoint()]
+        self._arm_scope.begin(child)
+        result = self.execute(goal, RunSkill.Result(outcome='finished', detail='ran to its end',
+                                                    result_json=self.skill_report),
+                              lambda: RunSkill.Feedback(stage='chunk'))
+        try:
+            stopped = json.loads(result.result_json).get('arm_stopped') is True
+        except ValueError:
+            stopped = False
+        if stopped:
+            self._arm_scope.finish(child)
+        return result
 
     def destroy_node(self):
         self.skilling.destroy()
+        self._arm_scope.close()
         return super().destroy_node()
 
 
@@ -91,7 +107,7 @@ class Robot:
         self.path = str(tmp_path / 'tasks.sqlite3')
         self.registry = tmp_path / 'skills.yaml'
         self.registry.write_text(yaml.safe_dump({'skills': REGISTRY}))
-        self.peers = ExecutionPeers(self.context)
+        self.peers = ExecutionPeers(self.context, tmp_path / 'arm-scopes.db')
         self.guard = ExplorationOwnerGuard(context=self.context)
         self.client = Node('execution_client', context=self.context)
         self.extra_nodes = []

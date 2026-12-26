@@ -89,6 +89,7 @@ from lekiwi_rmf.skills import (
 BODY_PROFILE = 'lekiwi:' + hashlib.sha256(json.dumps([*ARM_JOINTS, *BASE_COMMANDS]).encode()).hexdigest()[:16]
 REFERENCE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$')
 TASK_ID = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+ARM_SCOPED = {*FINAL_JOINT_GROUPS, 'skill'}
 CHECKPOINT_FIELDS = {'summary', 'goal', 'interpretation', 'references', 'plan', 'remote_commands',
                      'generations', 'resources', 'progress', 'pending_verifications'}
 COMPENSATION_INTENTS = {'restore': ('reversible',), 'repair': ('reversible', 'compensable'),
@@ -405,7 +406,7 @@ class TaskGateway(Node):
                    if 'action' in CAPABILITIES[row['capability']] else [])
         if row['capability'] in self._stop_clients:
             clients.append(('stop', self._stop_clients[row['capability']]))
-        if row['capability'] in FINAL_JOINT_GROUPS:
+        if row['capability'] in ARM_SCOPED:
             clients.append(('arm_stop', self._arm_stop_client))
         for kind, client in clients:
             key = (kind, identifier)
@@ -801,14 +802,16 @@ class TaskGateway(Node):
             holder['query'] = [json.loads(row['parameters'])['query']]
         arm = state['arm']
         arm_task = self._row(arm['task_id']) if arm is not None else None
-        if arm_task is not None and arm_task['capability'] in FINAL_JOINT_GROUPS:
+        if arm_task is not None and arm_task['capability'] in ARM_SCOPED:
             result = json.loads(arm_task['result'])
             task = result['_task']
             values = task['effective_parameters'] or task['parameters']
-            joints = values['joints'] if arm_task['capability'] == 'reach' else {GRIPPER_JOINT: values['position_rad']}
-            arm['moveit'] = {'goal_id': bytes(arm_task['goal_id']).hex(), 'joints': joints,
-                             'deadline_unix_sec': task['parameters'].get('deadline_unix_sec'),
-                             'seal': result.get('arm_parent_terminal') is True}
+            capability = arm_task['capability']
+            joints = values['joints'] if capability == 'reach' else (
+                {GRIPPER_JOINT: values['position_rad']} if capability == 'gripper' else {})
+            arm['execution'] = {'goal_id': bytes(arm_task['goal_id']).hex(), 'joints': joints, 'capability': capability,
+                                'deadline_unix_sec': task['parameters'].get('deadline_unix_sec'),
+                                'seal': result.get('arm_parent_terminal') is True}
         base = state['base']
         if self._base_authority == 'rmf':
             base_owner = 'rmf'
@@ -1025,9 +1028,9 @@ class TaskGateway(Node):
                 if status.status in (4, 5, 6):
                     self._terminal_seen.setdefault(row['id'], time.monotonic())
                     if (row['server_id'] and self._server_id(row['capability']) == row['server_id']
-                            and (row['capability'] in FINAL_JOINT_GROUPS or row['capability'] in ('explore', 'search'))):
+                            and (row['capability'] in ARM_SCOPED or row['capability'] in ('explore', 'search'))):
                         result = json.loads(row['result'])
-                        field = 'arm_parent_terminal' if row['capability'] in FINAL_JOINT_GROUPS else 'base_parent_terminal'
+                        field = 'arm_parent_terminal' if row['capability'] in ARM_SCOPED else 'base_parent_terminal'
                         if result.get(field) is not True:
                             self._update(row['id'], 'unknown', 'executor ended; awaiting independently verified stop',
                                          {**result, field: True}, 'result_unconfirmed')
@@ -1086,11 +1089,12 @@ class TaskGateway(Node):
                 self._update(identifier, 'unknown', 'nonterminal ROS result', code='result_unconfirmed')
             return
         state = states[response.status]
-        if capability in FINAL_JOINT_GROUPS:
+        if capability in ARM_SCOPED:
             if not server_id or server_id != row['server_id']:
                 return
-            self._update(identifier, 'unknown', 'MoveGroup ended; awaiting controller scope stop',
-                         {**result, 'arm_parent_terminal': True, 'native_state': state}, 'arm_stop_unconfirmed')
+            code = 'base_stop_unconfirmed' if capability == 'skill' and result.get('arm_stopped') else 'arm_stop_unconfirmed'
+            self._update(identifier, 'unknown', 'arm executor ended; awaiting controller scope stop',
+                         {**result, 'arm_parent_terminal': True, 'native_state': state}, code)
             self._publish_resources()
             return
         missing = [field.removesuffix('_stopped') for field in spec.get('stop_fields', ())
@@ -1169,9 +1173,13 @@ class TaskGateway(Node):
                 result.update(native, native_state=response.native_state)
             except (ValueError, TypeError, KeyError, RecursionError) as error:
                 self.get_logger().warning(f'retained result invalid for {identifier}: {error}')
-        result.update(proofs, stop_receipt={'goal_id': bytes(row['goal_id']).hex(), 'executor_id': executor_id},
-                      termination_confirmed=True)
-        self._finish_stop_receipt(row, result)
+        result.update(proofs, stop_receipt={'goal_id': bytes(row['goal_id']).hex(), 'executor_id': executor_id})
+        if capability == 'skill':
+            self._update(identifier, 'unknown', 'skill ended; awaiting controller scope stop',
+                         {**result, 'arm_parent_terminal': True}, 'arm_stop_unconfirmed')
+            self._publish_resources()
+            return
+        self._finish_stop_receipt(row, {**result, 'termination_confirmed': True})
 
     def _lookup_arm_stop(self, row, now):
         if json.loads(row['result']).get('arm_parent_terminal') is not True:
@@ -1210,9 +1218,16 @@ class TaskGateway(Node):
         except (RuntimeError, OSError) as error:
             self.get_logger().warning(f'arm scope proof unconfirmed: {error}', throttle_duration_sec=5)
             return
-        if response.finished is True and response.arm_stopped is True:
-            result.update(arm_stopped=True, termination_confirmed=True, arm_scope_id=scope_id)
-            self._finish_stop_receipt(row, result)
+        if response.finished is not True or response.arm_stopped is not True:
+            return
+        if row['capability'] == 'skill' and result.get('base_stopped') is not True:
+            now = time.monotonic()
+            verified_after = self._base_stop_since.setdefault(identifier, now)
+            if not self._rmf_stop_confirmed(verified_after, now):
+                return
+            result['base_stopped'] = True
+        result.update(arm_stopped=True, termination_confirmed=True, arm_scope_id=scope_id)
+        self._finish_stop_receipt(row, result)
 
     def _finish_stop_receipt(self, row, result):
         identifier, capability = row['id'], row['capability']
@@ -1308,7 +1323,7 @@ class TaskGateway(Node):
             if not (self._guard[0] and now - self._guard[1] < 1.0
                     and self._ack[0] == row['goal_id'] and now - self._ack[1] < 1.0):
                 return
-        if capability in FINAL_JOINT_GROUPS:
+        if capability in ARM_SCOPED:
             if self._reach_ack[0] != row['goal_id'] or now - self._reach_ack[1] >= 1.0:
                 return
         client = self._action_clients[capability]
@@ -1427,7 +1442,7 @@ class TaskGateway(Node):
                 self._lookup_stop_receipt(row, now)
                 if capability in ('explore', 'search') and self._recover_base_scope(row, now):
                     continue
-                if capability in FINAL_JOINT_GROUPS:
+                if capability in ARM_SCOPED:
                     self._lookup_arm_stop(row, now)
             # Result calls wait through execution; only expire after observed termination.
             for kind in ('cancel', 'result'):
@@ -1515,7 +1530,15 @@ class TaskGateway(Node):
                 self._update(identifier, 'unknown', 'original executor replaced and goal absent; checking native stop',
                              {**result, 'base_parent_terminal': True}, 'navigation_stop_unconfirmed')
             return self._recover_base_scope(self._row(identifier), now)
-        if capability in FINAL_JOINT_GROUPS or CAPABILITIES[capability].get('stop_fields'):
+        if capability == 'skill' and replaced and self._server_id(capability) == current:
+            self._observed[capability].discard(row['goal_id'])
+            result = json.loads(row['result'])
+            if result.get('arm_parent_terminal') is not True:
+                self._update(identifier, 'unknown', 'skill executor replaced; sealing its controller scope',
+                             {**result, 'arm_parent_terminal': True}, 'arm_stop_unconfirmed')
+                self._publish_resources()
+            return False
+        if capability in ARM_SCOPED or CAPABILITIES[capability].get('stop_fields'):
             return False
         # An original server can only deny a goal after the sender is gone. Direct navigation
         # additionally relies on its independent owner guard and a replacement Nav2 server.

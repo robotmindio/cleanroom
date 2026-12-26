@@ -589,10 +589,12 @@ their deadline and target at the controller and motor host.
 
 Executor receipts bind a finished action, its result and positive stop fields
 to the original executor instance and action UUID. A replacement can serve
-the retained receipt. The arm controller enrolls MoveIt trajectories against
+the retained receipt. The arm controller enrolls MoveIt trajectories and managed skill chunks against
 the reserved parent before upload. When the parent ends it seals admission
 for that scope and confirms each recorded trajectory stopped. A replacement
 driver can use the original motor-host session and goal ID from a fresh
 terminal observation. Explore and Search can reconcile a lost parent result
 through the independent navigation guard and sustained stationary odometry.
+Managed skill chunks carry their exact skill UUID and are refused once its
+scope is sealed. Attended acquisition uses the acquisition launch profile.
 An unresolved scope retains its resources.

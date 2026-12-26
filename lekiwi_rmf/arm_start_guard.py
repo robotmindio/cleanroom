@@ -17,17 +17,19 @@ from lekiwi_rmf.store_lock import lock_store
 
 ARM_START_ACK = '/robot/arm/reach_guarded'
 ARM_SCOPE_STOP = '/robot/arm/managed_stop'
+SKILL_SCOPE_PREFIX = 'lekiwi_skill_'
 TERMINAL = {'succeeded', 'aborted', 'canceled'}
 
 
 class ArmStartGuard:
-    def __init__(self, node, *, callback_group=None):
+    def __init__(self, node, *, callback_group=None, path=None):
         self._lock = Lock()
         self._scope = None
         self._seen = 0.0
         self._host_proof = None
         self._logger = node.get_logger()
-        path = Path.home() / '.ros/lekiwi-execution-stops' / f'arm-scope-{node.context.get_domain_id()}.sqlite3'
+        if path is None:
+            path = Path.home() / '.ros/lekiwi-execution-stops' / f'arm-scope-{node.context.get_domain_id()}.sqlite3'
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._owner = lock_store(path)
         self._db = sqlite3.connect(path, check_same_thread=False)
@@ -59,14 +61,16 @@ class ArmStartGuard:
         if snapshot['schema'] != 1:
             raise ValueError('unsupported resource snapshot')
         arm = snapshot['resources']['arm']
-        scope = arm.get('moveit') if arm is not None else None
+        scope = arm.get('execution') if arm is not None else None
         if scope is None:
             return None
         identifier = bytes.fromhex(scope['goal_id'])
         deadline, joints = scope['deadline_unix_sec'], scope['joints']
         if (len(identifier) != 16 or type(scope['seal']) is not bool
                 or (deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)))
-                or not isinstance(joints, dict) or not joints or set(joints) - set(ARM_JOINTS)
+                or scope['capability'] not in ('reach', 'gripper', 'skill')
+                or not isinstance(joints, dict) or set(joints) - set(ARM_JOINTS)
+                or bool(joints) == (scope['capability'] == 'skill')
                 or any(type(value) not in (int, float) or not math.isfinite(value) for value in joints.values())):
             raise ValueError('invalid managed arm scope')
         return scope
@@ -98,7 +102,10 @@ class ArmStartGuard:
         if not self._valid:
             raise ValueError('arm resource snapshot is invalid or not yet established')
         scope = self._scope
+        frame = trajectory.header.frame_id
         if scope is None:
+            if frame.startswith(SKILL_SCOPE_PREFIX):
+                raise ValueError('skill arm trajectory has no live reservation')
             if self._db.execute('SELECT 1 FROM children WHERE stopped=0 LIMIT 1').fetchone():
                 raise ValueError('a previously authorized arm trajectory has no stop proof')
             return None
@@ -109,6 +116,11 @@ class ArmStartGuard:
         sealed, = self._db.execute('SELECT sealed FROM scopes WHERE id=?', (scope['goal_id'],)).fetchone()
         if sealed or time.monotonic() - self._seen >= 1.0 or expires is not None and time.time() >= expires:
             raise ValueError('managed arm authorization expired or sealed')
+        if scope['capability'] == 'skill':
+            if frame != SKILL_SCOPE_PREFIX + scope['goal_id']:
+                raise ValueError('arm trajectory does not belong to the reserved skill')
+        elif frame.startswith(SKILL_SCOPE_PREFIX):
+            raise ValueError('skill arm trajectory does not own this reservation')
         target = dict(zip(trajectory.joint_names, trajectory.points[-1].positions))
         if any(name not in target or abs(target[name] - value) > 0.01 for name, value in scope['joints'].items()):
             raise ValueError('arm trajectory does not end at the reserved target')

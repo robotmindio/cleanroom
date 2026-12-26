@@ -35,6 +35,7 @@ from sensor_msgs.msg import Image, JointState
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from lekiwi_rmf.action import RunSkill
+from lekiwi_rmf.arm_start_guard import SKILL_SCOPE_PREFIX
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS, STOP_UNCONFIRMED
 from lekiwi_rmf.execution_stop import ExecutionStops
 from lekiwi_rmf.latency_budget import LatencyBudget
@@ -212,7 +213,9 @@ class SkillRunner(Node):
         skill = self._registry.get(request.skill_id)
         if skill is None:
             raise ValueError('unknown skill')
-        if skill.status != 'qualified' and not self._experimental:
+        if request.acquisition and not self._experimental:
+            raise ValueError('the acquisition launch profile is required')
+        if skill.status != 'qualified' and not request.acquisition:
             raise ValueError('skill is experimental; only an acquisition protocol may run it')
         if request.version != skill.version or request.artifact_sha256 != skill.artifact_sha256:
             raise ValueError('requested skill version or artifact differs from the registered implementation')
@@ -360,6 +363,8 @@ class SkillRunner(Node):
             goal.trajectory.points.append(point)
         sent = time.monotonic()
         parent_id = bytes(goal_handle.goal_id.uuid)
+        if not goal_handle.request.acquisition:
+            goal.trajectory.header.frame_id = SKILL_SCOPE_PREFIX + parent_id.hex()
         sending = None
         try:
             sending = self._arm.send_goal_async(goal)

@@ -389,6 +389,7 @@ class ArmTrajectoryBridge:
                 node.trajectory = goal
             node._zero_command()
 
+        upload_attempted = False
         try:
             # Serialize uploads with torque transitions. A preempted callback
             # must never upload its older goal after the replacement's upload.
@@ -398,6 +399,7 @@ class ArmTrajectoryBridge:
                 if current:
                     if node.arm_start_guard.bind_host(goal_handle, goal.host_session, goal.host_id) != deadline:
                         raise RuntimeError("arm authorization changed before upload")
+                    upload_attempted = True
                     response = node.torque.trajectory_request(
                         TorqueCommand.TRAJECTORY_START, session=goal.host_session, trajectory={
                             "id": goal.host_id, "names": list(names), "points": requested_points,
@@ -415,7 +417,7 @@ class ArmTrajectoryBridge:
                     goal.finish(f"local arm upload failed: {error}", FollowJointTrajectory.Result.INVALID_GOAL)
                     node.trajectory = None
 
-        host_terminal = False
+        host_terminal = not upload_attempted
         while not goal.done.is_set():
             if goal_handle.is_cancel_requested:
                 with node.trajectory_lock:

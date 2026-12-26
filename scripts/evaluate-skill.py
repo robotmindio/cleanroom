@@ -99,7 +99,7 @@ class SkillTrials:
 
         goal = self.RunSkill.Goal(skill_id=self.skill.skill_id, version=self.skill.version,
                                   artifact_sha256=self.skill.artifact_sha256,
-                                  parameters_json=json.dumps(parameters, sort_keys=True))
+                                  parameters_json=json.dumps(parameters, sort_keys=True), acquisition=True)
         try:
             handle = wait_for_reply(self.run_client.send_goal_async(goal), 10.0, 'skill runner')
         except (RuntimeError, OSError) as error:

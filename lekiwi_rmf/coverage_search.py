@@ -148,14 +148,15 @@ class Capture:
     profile_revision: str | None = None
 
 
-def detections_from_record(record, camera, map_id=None):
+def detections_from_record(record, camera, map_id=None, map_epoch=None):
     """Bearings from image boxes; a map position is used only for the approved map."""
     result = []
     for item in record.get('detections', []):
         x, _, w, _ = item['bbox']
         position = (item.get('position') or {}).get('map')
         xyz, uncertainty = None, 0.0
-        if position and position.get('frame_id') == 'map' and map_id and position.get('map_id') == map_id:
+        if (position and position.get('frame_id') == 'map' and map_id and map_epoch
+                and (position.get('map_id'), position.get('epoch')) == (map_id, map_epoch)):
             xyz, uncertainty = tuple(float(v) for v in position['xyz']), float(position['uncertainty_m'])
         blue = item.get('blue_fraction')
         if type(blue) not in (int, float) or not 0 <= blue <= 1:

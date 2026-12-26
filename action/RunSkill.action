@@ -5,6 +5,8 @@ uint64 version
 string artifact_sha256
 # JSON object validated against the skill's declared parameters.
 string parameters_json
+# Attended acquisition is enabled only by the acquisition launch profile.
+bool acquisition
 ---
 # finished: the implementation ran to its end. Whether the world reached the goal
 # is decided by an independent verifier, never by this result.

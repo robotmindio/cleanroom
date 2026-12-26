@@ -157,11 +157,12 @@ def test_detection_bearings_and_map_positions_from_observation_records():
     record = {'detections': [
         {'label': ' Cup ', 'score': 0.8, 'bbox': [320, 0, 40, 10]},
         {'label': 'cup', 'score': 0.7, 'bbox': [0, 0, 10, 10],
-         'position': {'map': {'frame_id': 'map', 'map_id': 'x' * 64, 'xyz': [1, 2, 0.1], 'uncertainty_m': 0.1}}}]}
-    first, second = detections_from_record(record, CAMERA, 'x' * 64)
+         'position': {'map': {'frame_id': 'map', 'map_id': 'x' * 64, 'epoch': 'b' * 32, 'xyz': [1, 2, 0.1], 'uncertainty_m': 0.1}}}]}
+    first, second = detections_from_record(record, CAMERA, 'x' * 64, 'b' * 32)
     assert first.label == 'cup' and first.left == pytest.approx(0) and first.right < 0
     assert second.map_xyz == (1.0, 2.0, 0.1)
-    assert detections_from_record(record, CAMERA, 'y' * 64)[1].map_xyz is None
+    assert detections_from_record(record, CAMERA, 'y' * 64, 'b' * 32)[1].map_xyz is None
+    assert detections_from_record(record, CAMERA, 'x' * 64, 'c' * 32)[1].map_xyz is None
 
 
 def mount():

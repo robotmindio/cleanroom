@@ -161,13 +161,22 @@ class SearchEvidence:
     def _on_map_context(self, message):
         try:
             value = json.loads(message.data)
-            self._map_context = value if isinstance(value, dict) and value.get('ready') is True else {}
+            context = value if isinstance(value, dict) and value.get('ready') is True else {}
         except (ValueError, RecursionError):
-            self._map_context = {}
+            context = {}
+        with self._lock:
+            if (context.get('map_id'), context.get('epoch')) != (
+                    self._map_context.get('map_id'), self._map_context.get('epoch')):
+                self._captures.clear()
+                self._anchors.clear()
+                self._geometry_proofs.clear()
+                self._reprojection = None
+                self.generation += 1
+            self._map_context = context
 
     def matches_map_context(self, map_id, epoch):
-        return (map_id, epoch) == (self._map_context.get('map_id'), self._map_context.get('epoch'))
-
+        with self._lock:
+            return (map_id, epoch) == (self._map_context.get('map_id'), self._map_context.get('epoch'))
 
     def _on_revision(self, message):
         try:
@@ -519,8 +528,9 @@ class SearchEvidence:
             pose = pose_from_transform((t.x, t.y, t.z), (q.x, q.y, q.z, q.w))
         except (TransformException, ValueError):
             self._reject('no_capture_time_pose')
-        map_id = self._map_context.get('map_id')
-        detections = detections_from_record(record, camera, map_id)
+        with self._lock:
+            map_id, map_epoch = self._map_context.get('map_id'), self._map_context.get('epoch')
+        detections = detections_from_record(record, camera, map_id, map_epoch)
         if pose is None and not any(item.map_xyz for item in detections):
             return None  # Without a pose a capture proves nothing about any cell.
         self._reject('unanchored_capture')

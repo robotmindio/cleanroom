@@ -876,14 +876,15 @@ def test_reconciliation_requires_a_server_that_denies_the_goal_and_clear_owner_g
     row = {'id': 'task', 'capability': capability, 'server_id': original, 'goal_id': bytes(16),
            'cancel_requested': 2 if deadline else 0, 'result': '{}'}
     recovering_base = capability in ('explore', 'search') and bool(original) and original != current
+    recovering_skill = capability == 'skill' and bool(original) and original != current
     gateway = SimpleNamespace(
         _unknown_results={'task': current}, _unknown_cancels={'task': current}, _unknown_since={'task': 5.0},
         _sent={'task'} if sent else set(),
         _server_id=lambda _: current, _observed={capability: {bytes(range(16))} if foreign else set()},
         _guard=(guard, 10.0), _children=Mock(busy=lambda: False), _update=Mock(),
-        _recover_base_scope=lambda *_: False, _row=lambda _: row)
+        _recover_base_scope=lambda *_: False, _row=lambda _: row, _publish_resources=lambda: None)
     assert TaskGateway._reconcile(gateway, row, 10.1) == expected
-    assert gateway._update.called == (expected or recovering_base)
+    assert gateway._update.called == (expected or recovering_base or recovering_skill)
     if expected and deadline:
         assert gateway._update.call_args.args[2].startswith('navigation deadline reached;')
     if capability in ('explore', 'search'):
