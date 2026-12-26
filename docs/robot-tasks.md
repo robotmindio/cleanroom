@@ -193,21 +193,20 @@ and repeated cancellation preserves a deadline failure. Exploration can continue
 in its local server. Navigation's independent owner guard cancels a lost lease,
 and a restarted gateway lets that lease expire.
 
-For a forgotten ROS goal, reconciliation requires a recorded dispatch server
-instance, matching UNKNOWN replies to result and cancellation from one current
-server, an expired lease grace period, a fresh ready owner guard, and no observed
-active ROS goals or Nav2 children. Direct Nav2 tasks require a replacement server.
-For reach and gripper, the original server may provide the UNKNOWN replies
-after the sending gateway has restarted. A reconciled task is
+For a forgotten ROS goal, the gateway compares matching UNKNOWN replies to
+result and cancellation from the current server against the recorded dispatch
+server. Direct Nav2 requires a replacement server, an expired lease, and the
+ready navigation guard with no active native work. Explore and Search add a
+stationary odometry check. For a replaced skill runner or jog controller, the
+gateway seals the controller scope and waits for the exact stop proof. Reach
+and gripper also need terminal evidence from the original MoveIt attempt
+before the scope can be sealed. A proven stop without a native outcome is
 recorded as `failed` with `outcome_known=false` and `termination_confirmed=true`.
 
-A missing dispatch server identity or a missing or negative stop proof for
-explore, search or skill keeps the reservation until correlated terminal proof
-is available. Use task status and events to identify the holder and
-cancel the active task through the original release before replacing its ROS
-interfaces. A cancellation receipt records the request. The release scripts
-require queued and dispatched tasks to be settled before activation so unresolved work
-keeps its original server and journal context.
+Missing stop evidence keeps the reservation. Use task status and events to
+identify the holder and cancel the active task through the original release
+before replacing its ROS interfaces. The release scripts require queued and
+dispatched tasks to be settled before activation.
 
 ## Task API (schema 2)
 
@@ -584,17 +583,18 @@ inside the task's bound. Unavailable verification blocks the effect.
 `arm_jog` reserves the arm and base through the same gateway as autonomous
 tasks. Only the operator owner class can submit it. The gateway checks fresh
 measured joints, limits and a bounded step again at dispatch. Bounded reaches
-add a controller acknowledgement for the exact arm reservation and recheck
-their deadline and target at the controller and motor host.
+recheck their deadline and target at the controller and motor host.
 
 Executor receipts bind a finished action, its result and positive stop fields
 to the original executor instance and action UUID. A replacement can serve
-the retained receipt. The arm controller enrolls MoveIt trajectories and managed skill chunks against
-the reserved parent before upload. When the parent ends it seals admission
-for that scope and confirms each recorded trajectory stopped. A replacement
-driver can use the original motor-host session and goal ID from a fresh
-terminal observation. Explore and Search can reconcile a lost parent result
-through the independent navigation guard and sustained stationary odometry.
-Managed skill chunks carry their exact skill UUID and are refused once its
-scope is sealed. Attended acquisition uses the acquisition launch profile.
-An unresolved scope retains its resources.
+the retained receipt. The arm controller acknowledges the live reservation
+before dispatch and records each trajectory before upload. A jog can use
+only its original action UUID. Managed skill chunks carry their parent skill
+UUID. Attended acquisition uses the acquisition launch profile.
+
+When the parent ends, the controller seals admission and confirms each
+recorded trajectory stopped. A replacement driver can use the original
+motor-host session and goal ID from a fresh terminal observation. Explore and
+Search reconcile a lost parent result through the independent navigation
+guard and sustained stationary odometry. An unresolved scope retains its
+resources.

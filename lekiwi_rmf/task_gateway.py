@@ -89,7 +89,7 @@ from lekiwi_rmf.skills import (
 BODY_PROFILE = 'lekiwi:' + hashlib.sha256(json.dumps([*ARM_JOINTS, *BASE_COMMANDS]).encode()).hexdigest()[:16]
 REFERENCE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$')
 TASK_ID = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
-ARM_SCOPED = {*FINAL_JOINT_GROUPS, 'skill'}
+ARM_SCOPED = {*FINAL_JOINT_GROUPS, 'skill', 'arm_jog'}
 CHECKPOINT_FIELDS = {'summary', 'goal', 'interpretation', 'references', 'plan', 'remote_commands',
                      'generations', 'resources', 'progress', 'pending_verifications'}
 COMPENSATION_INTENTS = {'restore': ('reversible',), 'repair': ('reversible', 'compensable'),
@@ -211,8 +211,8 @@ class TaskGateway(Node):
                                  lambda msg: self._navigation.collision(msg.action_type == CollisionMonitorState.STOP,
                                                                        msg.polygon_name, time.monotonic()), 1)
         self.create_subscription(Bool, '/robot/explore/navigation_guard_ready', self._guard_ready, 1)
-        self._reach_ack = (b'', 0.0)
-        self.create_subscription(UUID, ARM_START_ACK, self._ack_reach, 10)
+        self._arm_ack = (b'', 0.0)
+        self.create_subscription(UUID, ARM_START_ACK, self._ack_arm, 10)
         self.create_subscription(UUID, '/robot/explore/navigation_guarded', self._guard_ack, 10)
         clients = {}
         for capability, spec in CAPABILITIES.items():
@@ -266,8 +266,8 @@ class TaskGateway(Node):
         message.header.stamp = self.get_clock().now().to_msg()
         self._diagnostics.publish(message)
 
-    def _ack_reach(self, message):
-        self._reach_ack = bytes(message.uuid), time.monotonic()
+    def _ack_arm(self, message):
+        self._arm_ack = bytes(message.uuid), time.monotonic()
 
     def _observe_base_motion(self, message):
         prior, meters = self._distance.sample_at, self._distance.meters
@@ -807,8 +807,14 @@ class TaskGateway(Node):
             task = result['_task']
             values = task['effective_parameters'] or task['parameters']
             capability = arm_task['capability']
-            joints = values['joints'] if capability == 'reach' else (
-                {GRIPPER_JOINT: values['position_rad']} if capability == 'gripper' else {})
+            if capability == 'reach':
+                joints = values['joints']
+            elif capability == 'gripper':
+                joints = {GRIPPER_JOINT: values['position_rad']}
+            elif capability == 'arm_jog':
+                joints = {values['joint']: values['position_rad']}
+            else:
+                joints = {}
             arm['execution'] = {'goal_id': bytes(arm_task['goal_id']).hex(), 'joints': joints, 'capability': capability,
                                 'deadline_unix_sec': task['parameters'].get('deadline_unix_sec'),
                                 'seal': result.get('arm_parent_terminal') is True}
@@ -1095,7 +1101,9 @@ class TaskGateway(Node):
         if capability in ARM_SCOPED:
             if not server_id or server_id != row['server_id']:
                 return
-            code = 'base_stop_unconfirmed' if capability == 'skill' and result.get('arm_stopped') else 'arm_stop_unconfirmed'
+            code = 'arm_stop_unconfirmed'
+            if capability == 'skill' and result.get('arm_stopped') is True and result.get('base_stopped') is not True:
+                code = 'base_stop_unconfirmed'
             self._update(identifier, 'unknown', 'arm executor ended; awaiting controller scope stop',
                          {**result, 'arm_parent_terminal': True, 'native_state': state}, code)
             self._publish_resources()
@@ -1177,8 +1185,8 @@ class TaskGateway(Node):
             except (ValueError, TypeError, KeyError, RecursionError) as error:
                 self.get_logger().warning(f'retained result invalid for {identifier}: {error}')
         result.update(proofs, stop_receipt={'goal_id': bytes(row['goal_id']).hex(), 'executor_id': executor_id})
-        if capability == 'skill':
-            self._update(identifier, 'unknown', 'skill ended; awaiting controller scope stop',
+        if capability in ARM_SCOPED:
+            self._update(identifier, 'unknown', f'{capability} ended; awaiting controller scope stop',
                          {**result, 'arm_parent_terminal': True}, 'arm_stop_unconfirmed')
             self._publish_resources()
             return
@@ -1338,7 +1346,7 @@ class TaskGateway(Node):
                     and self._ack[0] == row['goal_id'] and now - self._ack[1] < 1.0):
                 return
         if capability in ARM_SCOPED:
-            if self._reach_ack[0] != row['goal_id'] or now - self._reach_ack[1] >= 1.0:
+            if self._arm_ack[0] != row['goal_id'] or now - self._arm_ack[1] >= 1.0:
                 return
         client = self._action_clients[capability]
         if not client.server_is_ready():
@@ -1544,11 +1552,11 @@ class TaskGateway(Node):
                 self._update(identifier, 'unknown', 'original executor replaced and goal absent; checking native stop',
                              {**result, 'base_parent_terminal': True}, 'navigation_stop_unconfirmed')
             return self._recover_base_scope(self._row(identifier), now)
-        if capability == 'skill' and replaced and self._server_id(capability) == current:
+        if capability in ('skill', 'arm_jog') and replaced and self._server_id(capability) == current:
             self._observed[capability].discard(row['goal_id'])
             result = json.loads(row['result'])
             if result.get('arm_parent_terminal') is not True:
-                self._update(identifier, 'unknown', 'skill executor replaced; sealing its controller scope',
+                self._update(identifier, 'unknown', f'{capability} executor replaced; sealing its controller scope',
                              {**result, 'arm_parent_terminal': True}, 'arm_stop_unconfirmed')
                 self._publish_resources()
             return False

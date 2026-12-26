@@ -1,11 +1,9 @@
-# Operations: budgets, health, data and compatibility
+# Operations: budgets, health, data and release contracts
 
 How the robot measures its latency budgets, reports health, isolates learned
-code, classifies and backs up its local data, and keeps its versioned contracts
-compatible with RobotMind. Cluster-side counterparts (perception-provider and
-Knowledge dashboards and alerts, Knowledge retention classes and restore
-reconciliation, Fiber's `robot_world_v1` migration) live in the robotmind
-repository.
+code, classifies and backs up its local data, and coordinates contract changes
+with Fiber. Cluster-side monitoring, Knowledge retention, and Fiber's cutover
+live in the robotmind repository.
 
 ## Latency budgets
 
@@ -151,7 +149,8 @@ Run the data rehearsal on a retained, sealed opening backup before the
 coordinated cutover:
 
 ```bash
-scripts/robot-data.py rehearse OPENING_BACKUP   --release OPENING_SHA --sealed-release OPENING_COMPUTE_RELEASE
+scripts/robot-data.py rehearse OPENING_BACKUP \
+  --release OPENING_SHA --sealed-release OPENING_COMPUTE_RELEASE
 ```
 
 The candidate tool restores the opening generation, migrates the copies with
@@ -194,9 +193,9 @@ build that fills the disk between two runs is still the operator's problem: the
 timer runs once a day, and `stage-release.sh` refuses to start under 1 GB
 (device) or 4 GB (compute) free.
 
-## Versioned contracts and compatibility
+## Versioned contracts
 
-| Contract | Producer | Consumers | Compatibility |
+| Contract | Producer | Consumers | Enforcement |
 | --- | --- | --- | --- |
 | Task journal (`user_version` 5) | `robot_tasks` | itself; restored backups | The gateway opens schema 5. Offline restore prepares older stores and preserves cancellation intent and uncertain delivery |
 | `/robot/tasks/v2/*`, `/robot/capabilities` | `robot_tasks` | Fiber robot connector | Schema 2 task requests and original task IDs for status and cancellation |
@@ -208,10 +207,11 @@ timer runs once a day, and `stage-release.sh` refuses to start under 1 GB
 | Skill registry | `config/robot_skills.yaml` | `skill_runner`, `robot_tasks` | Exact field set; a malformed entry rejects the registry |
 | Backup manifest (`lekiwi.robot_data_backup/1`) | `scripts/robot-data.py` | its restore | Unknown schemas and stores are refused |
 
-`robot_world_v1` is Fiber's bounded site catalog; this repository neither
-produces nor reads it. Its migration into Knowledge sightings and the
-retirement condition of its compatibility window are in robotmind's
-`fiber-core/docs/ROBOT-GOALS.md` and `retirement-gates.md`.
+Fiber reads the robot's native receipts and projects sightings into Knowledge.
+The Fiber cutover reconciles open requests and checks the installed migration
+ledger before activation. See
+[Robot goals](https://github.com/robotmindio/robotmind/blob/main/fiber-core/docs/ROBOT-GOALS.md)
+and [retirement gates](https://github.com/robotmindio/robotmind/blob/main/fiber-core/docs/retirement-gates.md).
 
 The task journal's v0–v4 migrations belong to `scripts/robot-data.py restore`
 while retained backups contain those versions. `scripts/robot-data.py verify`

@@ -1,4 +1,4 @@
-"""Controller-owned authorization and stop proof for managed MoveIt motion."""
+"""Controller-owned authorization and stop proof for managed arm motion."""
 
 import json
 import math
@@ -15,7 +15,7 @@ from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from lekiwi_rmf.srv import GetExecutionStop
 from lekiwi_rmf.store_lock import lock_store
 
-ARM_START_ACK = '/robot/arm/reach_guarded'
+ARM_START_ACK = '/robot/arm/scope_guarded'
 ARM_SCOPE_STOP = '/robot/arm/managed_stop'
 SKILL_SCOPE_PREFIX = 'lekiwi_skill_'
 TERMINAL = {'succeeded', 'aborted', 'canceled'}
@@ -68,7 +68,7 @@ class ArmStartGuard:
         deadline, joints = scope['deadline_unix_sec'], scope['joints']
         if (len(identifier) != 16 or type(scope['seal']) is not bool
                 or (deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)))
-                or scope['capability'] not in ('reach', 'gripper', 'skill')
+                or scope['capability'] not in ('reach', 'gripper', 'skill', 'arm_jog')
                 or not isinstance(joints, dict) or set(joints) - set(ARM_JOINTS)
                 or bool(joints) == (scope['capability'] == 'skill')
                 or any(type(value) not in (int, float) or not math.isfinite(value) for value in joints.values())):
@@ -98,7 +98,7 @@ class ArmStartGuard:
         if not sealed:
             self._ack.publish(UUID(uuid=list(bytes.fromhex(scope['goal_id']))))
 
-    def _deadline(self, trajectory):
+    def _deadline(self, trajectory, goal_id=None):
         if not self._valid:
             raise ValueError('arm resource snapshot is invalid or not yet established')
         scope = self._scope
@@ -106,6 +106,8 @@ class ArmStartGuard:
         if scope is None:
             if frame.startswith(SKILL_SCOPE_PREFIX):
                 raise ValueError('skill arm trajectory has no live reservation')
+            if goal_id is not None and self._db.execute('SELECT 1 FROM scopes WHERE id=?', (goal_id,)).fetchone():
+                raise ValueError('managed arm trajectory has no live reservation')
             if self._db.execute('SELECT 1 FROM children WHERE stopped=0 LIMIT 1').fetchone():
                 raise ValueError('a previously authorized arm trajectory has no stop proof')
             return None
@@ -121,6 +123,8 @@ class ArmStartGuard:
                 raise ValueError('arm trajectory does not belong to the reserved skill')
         elif frame.startswith(SKILL_SCOPE_PREFIX):
             raise ValueError('skill arm trajectory does not own this reservation')
+        if scope['capability'] == 'arm_jog' and goal_id is not None and goal_id != scope['goal_id']:
+            raise ValueError('arm trajectory does not own the jog reservation')
         target = dict(zip(trajectory.joint_names, trajectory.points[-1].positions))
         if any(name not in target or abs(target[name] - value) > 0.01 for name, value in scope['joints'].items()):
             raise ValueError('arm trajectory does not end at the reserved target')
@@ -133,19 +137,21 @@ class ArmStartGuard:
     def begin(self, goal):
         """Enroll the child before any controller may send a motion command."""
         with self._lock, self._db:
-            self._deadline(goal.request.trajectory)
+            goal_id = bytes(goal.goal_id.uuid).hex()
+            self._deadline(goal.request.trajectory, goal_id)
             if self._scope is not None:
                 self._db.execute('INSERT INTO children VALUES (?, ?, NULL, NULL, 0)',
-                                 (bytes(goal.goal_id.uuid).hex(), self._scope['goal_id']))
+                                 (goal_id, self._scope['goal_id']))
 
     def authorize_start(self, goal, session=None, host_id=None):
         """Recheck enrollment at dispatch and, on hardware, bind the exact motor-host attempt."""
         with self._lock, self._db:
-            deadline = self._deadline(goal.request.trajectory)
+            goal_id = bytes(goal.goal_id.uuid).hex()
+            deadline = self._deadline(goal.request.trajectory, goal_id)
             if self._scope is not None:
                 changed = self._db.execute(
                     'UPDATE children SET session=?, host_id=? WHERE id=? AND parent=? AND stopped=0',
-                    (session, host_id, bytes(goal.goal_id.uuid).hex(), self._scope['goal_id']),
+                    (session, host_id, goal_id, self._scope['goal_id']),
                 )
                 if changed.rowcount != 1:
                     raise ValueError('trajectory was not enrolled under the current arm reservation')
