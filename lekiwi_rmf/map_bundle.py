@@ -37,6 +37,7 @@ class ValidatedMapBundle:
     footprint_radius: float
     initial_pose: InitialPose | None = None
     places: dict[str, dict[str, float]] = field(default_factory=dict)
+    localization_graph_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -529,6 +530,11 @@ def validate_map_bundle(path: str | Path, require_approved: bool = True) -> Vali
                 or not radius <= region['radius_m'] <= 50):
             raise MapBundleError('each place needs a name and a bounded map-frame disk')
         _check_disk_free(grid, region['x'], region['y'], radius, f'place {name}')
+    graph_sha256 = manifest.get('localization_graph_sha256')
+    if graph_sha256 is not None and (
+            not isinstance(graph_sha256, str) or len(graph_sha256) != 64
+            or set(graph_sha256) - set('0123456789abcdef')):
+        raise MapBundleError('localization_graph_sha256 must be a SHA-256 digest of the surveyed RTAB-Map database')
     initial_pose = None
     if 'initial_pose' in manifest:
         raw_pose = manifest['initial_pose']
@@ -587,4 +593,5 @@ def validate_map_bundle(path: str | Path, require_approved: bool = True) -> Vali
         footprint_radius=radius,
         initial_pose=initial_pose,
         places=places,
+        localization_graph_sha256=graph_sha256,
     )

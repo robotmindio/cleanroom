@@ -569,7 +569,11 @@ L1, so an admitted task can begin physical motion immediately.
 
 Use `navigate` with `place`, `map_id` and `map_epoch` for a surveyed place in an
 approved map bundle under gateway navigation. The gateway checks the map
-identity at admission and dispatch. `/robot/tasks/v2/verify_place` checks that a
+identity at admission and dispatch. For a static grid localizing with RTAB-Map,
+the bundle also pins the surveyed SQLite graph digest. The owner verifies that
+digest under its database lock. Regional Search on that grid uses the same
+map context and runs only while RTAB-Map is localizing.
+`/robot/tasks/v2/verify_place` checks that a
 fresh localized, stationary base is inside that place. Fiber can use native
 Explore in a live mapping profile and verify measured mapped area from the
 terminal receipt of the exact attempt. The reported area is the mapped area

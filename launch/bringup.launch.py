@@ -381,7 +381,9 @@ def _stack(context):
                          # The footprint Nav2 runs and the claw calibration MoveIt applies (none in simulation).
                          "navigation_params_file": params_file,
                          "arm_calibration_file": "" if sim else arm_calibration_file,
-                          "map_bundle": LaunchConfiguration('map_bundle') if topology.static_map or LaunchConfiguration('localization').perform(context) == 'amcl' else '',
+                         "map_bundle": (LaunchConfiguration('map_bundle') if topology.amcl or
+                                        LaunchConfiguration('selected_localization_graph', default='').perform(context)
+                                        else ''),
                           "allow_exploration": topology.visual_slam and not (topology.static_map or topology.start_rmf)}],
             output="screen", respawn=True, respawn_delay=2.0,
         ),

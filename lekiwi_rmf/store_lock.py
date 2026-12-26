@@ -1,6 +1,8 @@
 """Process ownership of robot-local databases, shared with offline maintenance."""
 
+import argparse
 import fcntl
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -25,10 +27,24 @@ def lock_store(path, *, recovering=False):
 
 
 def main():
-    database, separator, *command = sys.argv[1:]
-    if separator != '--' or not command:
-        raise SystemExit('usage: python -m lekiwi_rmf.store_lock DATABASE -- COMMAND [ARG ...]')
-    with lock_store(database) as owner:
+    try:
+        separator = sys.argv.index('--')
+    except ValueError:
+        raise SystemExit('usage: python -m lekiwi_rmf.store_lock DATABASE [--sha256 DIGEST] -- COMMAND') from None
+    parser = argparse.ArgumentParser()
+    parser.add_argument('database', type=Path)
+    parser.add_argument('--sha256')
+    options = parser.parse_args(sys.argv[1:separator])
+    command = sys.argv[separator + 1:]
+    if not command:
+        parser.error('expected a database owner command')
+    with lock_store(options.database) as owner:
+        if options.sha256:
+            if options.database.is_symlink() or Path(f'{options.database}-wal').exists():
+                raise SystemExit('surveyed RTAB-Map localization requires a sealed graph')
+            with options.database.open('rb') as graph:
+                if hashlib.file_digest(graph, 'sha256').hexdigest() != options.sha256:
+                    raise SystemExit('RTAB-Map graph differs from the surveyed map bundle')
         os.set_inheritable(owner.fileno(), True)
         os.execvp(command[0], command)
 

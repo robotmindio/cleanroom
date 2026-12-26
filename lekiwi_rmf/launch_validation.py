@@ -442,6 +442,11 @@ def validate_context(context, *_args, **_kwargs):
     selected = [SetLaunchConfiguration("astra_serial", astra_serial)]
     if bundle is not None:
         selected.append(SetLaunchConfiguration("selected_map", str(bundle.occupancy_yaml)))
+        if (_bool(values['static_map'], 'static_map') and str(values['localization']) == 'visual_slam'
+                and bundle.localization_graph_sha256):
+            if str(values['slam_mode']) != 'localization':
+                raise ValueError('the surveyed RTAB-Map graph must run in localization mode')
+            selected.append(SetLaunchConfiguration('selected_localization_graph', bundle.localization_graph_sha256))
         if str(values['localization']) == 'amcl':
             pose = bundle.initial_pose
             assert pose is not None  # Checked by validate_launch_arguments.

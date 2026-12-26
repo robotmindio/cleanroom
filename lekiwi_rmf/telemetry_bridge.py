@@ -300,7 +300,7 @@ class TelemetryBridge(Node):
     def _on_battery(self, message: BatteryState) -> None:
         stamp = _stamp_ns(message)
         age = (self.get_clock().now().nanoseconds - stamp) / 1e9
-        valid = stamp > 0 and 0 <= age <= self._stale and 0 <= message.percentage <= 1
+        valid = message.present and stamp > 0 and 0 <= age <= self._stale and 0 <= message.percentage <= 1
         self._battery_at = time.monotonic() if valid else 0.0
         self._publish('state/battery', float(message.percentage) * 100 if valid else None, unit='%',
                       quality='good' if valid else 'unavailable', stamp_ns=stamp, retain=True)

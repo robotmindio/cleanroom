@@ -94,6 +94,7 @@
      "navigation_params_file": "$(share lekiwi_rmf)/config/nav2_params.yaml",
      "navigation_timeout_sec": 180.0,
      "observation_distance_m": 0.8,
+     "require_localization_for_search": false,
      "revisit_spacing_m": 1.0,
      "search_capture_log": 2000,
      "search_dwell_sec": 4.0,

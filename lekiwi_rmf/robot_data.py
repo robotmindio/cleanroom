@@ -169,7 +169,8 @@ def _backup(home, destination, paths, policy, domain, sim, now, revision):
             absent.append(name)
             continue
         target = destination / f'{name}{source.suffix}'
-        if policy['stores'][name]['kind'] == 'sqlite':
+        sealed_graph = name == 'rtabmap' and not Path(f'{source}-wal').exists()
+        if policy['stores'][name]['kind'] == 'sqlite' and not sealed_graph:
             _snapshot(source, target)
         else:
             shutil.copyfile(source, target)
@@ -585,10 +586,10 @@ def restore(directory, home, *, policy=None, stamp=None, release=None, release_p
                                 WHERE state NOT IN ('succeeded','canceled','failed') LIMIT 1""").fetchone():
                             raise RuntimeError('settle pending robot tasks before release rollback')
         for name, staging in staged.items():
-            if policy['stores'][name]['kind'] == 'sqlite':
+            if policy['stores'][name]['kind'] == 'sqlite' and name != 'rtabmap':
                 with closing(sqlite3.connect(staging)) as database:
                     database.execute('PRAGMA journal_mode=DELETE')
-                    if release is None and name != 'rtabmap':
+                    if release is None:
                         database.execute('REINDEX')
             _sync(staging)
         verification = _verify_paths(staged, policy, required=set(staged), release=release)

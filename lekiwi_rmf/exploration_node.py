@@ -201,6 +201,7 @@ class RobotExplorer(Node):
             cancel_callback=lambda _goal: CancelResponse.ACCEPT, callback_group=self._group,
         )
         self._explore_stops = ExecutionStops(self, '/robot/explore', self._group)
+        self._require_search_localization = self.declare_parameter('require_localization_for_search', False).value
         self._evidence = self._search_action = None
         if not 0 < self.config["search_target_coverage"] <= 1:
             raise ValueError("search_target_coverage must be within (0, 1]")
@@ -1107,6 +1108,8 @@ class RobotExplorer(Node):
             plan = state["plan"]
             if request.map_id and not self._evidence.matches_map_context(request.map_id, request.map_epoch):
                 raise SearchEnded("unmapped", "the named search region no longer has its approved map context")
+            if self._require_search_localization and self._mapping is not False:
+                raise SearchEnded("unmapped", "the surveyed graph is no longer in localization mode")
             if self._evidence.profile != session.perception:
                 raise SearchEnded("incapable", "the perception operating point changed during the search")
             camera_id = plan[1].camera_id if plan else request.camera_id

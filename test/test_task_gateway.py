@@ -635,12 +635,11 @@ def test_late_result_reply_preserves_current_lookup(tmp_path):
         journal.close()
 
 
-@pytest.mark.parametrize('original,current,finished,stopped,expected', [
-    ('old', 'new', True, True, 'unknown'), ('old', 'old', False, True, 'unknown'),
-    ('old', 'old', True, False, 'unknown'), ('old', 'old', True, True, 'failed'),
+@pytest.mark.parametrize('finished,stopped,native_state,expected', [
+    (False, True, '', 'unknown'), (True, False, '', 'unknown'),
+    (True, True, '', 'failed'), (True, True, 'succeeded', 'succeeded'),
 ])
-def test_late_stop_receipt_requires_the_original_executor_and_explicit_terminal_proof(
-        tmp_path, original, current, finished, stopped, expected):
+def test_late_stop_receipt_separates_stop_and_outcome(tmp_path, finished, stopped, native_state, expected):
     from lekiwi_rmf.srv import GetExecutionStop
     from lekiwi_rmf.task_journal import TaskJournal
 
@@ -648,30 +647,57 @@ def test_late_stop_receipt_requires_the_original_executor_and_explicit_terminal_
     try:
         goal_id = bytes(range(16))
         journal.admit('task', 'explore', '{}', goal_id)
-        journal.mark_dispatched('task', original)
+        journal.mark_dispatched('task', 'original')
         journal.update('task', 'unknown', 'result lost', code='result_unconfirmed')
         future = Future()
-        future.set_result(GetExecutionStop.Response(finished=finished, navigation_stopped=stopped))
-        gateway = SimpleNamespace(_row=journal.row, _pending={('stop', 'task'): future},
-                                  _server_id=lambda _: current, _update=journal.update)
+        future.set_result(GetExecutionStop.Response(
+            finished=finished, navigation_stopped=stopped, native_state=native_state,
+            result_json='{"complete":true,"mapped_area_m2":2.5}' if native_state else ''))
+        gateway = SimpleNamespace(_row=journal.row, _pending={('stop', 'task'): future}, _update=journal.update)
         gateway._finish_stop_receipt = lambda row, result: TaskGateway._finish_stop_receipt(gateway, row, result)
-        TaskGateway._received_stop(gateway, 'task', future, original)
+        TaskGateway._received_stop(gateway, 'task', future, 'original')
         row = journal.row('task')
         assert row['state'] == expected
-        if expected == 'failed':
-            result = json.loads(row['result'])
-            assert result['outcome_known'] is False and result['navigation_stopped'] is True
-            assert result['stop_receipt'] == {'goal_id': goal_id.hex(), 'executor_id': original}
+        result = json.loads(row['result'])
+        if expected in ('failed', 'succeeded'):
+            assert result['navigation_stopped'] is True
+            assert result['stop_receipt'] == {'goal_id': goal_id.hex(), 'executor_id': 'original'}
+        if native_state:
+            assert result['mapped_area_m2'] == 2.5
+        elif expected == 'failed':
+            assert result['outcome_known'] is False
     finally:
         journal.close()
 
 
-@pytest.mark.parametrize('current,error_code,expected', [('other', 0, 'unknown'), ('driver', -100, 'unknown'),
-                                                         ('driver', 0, 'canceled')])
+def test_stop_receipt_survives_executor_restart_for_the_exact_identity(tmp_path, monkeypatch):
+    from lekiwi_rmf.execution_stop import ExecutionStops
+    from lekiwi_rmf.srv import GetExecutionStop
+
+    monkeypatch.setattr('lekiwi_rmf.execution_stop.Path.home', lambda: tmp_path)
+    monkeypatch.setattr('lekiwi_rmf.execution_stop.server_instance', lambda *_: 'original')
+    node = SimpleNamespace(create_service=lambda *_, **__: None)
+    goal_id = bytes(range(16))
+    writer = ExecutionStops(node, '/robot/explore')
+    writer.record(goal_id, finished=True, native_state='succeeded',
+                  result=Explore.Result(complete=True, mapped_area_m2=2.5, navigation_stopped=True),
+                  navigation_stopped=True)
+    monkeypatch.setattr('lekiwi_rmf.execution_stop.server_instance', lambda *_: 'replacement')
+    reader = ExecutionStops(node, '/robot/explore')
+    original = GetExecutionStop.Request(goal_id=list(goal_id), executor_id='original')
+    proof = reader._read(original, GetExecutionStop.Response())
+    assert proof.finished and proof.navigation_stopped and proof.native_state == 'succeeded'
+    assert json.loads(proof.result_json)['mapped_area_m2'] == 2.5
+    original.executor_id = 'replacement'
+    assert not reader._read(original, GetExecutionStop.Response()).finished
+
+
+@pytest.mark.parametrize('identity,stopped,expected', [('other', True, 'unknown'),
+                                                       ('driver', False, 'unknown'),
+                                                       ('driver', True, 'canceled')])
 def test_movegroup_cannot_release_an_observed_child_on_the_wrong_controller_result(
-        tmp_path, monkeypatch, current, error_code, expected):
-    from action_msgs.msg import GoalStatus
-    from control_msgs.action import FollowJointTrajectory
+        tmp_path, identity, stopped, expected):
+    from lekiwi_rmf.srv import GetExecutionStop
     from lekiwi_rmf.task_journal import TaskJournal
 
     journal = TaskJournal(tmp_path / 'tasks.db')
@@ -683,13 +709,11 @@ def test_movegroup_cannot_release_an_observed_child_on_the_wrong_controller_resu
                        {'native_state': 'canceled', 'arm_trajectories': {
                            child: {'executor_id': 'driver', 'stopped': False}}}, 'arm_stop_unconfirmed')
         future = Future()
-        future.set_result(FollowJointTrajectory.Impl.GetResultService.Response(
-            status=GoalStatus.STATUS_CANCELED, result=FollowJointTrajectory.Result(error_code=error_code)))
+        future.set_result(GetExecutionStop.Response(finished=True, arm_stopped=stopped))
         gateway = SimpleNamespace(_row=journal.row, _pending={('arm_stop', 'task'): future}, _update=journal.update,
                                   _children=SimpleNamespace(unfinished=lambda _: {}))
         gateway._finish_stop_receipt = lambda row, result: TaskGateway._finish_stop_receipt(gateway, row, result)
-        monkeypatch.setattr('lekiwi_rmf.task_gateway.server_instance', lambda *_: current)
-        TaskGateway._received_arm_stop(gateway, 'task', future, (child, 'driver'))
+        TaskGateway._received_arm_stop(gateway, 'task', future, (child, identity))
         assert journal.row('task')['state'] == expected
     finally:
         journal.close()

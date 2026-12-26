@@ -154,10 +154,10 @@ prepare_robot_data() { # After the compute unit and all its database owners have
   staged_robot_data backup "$backup_dir" --revision "$original" "${graph_args[@]}" || die "could not snapshot the opening data and graph"
   activation checkpoint "$target" backed_up --backup "$backup_dir"
   log "Opening data for $original retained at $backup_dir before preparing $target"
-  if ! staged_robot_data verify --present >/dev/null; then
+  if ! staged_robot_data verify --present "${graph_args[@]}" >/dev/null; then
     staged_robot_data restore "$backup_dir" "${graph_args[@]}" || die "could not prepare the stopped robot data for $target"
   fi
-  staged_robot_data verify --present || die "prepared robot data did not verify"
+  staged_robot_data verify --present "${graph_args[@]}" || die "prepared robot data did not verify"
 }
 remote_unit_exists() {
   "${ssh_command[@]}" /usr/bin/systemctl cat "$1" >/dev/null 2>&1
