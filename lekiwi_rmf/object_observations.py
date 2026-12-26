@@ -12,8 +12,7 @@ import uuid
 import cv2
 import numpy as np
 
-from lekiwi_rmf.coverage_search import normalize_label
-from lekiwi_rmf.perception_query import capture_quality_usable, observation_query_labels, recognizer_pairs
+from lekiwi_rmf.perception_query import capture_quality_usable, label_key, observation_query_labels, recognizer_pairs
 from lekiwi_rmf.store_lock import lock_store
 
 FILTERS = ('labels', 'since_unix_sec', 'until_unix_sec', 'camera_id', 'near')
@@ -37,7 +36,7 @@ def query_filters(values):
         if (not isinstance(labels, list) or not 1 <= len(labels) <= 20
                 or any(not isinstance(label, str) or not 1 <= len(label) <= 128 for label in labels)):
             raise ValueError('labels requires 1..20 labels of 1..128 characters')
-        result['labels'] = {normalize_label(label) for label in labels}
+        result['labels'] = {label_key(label) for label in labels}
     for name in ('since_unix_sec', 'until_unix_sec'):
         if name in values:
             if not number(values[name], 0, 1e12):
@@ -67,7 +66,7 @@ def matches(record, filters):
         return False
     if 'camera_id' in filters and record['camera_id'] != filters['camera_id']:
         return False
-    if 'labels' in filters and not any(normalize_label(item['label']) in filters['labels']
+    if 'labels' in filters and not any(label_key(item['label']) in filters['labels']
                                        for item in record['detections']):
         return False
     near = filters.get('near')
@@ -494,7 +493,7 @@ class ObservationStore:
                 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_' for c in prefix)
                 or not isinstance(camera, str) or not 1 <= len(camera) <= 128
                 or not valid_id(binding) or not isinstance(label, str) or not 1 <= len(label) <= 128
-                or normalize_label(label) != label):
+                or label_key(label) != label):
             raise ValueError('invalid preparation identity')
         admitted = recognizer_pairs(values['recognizers'])
         after, age = values['after'], values['max_age_sec']

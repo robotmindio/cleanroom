@@ -26,11 +26,11 @@ CANCEL_TIMEOUT_SEC = 10.0
 class ExploreClient(Node):
     def __init__(self, **kwargs):
         super().__init__('explore_operator', **kwargs)
-        self._services = {name: self.create_client(TaskApi, TASK_API[name])
+        self._task_clients = {name: self.create_client(TaskApi, TASK_API[name])
                           for name in ('submit', 'status', 'cancel')}
 
     def _call(self, operation, request, *, timeout=REQUEST_TIMEOUT_SEC):
-        service = self._services[operation]
+        service = self._task_clients[operation]
         until = time.monotonic() + timeout
         if not service.wait_for_service(timeout_sec=timeout):
             raise TimeoutError(f'task gateway {operation} service unavailable')

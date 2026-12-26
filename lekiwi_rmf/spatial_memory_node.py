@@ -28,7 +28,8 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 import yaml
 
-from lekiwi_rmf.coverage_search import Profile, camera_from_info, normalize_label
+from lekiwi_rmf.coverage_search import Profile, camera_from_info
+from lekiwi_rmf.perception_query import label_key
 from lekiwi_rmf.object_cameras import camera_bindings, config_directory
 from lekiwi_rmf.object_map import Instrument, Limits, ObjectMap, parse_query
 from lekiwi_rmf.object_recognition import reject_parameter_changes
@@ -177,7 +178,7 @@ class SpatialMemory(Node):
             return
         self._objects.instrument = Instrument({
             item['model_sha256']: (item['profile']['revision'],
-                                   frozenset(normalize_label(label) for label in item['labels']))
+                                   frozenset(label_key(label) for label in item['labels']))
             for item in profile['recognizers']},
             {name: (binding['optical_frame'], binding['sha256']) for name, binding in bindings.items()})
         for name, binding in bindings.items():

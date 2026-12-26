@@ -32,9 +32,8 @@ from lekiwi_rmf.observation_motion import ObservationMotion
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA, Transform, valid_ref
 from lekiwi_rmf.object_recognition import model_spec, open_vocabulary, recognition_identity, reject_parameter_changes
 from lekiwi_rmf.perception_profiles import recorded_profile
-from lekiwi_rmf.perception_query import capture_quality_usable, recorded_query
+from lekiwi_rmf.perception_query import capture_quality_usable, label_key, recorded_query
 from lekiwi_rmf.search_evidence import parse_profile
-from lekiwi_rmf.coverage_search import normalize_label
 from lekiwi_rmf.msg import PerceptionOperatingPoint
 from lekiwi_rmf.srv import GetObservationEvidence, QueryObservations, PinObservationEvidence, PrepareObservationEvidence
 
@@ -320,7 +319,7 @@ class ObjectObservations(Node):
                 raise ValueError('detector camera bindings differ from observation bindings')
             active = {model for model, queried, _ in self._roles.values() if not queried}
             self._closed_labels = {
-                (item['model_sha256'], item['profile']['revision']): frozenset(map(normalize_label, item['labels']))
+                (item['model_sha256'], item['profile']['revision']): frozenset(map(label_key, item['labels']))
                 for item in profile['recognizers'] if item['model_sha256'] in active and not item['open_vocabulary']
             }
         except (ValueError, KeyError, TypeError, RecursionError) as error:

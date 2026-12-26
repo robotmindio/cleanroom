@@ -205,7 +205,8 @@ def test_capabilities_declare_resources_effects_and_the_task_schema(robot):
     assert catalog['spatial']['service'] == '/robot/spatial/query' and not catalog['spatial']['available']
     assert catalog['spatial']['pose'] == {'request': {'op': 'pose'}}
     assert entries['navigate']['targets']['object'] == {
-        'available': False, 'service': '/robot/objects/query', 'map': '/map', 'max_sigma_ratio': 0.5}
+        'available': False, 'service': '/robot/objects/query', 'map': '/map', 'max_sigma_ratio': 0.5,
+        'max_age_sec': 5.0}
     assert entries['navigate']['effects']['reversibility'] == 'reversible'
     assert entries['skill']['effects']['undeclared']['reversibility'] == 'irreversible'
     assert entries['navigate']['units']['yaw'] == 'rad' and entries['navigate']['frame'] == 'map'
@@ -610,8 +611,9 @@ def test_t42_t52_handoff_reconciles_then_compensation_does_not_hide_failure(robo
         for operation in ('validate', 'submit'):
             other = robot.api(operation, task_id='elsewhere', capability=capability, parameters=parameters,
                               owner='agent-b', compensates=compensates)
+            proof = {'accepted': False} if operation == 'submit' else {}
             assert other.error == 'precondition_failed' and other.data == {
-                'step': 0, 'retryable': False, 'next_condition': 'fix_request'}, other.detail
+                'step': 0, 'retryable': False, 'next_condition': 'fix_request', **proof}, other.detail
     # A failed step leaves the plan open: a new task runs the same step again.
     assert robot.submit('away-1', 'navigate', {'x': 0, 'y': 0}, owner='agent-b', compensates=compensates).ok
     wait(lambda: robot.status('weld')['compensation']['status'] == 'failed')
@@ -639,14 +641,19 @@ def test_t42_t52_handoff_reconciles_then_compensation_does_not_hide_failure(robo
 def test_reserved_perception_query_refuses_direct_changes():
     holder = {'task_id': 'search', 'owner': 'agent-a', 'generation': 3, 'state': 'running'}
     query = make_query(['cup'])
-    detector = SimpleNamespace(_query_lock=threading.Lock(), _query=query, _query_holder=None, _reserved=None,
-                               get_logger=lambda: SimpleNamespace(warning=print, info=print, error=print),
-                               _detector=SimpleNamespace(default_query=query), _publish_profile=lambda: None)
+    detector = object.__new__(ObjectDetector)
+    detector._query_lock = threading.Lock()
+    detector._query = detector._manual_query = query
+    detector._query_holder = detector._reserved = detector._lease = None
+    detector._released_leases = {}
+    detector._detector = SimpleNamespace(default_query=query)
+    detector._publish_profile = lambda: None
+    detector.get_logger = lambda: SimpleNamespace(warning=print, info=print, error=print)
     message = String(data=json.dumps({'schema': 1, 'resources': {'base': holder, 'perception_query': holder}}))
     ObjectDetector._resources_message(detector, message)
     response = ObjectDetector._set_query(detector, SetPerceptionQuery.Request(labels=['mug']),
                                          SetPerceptionQuery.Response())
-    assert not response.success and 'resource_busy' in response.detail and detector._query is query
+    assert not response.success and response.retryable and detector._query is query
     ObjectDetector._resources_message(detector, String(data='not json'))
     assert detector._query_holder == {'task_id': 'unknown'}
     ObjectDetector._resources_message(detector, String(data=json.dumps(
@@ -672,7 +679,8 @@ EXAMPLES = {
                 'recognizers': [['a' * 64, 'b' * 64]]}],
     'skill': [{'skill_id': 'insert_peg', 'parameters': {}, 'version': 2, 'artifact_sha256': ARTIFACT}],
     'reach': [{'joints': {'arm_shoulder_pan': 0.2, 'arm_shoulder_lift': 0.5, 'arm_elbow_flex': -0.4,
-                          'arm_wrist_flex': 0.3, 'arm_wrist_roll': 0.0}}, {'named': 'home'}],
+                          'arm_wrist_flex': 0.3, 'arm_wrist_roll': 0.0},
+               'deadline_unix_sec': 60}, {'named': 'home'}],
     'gripper': [{'state': 'open'}, {'position_rad': 0.5}],
     'capture': [{'camera': 'front', 'label': 'evidence', 'max_age_sec': 1.0}],
 }

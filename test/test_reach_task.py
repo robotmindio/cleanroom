@@ -191,7 +191,7 @@ def test_reach_and_the_motion_solver_are_advertised(reach):
     _, _, catalog = reach
     document = catalog()
     entry = next(item for item in document['capabilities'] if item['name'] == 'reach')
-    assert entry['available'] and entry['resources'] == ['arm', 'base'] and entry['units'] == {'joints': 'rad'}
+    assert entry['available'] and entry['resources'] == ['arm', 'base'] and entry['units'] == {'joints': 'rad', 'deadline_unix_sec': 's'}
     assert entry['effects']['reversibility'] == 'reversible'
     assert document['task_api']['schemas'] == [2]
     assert entry['joints'] == list(REACH_JOINTS) and entry['solver'] == '/robot/motion/solve'
@@ -324,7 +324,7 @@ def test_the_arm_capabilities_follow_the_tracked_deployment_switch(tmp_path):
             assert not entry['available'] and not entry['schema']['preconditions'][0]['satisfied']
             with pytest.raises(Refused) as refusal:
                 parameters = {'reach': {'named': 'home'}, 'gripper': {'state': 'open'},
-                              'skill': {'skill_id': 'any'}}[name]
+                              'skill': {'skill_id': 'any', 'version': 1, 'artifact_sha256': 'a' * 64}}[name]
                 gateway._admit({'task_id': 'probe', 'capability': name, 'parameters': parameters, 'owner': 'planner'})
             assert refusal.value.code == 'capability_unavailable'
             assert refusal.value.data == {'retryable': False, 'next_condition': 'enable_capability'}

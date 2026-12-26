@@ -144,6 +144,10 @@ with that ID. The detector preserves commissioning parts and concepts, holds
 the managed Search override until its task releases it, and exposes the lower
 lease or commissioning query when that override ends. Detector restart loads
 the tracked default. Workflows reacquire their query from the current detector.
+The native capability manifest advertises the query service's availability,
+label normalization, allowed separators and size limits under
+`observations.query`. Fiber Plan uses those constraints to check proposed
+queries. The detector validates and applies the lease for both Find and Plan.
 
 - Labels are NFKC-normalized, lower-cased and whitespace-collapsed, then
   de-duplicated in order. A label may contain only letters, digits, spaces,

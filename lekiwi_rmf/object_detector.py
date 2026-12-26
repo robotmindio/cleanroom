@@ -190,7 +190,8 @@ class ObjectDetector(Node):
         self._publish_profile()
         self.create_timer(.2, self._expire_query, clock=self._inference_clock,
                           callback_group=self._receipt_group)
-        self.create_service(SetPerceptionQuery, QUERY_SERVICE, self._set_query, callback_group=self._receipt_group)
+        if self._manual_query is not None:
+            self.create_service(SetPerceptionQuery, QUERY_SERVICE, self._set_query, callback_group=self._receipt_group)
         self.create_service(ApplyPerceptionProfile, PROFILE_SERVICE, self._apply_profile, callback_group=self._profile_group)
         self.create_subscription(String, RESOURCE_TOPIC, self._resources_message,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),

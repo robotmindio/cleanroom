@@ -18,9 +18,9 @@ import uuid
 
 import numpy as np
 
-from lekiwi_rmf.coverage_search import normalize_label, pose_from_transform
+from lekiwi_rmf.coverage_search import pose_from_transform
 from lekiwi_rmf.object_estimates import METHODS, Wedge, estimates, triangulated
-from lekiwi_rmf.perception_query import capture_quality_usable, observation_query_labels
+from lekiwi_rmf.perception_query import capture_quality_usable, label_key, observation_query_labels
 from lekiwi_rmf.spatial_anchors import SpatialError, Transform
 
 SCHEMA = 'lekiwi.object_map/1'
@@ -99,7 +99,7 @@ def parse_query(text):
     if 'label' in value:
         if not isinstance(value['label'], str) or not 1 <= len(value['label']) <= 128:
             raise ValueError('label must be 1..128 characters')
-        result['label'] = normalize_label(value['label'])
+        result['label'] = label_key(value['label'])
     if 'since' in value:
         if not number(value['since'], 0, 1e12):
             raise ValueError('since must be a Unix time in seconds')
@@ -248,7 +248,7 @@ class ObjectMap:
         counts = dict.fromkeys(('created', 'updated', 'ambiguous', 'unplaced', 'capacity', 'missed'), 0)
         sightings = []
         for detection in record.get('detections', []):
-            label = normalize_label(detection['label'])
+            label = label_key(detection['label'])
             if asked is not None and label not in asked:
                 continue
             found = estimates(detection, record['frame_id'], camera, record['height'], pose, camera_in_map, octomap,

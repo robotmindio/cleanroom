@@ -9,12 +9,12 @@ else stays unobserved: a visit, a failed provider or a missing pose proves nothi
 from collections import deque
 from dataclasses import dataclass
 import math
-import unicodedata
 
 import cv2
 import numpy as np
 
 from lekiwi_rmf.exploration import cell_to_world, disk, footprint_is_free, known_safe_cells, world_to_cell
+from lekiwi_rmf.perception_query import label_key
 
 # An occupancy above this blocks a camera ray; the blocking cell's visible surface is observed.
 OCCUPIED = 50
@@ -32,11 +32,6 @@ NO_INSTRUMENT = {
 INCAPABLE_CODES = {'unable_model': 'closed_vocabulary', 'other_query': 'query_unconfirmed'}
 # Bounded report lists; counts stay exact.
 REPORT_ITEMS = 20
-
-
-def normalize_label(text):
-    """The spelling labels are compared in; the same as an open-vocabulary query's own labels."""
-    return ' '.join(unicodedata.normalize('NFKC', str(text)).lower().split())
 
 
 @dataclass(frozen=True)
@@ -165,7 +160,7 @@ def detections_from_record(record, camera, map_id=None):
         blue = item.get('blue_fraction')
         if type(blue) not in (int, float) or not 0 <= blue <= 1:
             blue = None
-        result.append(Detection(normalize_label(item['label']), float(item['score']),
+        result.append(Detection(label_key(item['label']), float(item['score']),
                                 math.atan((camera.cx - x) / camera.fx), math.atan((camera.cx - x - w) / camera.fx),
                                 xyz, uncertainty, blue))
     return tuple(result)
@@ -259,7 +254,7 @@ class QueryCoverage:
     def __init__(self, label, models, profile, shape, resolution, origin, *, camera_id=''):
         if not isinstance(models, dict):
             raise ValueError('admitted models map each model_sha256 to its profile revision')
-        self.label, self.models, self.profile = normalize_label(label), dict(models), profile
+        self.label, self.models, self.profile = label_key(label), dict(models), profile
         self.camera_id = camera_id
         self.resolution, self.origin = resolution, origin
         self.negative = np.full(shape, -np.inf)
@@ -531,9 +526,9 @@ class SearchSession:
     def __init__(self, query, perception, profile, geometry, *, started, target, region,
                  minimum_score=0.0, minimum_blue_fraction=0.0, camera_id='', recognizers=None,
                  require_location_in_region=False):
-        self.label = normalize_label(query)
+        self.label = label_key(query)
         self.perception = perception or {}
-        self.recognizers = [{**item, 'label_supported': self.label in {normalize_label(label) for label in item['labels']}}
+        self.recognizers = [{**item, 'label_supported': self.label in {label_key(label) for label in item['labels']}}
                             for item in self.perception.get('recognizers', [])
                             if recognizers is None or (item['model_sha256'], item['profile']['revision']) in recognizers]
         self.supported = any(item['label_supported'] for item in self.recognizers)

@@ -530,7 +530,8 @@ def test_a_chunk_is_cut_to_the_remaining_duration_limit(ros_runner, monkeypatch)
 def test_parameters_reach_a_conditioned_policy_and_are_refused_by_any_other(ros_runner, monkeypatch):
     runner, arm, client, _ = ros_runner
     assert run(client, 'push', '{"force": 0.5}').outcome == 'finished'
-    assert set(runner._policies['push'].tasks) == {conditioning('push the block', {'force': .5})}
+    (policy,) = runner._policies.values()
+    assert set(policy.tasks) == {conditioning('push the block', {'force': .5})}
     sent = len(arm.goals)
     monkeypatch.setattr(FakePolicy, 'task_conditioned', False)
     result = run(client, 'push')

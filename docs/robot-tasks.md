@@ -508,8 +508,12 @@ tracked single-rule `config/fiber_robot_tasks.yaml` through Fiber's
 `append_workflow` operation. Invoke `robot-task-submit` with a stable
 `task_id`, a `capability` and a `parameters` object. For a moving search,
 use `capability: search` and supply the object label in `parameters.query`.
-The connector forwards this through task schema 2. Its governed execution
-admits the local task automatically under L1. A tenant can explicitly require L2; that creates a durable
+The connector sends the supplied parameters through task schema 2. The
+gateway checks the live capability, parameters, resources and skill pins
+during admission. It resolves tracked defaults when arguments are omitted.
+Fiber uses the published catalog for planning. An identical retry uses the
+same task ID to recover its admission after an uncertain reply. The governed
+workflow permits L1 admission. A tenant can explicitly require L2; that creates a durable
 approval wait before admission. Approval notifications use the configured channel
 (e.g. Matrix); declaring a channel does not provision its connection. A human
 approver resolves the gate in Fiber's approvals UI or authenticated API. Fiber

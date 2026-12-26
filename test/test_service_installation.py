@@ -1310,8 +1310,9 @@ wait_for() { shift; [[ $1 != /release/scripts/rearm-robot.sh ]] || note rearm; }
     assert calls.read_text().splitlines() == expected
 
 
-@pytest.mark.parametrize("needs_reload", ["yes", "no"])
-def test_deploy_refreshes_a_service_that_systemd_has_not_reloaded(needs_reload):
+@pytest.mark.parametrize("needs_reload,kill_mode,expected", [
+    ("yes", "mixed", "stale"), ("no", "mixed", "current"), ("no", "control-group", "stale")])
+def test_deploy_refreshes_a_service_that_systemd_has_not_reloaded(needs_reload, kill_mode, expected):
     deploy = (ROOT / "scripts/deploy-split.sh").read_text()
     body = deploy.split("compute_configuration_current() {\n", 1)[1].split("\n}", 1)[0]
     result = _bash('''
@@ -1323,13 +1324,14 @@ grep() { return 0; }
 cat() { echo current; }
 systemctl() {
   if [[ $3 == NeedDaemonReload ]]; then echo "$LEKIWI_TEST_RELOAD";
+  elif [[ $3 == KillMode ]]; then echo "$LEKIWI_TEST_KILL_MODE";
   else echo "$workspace/current/source"; fi
 }
 compute_configuration_current() {
 ''' + body + '\n}\nif compute_configuration_current; then echo current; else echo stale; fi\n',
-                   LEKIWI_TEST_RELOAD=needs_reload)
+                   LEKIWI_TEST_RELOAD=needs_reload, LEKIWI_TEST_KILL_MODE=kill_mode)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == ("stale" if needs_reload == "yes" else "current")
+    assert result.stdout.strip() == expected
 
 
 def test_deploy_bundle_transfers_exact_revision_without_device_origin(tmp_path):

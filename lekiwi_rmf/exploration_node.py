@@ -38,7 +38,7 @@ from unique_identifier_msgs.msg import UUID
 
 from lekiwi_rmf.action import Explore, Search
 from lekiwi_rmf.coverage_search import (
-    INCAPABLE_CODES, NO_INSTRUMENT, Profile, SearchSession, normalize_label, select_viewpoint, unproductive_cause,
+    INCAPABLE_CODES, NO_INSTRUMENT, Profile, SearchSession, select_viewpoint, unproductive_cause,
     viewpoint_gain,
 )
 from lekiwi_rmf.exploration_owner_guard import owned_goal_id
@@ -51,7 +51,7 @@ from lekiwi_rmf.exploration import (
 )
 from lekiwi_rmf.navigation_distance import NavigationDistance, TRAVEL_STOP_RESERVE_M
 from lekiwi_rmf.navigation_observer import NavigationObserver, TERMINAL as NAVIGATION_TERMINAL
-from lekiwi_rmf.perception_query import normalize_label as query_label, recognizer_pairs
+from lekiwi_rmf.perception_query import label_key, normalize_label as query_label, recognizer_pairs
 from lekiwi_rmf.search_evidence import SearchEvidence
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA, valid_ref
 
@@ -915,7 +915,7 @@ class RobotExplorer(Node):
 
     def _search_limits(self, request):
         """Validate untrusted goal fields; zero selects a tracked default and larger limits are refused."""
-        label = normalize_label(request.query)
+        label = label_key(request.query)
         if not 1 <= len(label) <= 128:
             raise ValueError("search query must be a label of 1..128 characters")
         duration, radius = task_limits(request.max_duration_sec, 0.0, self.config["max_duration_sec"],
