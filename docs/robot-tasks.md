@@ -88,7 +88,6 @@ entry of its own [object map](object-map.md), into a pose.
 
 | `target` | Meaning | Resolved by |
 | --- | --- | --- |
-| `{pose: {x, y, yaw}}` | a map-frame pose, the same as `x`, `y`, `yaw` | nothing |
 | `{anchored: {map_pose: {x, y, yaw}, site_ref, map_ref, revision}}` | a pose remembered under an earlier map revision | `/robot/spatial/query`: `current`, then `project` into the current revision |
 | `{point: {x, y}, standoff_m}` | stand `standoff_m` (0.3 to 3 m, default 0.6) from a map point and face it | the latched `/map` occupancy grid and the robot's pose in `map` |
 | `{object: {object_id, standoff_m}}` | stand `standoff_m` (the same range and default) from an object-map entry's estimate and face it | `/robot/objects/query` for the entry, then the point resolution at its current-revision `x`, `y` |

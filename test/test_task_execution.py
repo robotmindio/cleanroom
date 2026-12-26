@@ -662,7 +662,6 @@ def test_reserved_perception_query_refuses_direct_changes():
 EXAMPLES = {
     'navigate': [{'x': 1.0, 'y': 2.0, 'yaw': 0.5, 'deadline_unix_sec': 60, 'max_travel_m': 5},
                  {'waypoint': 'bench'},
-                 {'target': {'pose': {'x': 1, 'y': 2, 'yaw': 0.1}}},
                  {'target': {'anchored': {'map_pose': {'x': 1, 'y': 2, 'yaw': 0.1}, 'site_ref': 'home',
                                           'map_ref': 'map-1', 'revision': 'revision-1'}}},
                  {'target': {'point': {'x': 1, 'y': 2}, 'standoff_m': 0.6}},
@@ -858,7 +857,6 @@ def arrived(robot, task_id):
     wait(lambda: robot.status(task_id)['state'] == 'succeeded')
     view = robot.status(task_id)
     assert view['reason_code'] == 'succeeded' and view['effect']['kind'] == 'pose_reached'
-    assert view['effective_parameters']['resolved']['target'] in ('pose', 'point', 'anchored', 'object')
 
 
 def localize(robot, x=-1.0):
@@ -904,15 +902,15 @@ def test_an_exploration_region_needs_a_map_pose_within_reach_of_the_motion_bound
     assert robot.journal_rows() == []
 
 
-def test_a_pose_target_runs_as_the_pose_it_names(robot):
+def test_navigation_accepts_only_the_top_level_pose(robot):
     wait(lambda: robot.gateway._action_clients['navigate'].server_is_ready())
-    both = robot.submit('both', 'navigate', {'x': 0, 'y': 0, 'target': {'pose': {'x': 1, 'y': 2}}})
-    assert both.error == 'invalid_request' and robot.journal_rows() == []
-    reply = robot.submit('go', 'navigate', {'target': {'pose': {'x': 1, 'y': 2, 'yaw': 0.5}}})
+    nested = robot.submit('nested', 'navigate', {'target': {'pose': {'x': 1, 'y': 2}}})
+    assert nested.error == 'invalid_request' and robot.journal_rows() == []
+    parameters = {'x': 1, 'y': 2, 'yaw': 0.5}
+    reply = robot.submit('go', 'navigate', parameters)
     assert reply.ok, reply.detail
-    assert reply.data['task']['parameters'] == {'target': {'pose': {'x': 1, 'y': 2, 'yaw': 0.5}}}
-    assert reply.data['task']['effective_parameters'] == {
-        'x': 1, 'y': 2, 'yaw': 0.5, 'max_duration_sec': 180.0, 'resolved': {'target': 'pose'}}
+    assert reply.data['task']['parameters'] == parameters
+    assert reply.data['task']['effective_parameters'] == {**parameters, 'max_duration_sec': 180.0}
     wait(lambda: len(robot.peers.requests) == 1)
     pose = robot.peers.requests[0].pose
     assert pose.header.frame_id == 'map' and (pose.pose.position.x, pose.pose.position.y) == (1.0, 2.0)

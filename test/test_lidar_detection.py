@@ -9,7 +9,6 @@ from launch_snapshot import find_node, find_nodes, resolve_bringup
 _URDF_SOURCE = (pathlib.Path(__file__).parents[1] / "urdf" / "lekiwi.urdf.xacro").read_text()
 _CAD = ET.parse(pathlib.Path(__file__).parents[1] / "urdf" / "lekiwi_cad.urdf").getroot()
 ACTUAL = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"
-LEGACY = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if0-port0"
 
 
 def test_actual_cp2102_interface_name_is_detected_and_selected():
@@ -18,9 +17,10 @@ def test_actual_cp2102_interface_name_is_detected_and_selected():
     assert not find_nodes(records, name="free_space")
 
 
-def test_auto_detection_keeps_the_legacy_interface_name_compatible():
-    records = resolve_bringup(profile="wired", serial_devices=[LEGACY])
-    assert find_node(records, name="ld06_lidar")["parameters"]["port_name"] == LEGACY
+def test_auto_detection_uses_the_explicit_port():
+    port = "/dev/serial/by-id/ld06-secondary"
+    records = resolve_bringup(profile="wired", lidar_port=port, serial_devices=[port])
+    assert find_node(records, name="ld06_lidar")["parameters"]["port_name"] == port
 
 
 def test_auto_detection_without_an_ld06_uses_the_camera_laser():

@@ -53,25 +53,12 @@ CHOICES = {
     "lidar_source": ("local", "remote"),
     "safety_policy": ("hold", "strict"),
 }
-LD06_SERIAL_PORTS = (
-    # CP2102's usual Linux interface suffix. This is the device presently
-    # attached to this robot (ID_SERIAL_SHORT=0001).
-    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0",
-    # Kept for an earlier udev naming variant seen on the same adapter family.
-    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if0-port0",
+# The stable USB identity of the installed CP2102. An explicit lidar_port
+# selects a different device, including when the laser source is auto.
+LD06_SERIAL_PORT = (
+    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"
 )
 _TOPOLOGY_KEY = "lekiwi_topology"
-
-
-def lidar_serial_present() -> bool:
-    # /dev/ttyUSB0 is only a kernel-assigned slot: it can just as easily be a
-    # console cable or another USB-UART.  Auto mode is deliberately conservative.
-    return any(os.path.exists(path) for path in LD06_SERIAL_PORTS)
-
-
-def lidar_default_port() -> str:
-    """Select the stable serial name that actually exists at launch time."""
-    return next((path for path in LD06_SERIAL_PORTS if os.path.exists(path)), LD06_SERIAL_PORTS[0])
 
 
 ARGUMENT_NAMES = (
@@ -445,7 +432,7 @@ def validate_context(context, *_args, **_kwargs):
     # Resolve the topology once, from exactly the values just validated and
     # one look at the serial bus; every bringup launch file reads this copy.
     context.extend_globals({_TOPOLOGY_KEY: resolve_topology(
-        values, lidar_detected=lidar_serial_present())})
+        values, lidar_detected=os.path.exists(LaunchConfiguration("lidar_port").perform(context)))})
     from launch.actions import SetLaunchConfiguration
 
     selected = [SetLaunchConfiguration("astra_serial", astra_serial)]

@@ -39,8 +39,8 @@ ROTATION_TOLERANCE_RAD = 1e-3
 # Relinks of compacted anchors form chains; a longer one is reported, never followed.
 MAX_RELINKS = 8
 
-# Version 2 added the object map's tables (lekiwi_rmf/object_map.py) to the version 1 cartography.
-SCHEMA_VERSION = 2
+# Version 3 adds the provenance of each qualified metric object estimate.
+SCHEMA_VERSION = 3
 TABLES = '''
     CREATE TABLE IF NOT EXISTS site (site_ref TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS maps (map_ref TEXT PRIMARY KEY, created_at REAL NOT NULL,
@@ -76,6 +76,11 @@ TABLES = '''
     CREATE TABLE IF NOT EXISTS object_cursor (epoch TEXT NOT NULL, sequence INTEGER NOT NULL,
         evicted INTEGER NOT NULL);
 '''
+
+
+def initialize_spatial(database):
+    """Install the current cartography and object-map layout in one transaction."""
+    database.executescript(f'BEGIN IMMEDIATE;{TABLES}PRAGMA user_version={SCHEMA_VERSION};COMMIT;')
 
 
 class SpatialError(ValueError):
@@ -260,19 +265,24 @@ class SpatialStore:
         path.touch(mode=0o600, exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        version = self._db.execute('PRAGMA user_version').fetchone()[0]
-        if version > SCHEMA_VERSION:
+        try:
+            version = self._db.execute('PRAGMA user_version').fetchone()[0]
+            fresh = version == 0 and self._db.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone() is None
+            if fresh:
+                initialize_spatial(self._db)
+            elif version != SCHEMA_VERSION:
+                raise ValueError(
+                    f'unsupported spatial database version {version}; prepare it through robot-data.py restore'
+                )
+            with self._db:
+                stored = self._db.execute('SELECT site_ref FROM site').fetchone()
+                if stored is None:
+                    self._db.execute('INSERT INTO site VALUES (?)', (site_ref,))
+                elif stored[0] != site_ref:
+                    raise ValueError(f'spatial store belongs to site {stored[0]!r}, not {site_ref!r}')
+        except BaseException:
             self._db.close()
-            raise ValueError(f'spatial database version {version} is newer than this software ({SCHEMA_VERSION})')
-        with self._db:
-            # Every statement is idempotent, so creating a store and migrating an older one are the same step.
-            self._db.executescript(TABLES + f'PRAGMA user_version={SCHEMA_VERSION};')
-            stored = self._db.execute('SELECT site_ref FROM site').fetchone()
-            if stored is None:
-                self._db.execute('INSERT INTO site VALUES (?)', (site_ref,))
-            elif stored[0] != site_ref:
-                # One store is one site's cartography; reusing it elsewhere would merge two places.
-                raise ValueError(f'spatial store belongs to site {stored[0]!r}, not {site_ref!r}')
+            raise
         self._current = {}
         for row in self._db.execute('''SELECT p.anchor_ref, p.map_ref, p.pose FROM poses p
                 JOIN (SELECT anchor_ref, MAX(sequence) AS sequence FROM poses GROUP BY anchor_ref) latest

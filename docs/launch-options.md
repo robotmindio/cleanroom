@@ -38,7 +38,7 @@ shared saved calibration, including negative pitch.
 | `camera_device` | V4L2 path | `/dev/video0` | Existing front V4L2 camera |
 | `wrist_camera_device` | V4L2 path, `none` | `none` | Wrist camera; `scripts/ros-start.sh` passes the detected JYU2C, or `none` when `LEKIWI_WRIST=none` |
 | `laser_source` | `auto`, `camera`, `ld06`, `none` | `ld06` for service-owned lidar, otherwise `auto` | Select camera fallback or LD06 on real hardware; Gazebo supplies `/scan` in sim |
-| `lidar_port` | serial path | CP2102 `/dev/serial/by-id/...` | LD06 device when `laser_source:=ld06` |
+| `lidar_port` | serial path | CP2102 `/dev/serial/by-id/...` | Local LD06 device, also used for `laser_source:=auto` detection |
 | `urdf/lekiwi.urdf.xacro` sensor-calibration properties | metres, radians | Astra `0 0 0.0155`, `-8°`; others `0.0` | Astra's CAD compact-mount contact pose plus measured wrist and LD06 corrections, shared by RViz, MoveIt, and robot_state_publisher |
 | `camera_height` | metres | `0.093` | Measured front-camera height used by the camera scan |
 | `camera_pitch` | radians | `0.031` | Measured front-camera pitch used by the camera scan |

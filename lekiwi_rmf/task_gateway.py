@@ -1297,14 +1297,9 @@ class TaskGateway(Node):
 
     def resolve_target(self, target):
         """The map pose a navigation target stands for now, and how it was found; one method per kind."""
-        kind = next(name for name in ('pose', 'anchored', 'point', 'object') if name in target)
+        kind = next(name for name in ('anchored', 'point', 'object') if name in target)
         x, y, yaw, resolved = getattr(self, f'_target_{kind}')(target)
         return {'x': x, 'y': y, 'yaw': yaw, 'resolved': {'target': kind, **resolved}}
-
-    @staticmethod
-    def _target_pose(target):
-        pose = target['pose']
-        return pose['x'], pose['y'], pose.get('yaw', 0.0), {}
 
     def _query(self, client, request, name, condition, field):
         """One bounded JSON query of a spatial-memory service; refused when it does not answer in time."""

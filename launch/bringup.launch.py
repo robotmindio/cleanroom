@@ -26,7 +26,7 @@ from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from lekiwi_rmf.geometry import polygon
 from lekiwi_rmf.launch_gates import gated
 from lekiwi_rmf.launch_validation import (
-    CHOICES, PROFILES, launch_topology, lidar_default_port, permission_timeout, validate_context)
+    CHOICES, LD06_SERIAL_PORT, PROFILES, launch_topology, permission_timeout, validate_context)
 from lekiwi_rmf.motion_guards import load_base_speed_limits, load_base_test_profile
 from lekiwi_rmf.odometry import BASE_XY_SCALE, BASE_YAW_SCALE
 
@@ -625,7 +625,7 @@ def generate_launch_description():
             # Prefer a /dev/serial/by-id/... path for the same reason as camera_device.
             DeclareLaunchArgument(
                 "lidar_port",
-                default_value=lidar_default_port(),
+                default_value=LD06_SERIAL_PORT,
             ),
             # Camera-as-laser obstacle detection, and the geometry it stands on.
             # Measured with the checkerboard on the floor, not taken from the URDF: the

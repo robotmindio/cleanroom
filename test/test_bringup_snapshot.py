@@ -16,11 +16,7 @@ from pathlib import Path
 import pytest
 
 from launch_snapshot import declared_arguments, resolve_bringup
-
-LD06_PORTS = (
-    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0",
-    "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if0-port0",
-)
+from lekiwi_rmf.launch_validation import LD06_SERIAL_PORT
 
 SNAPSHOTS = Path(__file__).parent / "bringup_snapshots"
 CASES = {
@@ -32,7 +28,7 @@ CASES = {
         "start_rosbridge": "true", "start_foxglove": "false", "map_bundle_approved": True,
     },
     "wired": {"profile": "wired"},
-    "wired_ld06_detected": {"profile": "wired", "serial_devices": [LD06_PORTS[0]]},
+    "wired_ld06_detected": {"profile": "wired", "serial_devices": [LD06_SERIAL_PORT]},
     "wired_ld06_bounded_strict": {
         "profile": "wired", "laser_source": "ld06", "publish_astra": "false",
         "bounded_base_test": "true", "safety_policy": "strict",

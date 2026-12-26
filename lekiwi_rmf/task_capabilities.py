@@ -21,7 +21,7 @@ from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.perception_query import limits as query_limits
 from lekiwi_rmf.skills import KINDS, SKILL_ID, UNDECLARED_EFFECTS
 from lekiwi_rmf.task_capture import CAMERAS as CAPTURE_CAMERAS
-from lekiwi_rmf.task_journal import Refused
+from lekiwi_rmf.task_journal import TASK_API_SCHEMA, Refused
 
 
 # The arm planning group: a reach moves these joints and holds the gripper where it is.
@@ -46,7 +46,7 @@ SEARCH_LIMITS = ('max_duration_sec', 'max_travel_m')
 # no larger than this could only be canceled at once, so it is refused instead.
 TRAVEL_STOP_RESERVE_M = 0.5
 TASK_PARAMETER_BYTES = 4096
-TASK_API = {name: f'/robot/tasks/v2/{name}'
+TASK_API = {name: f'/robot/tasks/v{TASK_API_SCHEMA}/{name}'
             for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')}
 
 # Stable `reason_code` values beside the readable detail. Every capability can end with the
@@ -120,13 +120,10 @@ def check_object(spec, values, prefix='', now=None):
 
 
 def _navigate_goal(values):
-    target = values.get('target', {}).get('pose', values)
-    if 'x' not in target:
-        raise ValueError('an anchored, point or object target becomes a pose at admission')
     pose = PoseStamped()
     pose.header.frame_id = 'map'
-    pose.pose.position.x, pose.pose.position.y = float(target['x']), float(target['y'])
-    yaw = target.get('yaw', 0.0)
+    pose.pose.position.x, pose.pose.position.y = float(values['x']), float(values['y'])
+    yaw = values.get('yaw', 0.0)
     pose.pose.orientation.z, pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
     return NavigateToPose.Goal(pose=pose)
 
@@ -328,7 +325,6 @@ CAPABILITIES = {
                 'deadline_unix_sec': {'type': 'number', 'unit': 's', 'exclusive_min': 0, 'max_ahead_sec': 300},
                 'max_travel_m': {**_METRES, 'exclusive_min': TRAVEL_STOP_RESERVE_M, 'max': 10},
                 'target': {'type': 'object', 'properties': {
-                    'pose': {'type': 'object', 'properties': _POSE},
                     'anchored': {'type': 'object', 'properties': {
                         'map_pose': {'type': 'object', 'required': True, 'properties': _POSE},
                         'site_ref': _REFERENCE, 'map_ref': _REFERENCE, 'revision': _REFERENCE}},
@@ -337,7 +333,7 @@ CAPABILITIES = {
                     'object': {'type': 'object', 'properties': {
                         'object_id': {'type': 'string', 'pattern': '[0-9a-f]{32}', 'required': True},
                         'standoff_m': _STANDOFF}}},
-                    'alternatives': [{'required': ['pose']}, {'required': ['anchored']},
+                    'alternatives': [{'required': ['anchored']},
                                      {'required': ['point'], 'optional': ['standoff_m']},
                                      {'required': ['object']}]}},
             'alternatives': [{'required': ['x', 'y'], 'optional': ['yaw']}, {'required': ['waypoint']},
@@ -350,7 +346,7 @@ CAPABILITIES = {
         'reasons': ('budget_exhausted',),
         'advertise': lambda gateway: {'effective_defaults': {'yaw': 0.0, 'max_duration_sec': gateway._timeout},
                                       'targets': gateway.target_kinds()},
-        'description': 'Map-frame x, y; yaw in radians. Or one target: {pose}, {anchored} (a pose remembered under '
+        'description': 'Map-frame x, y; yaw in radians. Or one target: {anchored} (a pose remembered under '
                        'an earlier map revision, reprojected into the current one), {point, standoff_m} (stand '
                        'that far from a map point, facing it) or {object: {object_id, standoff_m}} (the same '
                        f'around an entry of {OBJECTS_SERVICE}: its last observed estimate, not a verified '
