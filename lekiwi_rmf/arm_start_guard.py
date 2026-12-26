@@ -138,12 +138,17 @@ class ArmStartGuard:
                 self._db.execute('INSERT INTO children VALUES (?, ?, NULL, NULL, 0)',
                                  (bytes(goal.goal_id.uuid).hex(), self._scope['goal_id']))
 
-    def bind_host(self, goal, session, host_id):
-        """Bind the exact motor-host attempt before upload, for recovery after a driver restart."""
+    def authorize_start(self, goal, session=None, host_id=None):
+        """Recheck enrollment at dispatch and, on hardware, bind the exact motor-host attempt."""
         with self._lock, self._db:
             deadline = self._deadline(goal.request.trajectory)
-            self._db.execute('UPDATE children SET session=?, host_id=? WHERE id=?',
-                             (session, host_id, bytes(goal.goal_id.uuid).hex()))
+            if self._scope is not None:
+                changed = self._db.execute(
+                    'UPDATE children SET session=?, host_id=? WHERE id=? AND parent=? AND stopped=0',
+                    (session, host_id, bytes(goal.goal_id.uuid).hex(), self._scope['goal_id']),
+                )
+                if changed.rowcount != 1:
+                    raise ValueError('trajectory was not enrolled under the current arm reservation')
             return deadline
 
     def finish(self, goal):
@@ -170,5 +175,9 @@ class ArmStartGuard:
                 '''SELECT sealed AND NOT EXISTS (SELECT 1 FROM children WHERE parent=? AND stopped=0)
                    FROM scopes WHERE id=?''', (parent, parent)
             ).fetchone()
-        response.finished = response.arm_stopped = bool(row and row[0])
+            response.finished = response.arm_stopped = bool(row and row[0])
+            if response.finished:
+                response.child_goal_ids = [item[0] for item in self._db.execute(
+                    'SELECT id FROM children WHERE parent=? ORDER BY id', (parent,)
+                )]
         return response

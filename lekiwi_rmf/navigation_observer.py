@@ -47,6 +47,14 @@ class NavigationObserver:
     def unfinished(self, action):
         return dict(self._unfinished[action])
 
+    def confirm_stopped(self, action, goals):
+        """Clear only controller attempts discharged by exact terminal evidence."""
+        unfinished = self._unfinished[action]
+        for goal in goals:
+            unfinished.pop(goal, None)
+        if not unfinished:
+            self.active.pop(action, None)
+
     def busy(self, *, include_replaced=False):
         if include_replaced and any(self._unfinished.values()):
             return True

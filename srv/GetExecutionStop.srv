@@ -10,3 +10,5 @@ bool base_stopped
 # Terminal status and the matching native result encoded as a JSON object.
 string native_state
 string result_json
+# Exact children discharged by a sealed controller scope.
+string[] child_goal_ids

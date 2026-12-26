@@ -397,7 +397,7 @@ class ArmTrajectoryBridge:
                 with node.trajectory_lock:
                     current = node.trajectory is goal
                 if current:
-                    if node.arm_start_guard.bind_host(goal_handle, goal.host_session, goal.host_id) != deadline:
+                    if node.arm_start_guard.authorize_start(goal_handle, goal.host_session, goal.host_id) != deadline:
                         raise RuntimeError("arm authorization changed before upload")
                     upload_attempted = True
                     response = node.torque.trajectory_request(

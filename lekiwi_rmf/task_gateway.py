@@ -1220,6 +1220,14 @@ class TaskGateway(Node):
             return
         if response.finished is not True or response.arm_stopped is not True:
             return
+        if response.child_goal_ids:
+            try:
+                children = [bytes.fromhex(child) for child in response.child_goal_ids]
+            except ValueError:
+                return
+            if any(len(child) != 16 for child in children):
+                return
+            self._children.confirm_stopped(CONTROLLER_ACTION, children)
         if row['capability'] == 'skill' and result.get('base_stopped') is not True:
             now = time.monotonic()
             verified_after = self._base_stop_since.setdefault(identifier, now)
