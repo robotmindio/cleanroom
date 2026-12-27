@@ -59,10 +59,17 @@ def test_labels_and_concept_prompts_share_the_phrase_limit():
 
 
 def test_a_recorded_query_must_already_be_canonical():
-    assert recorded_query(['a cup', 'a mug']) == DEFAULT
-    for labels in (['A cup'], ['a cup', 'a cup'], ['a  cup']):
-        with pytest.raises(ValueError):
-            recorded_query(labels)
+    document = DEFAULT.document()
+    assert recorded_query(document) == DEFAULT
+    for incomplete in (document['labels'], {'labels': document['labels']},
+                       {key: value for key, value in document.items() if key != 'prompt'},
+                       {key: value for key, value in document.items() if key != 'revision'}):
+        with pytest.raises(ValueError, match='canonical labels, prompt and revision'):
+            recorded_query(incomplete)
+    for changes in ({'labels': ['A cup', 'a mug']}, {'labels': ['a cup', 'a cup']}, {'labels': ['a  cup']},
+                    {'prompt': 'another query.'}, {'revision': '0' * 64}):
+        with pytest.raises(ValueError, match='canonical document'):
+            recorded_query(document | changes)
 
 
 def test_the_same_capture_under_another_query_is_another_inference():
@@ -134,8 +141,9 @@ class Harness:
         self.thread.start()
         wait(lambda: self.source.get_subscription_count() >= 1 and self.client.service_is_ready())
 
-    def set_query(self, labels, expected='', **fields):
-        future = self.client.call_async(SetPerceptionQuery.Request(labels=labels, expected_revision=expected, **fields))
+    def set_query(self, labels, expected='', *, operation=SetPerceptionQuery.Request.SET, **fields):
+        future = self.client.call_async(SetPerceptionQuery.Request(
+            operation=operation, labels=labels, expected_revision=expected, **fields))
         wait(future.done)
         return future.result()
 
@@ -187,7 +195,7 @@ def test_query_service_validates_applies_and_restores_with_optimistic_revisions(
             recognition_identity(FALLBACK)[0], ['cup', 'spoon'], None)
         applied = harness.set_query(['Screwdriver', 'cable tie'])
         assert applied.success and applied.labels == ['screwdriver', 'cable tie']
-        assert applied.previous_revision == DEFAULT.revision and applied.previous_labels == ['a cup', 'a mug']
+        assert applied.lease_id == ''
         wait(lambda: harness.profiles[-1]['recognizers'][0]['query']['revision'] == applied.revision)
         # Search and Fiber treat the queried labels as the ones the primary can report now.
         assert harness.profiles[-1]['recognizers'][0]['labels'] == ['screwdriver', 'cable tie']
@@ -234,7 +242,7 @@ def test_a_search_reservation_asks_for_its_label_and_its_release_restores_the_qu
         harness.send()
         wait(lambda: asked and asked[-1] == ('keys',))
         refused = harness.set_query(['mug'])
-        assert not refused.success and 'resource_busy' in refused.detail
+        assert not refused.success and refused.retryable
         # Its later states and an unreadable publication keep the reserved query.
         hold({**search, 'state': 'running'})
         resources.publish(String(data='not json'))
@@ -247,7 +255,7 @@ def test_a_search_reservation_asks_for_its_label_and_its_release_restores_the_qu
         # A label the query in force already asks for changes nothing, and the reservation still holds it.
         hold({**search, 'task_id': 'find-tie', 'query': ['cable tie']})
         wait(lambda: (harness.detector._query_holder or {}).get('task_id') == 'find-tie')
-        assert harness.detector._query.revision == own.revision and harness.detector._reserved is None
+        assert harness.detector._query.revision == own.revision
         # The next holder's label replaces nothing but the client's own query, which its release restores.
         hold({**search, 'task_id': 'find-cup', 'query': ['cup']})
         wait(lambda: in_force()['labels'] == ['cup'])
@@ -261,6 +269,41 @@ def test_a_search_reservation_asks_for_its_label_and_its_release_restores_the_qu
         harness.close()
 
 
+def test_releasing_a_lease_under_search_preserves_the_search_and_full_commissioning_query(monkeypatch, tmp_path):
+    harness = Harness(monkeypatch, tmp_path, open_recognizer(lambda *_: []), closed_recognizer(lambda *_: []))
+    request = SetPerceptionQuery.Request
+    resources = harness.peer.create_publisher(String, '/robot/resources',
+                                              QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+    def hold(holder):
+        resources.publish(String(data=json.dumps({'resources': {'perception_query': holder}})))
+
+    def in_force():
+        return harness.profiles[-1]['recognizers'][0]['query']
+
+    try:
+        baseline = make_query(['bicycle', 'wheel'], ['', 'bicycle'])
+        configured = harness.set_query(['bicycle', 'wheel'], part_of=['', 'bicycle'])
+        assert configured.success and configured.revision == baseline.revision
+        deadline = time.time() + 30
+        leased = harness.set_query(['cup'], operation=request.ACQUIRE, lease_id='goal-one',
+                                   deadline_unix_sec=deadline)
+        assert leased.success and leased.lease_id == 'goal-one'
+        hold({'task_id': 'search', 'query': ['cup']})
+        wait(lambda: harness.detector._query_holder is not None)
+        released = harness.set_query([], operation=request.RELEASE, lease_id='goal-one')
+        assert released.success and released.revision == leased.revision
+        assert harness.detector._query.labels == ('cup',)
+        hold(None)
+        wait(lambda: in_force() == baseline.document())
+        late = harness.set_query(['cup'], operation=request.ACQUIRE, lease_id='goal-one',
+                                 deadline_unix_sec=deadline)
+        assert not late.success and 'released' in late.detail
+        assert in_force() == baseline.document()
+    finally:
+        harness.close()
+
+
 def test_closed_primary_rejects_queries(monkeypatch, tmp_path):
     from lekiwi_rmf import object_detector
 
@@ -269,7 +312,7 @@ def test_closed_primary_rejects_queries(monkeypatch, tmp_path):
     rclpy.init(context=context)
     node = object_detector.ObjectDetector(context=context)
     try:
-        response = node._set_query(SetPerceptionQuery.Request(labels=['spoon']), SetPerceptionQuery.Response())
+        response = node._set_query(SetPerceptionQuery.Request(operation=SetPerceptionQuery.Request.SET, labels=['spoon']), SetPerceptionQuery.Response())
         assert not response.success and 'closed vocabulary' in response.detail and response.revision == ''
         # Nor can a search's reservation ask it for a label.
         node._resources_message(String(data=json.dumps({'schema': 1, 'resources': {'perception_query': {

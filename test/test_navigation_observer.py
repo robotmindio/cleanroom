@@ -20,6 +20,12 @@ def test_children_block_until_terminal_or_original_publisher_disappears():
     observer._status('/follow_path', GoalStatusArray(status_list=[GoalStatus(status=GoalStatus.STATUS_EXECUTING)]))
     node.get_publishers_info_by_topic.return_value = []
     assert not observer.busy()
+    assert observer.busy(include_replaced=True)
+    observer._status('/follow_path', GoalStatusArray())
+    assert observer.busy(include_replaced=True)
+    node.get_publishers_info_by_topic.return_value = [publisher]
+    observer._status('/follow_path', GoalStatusArray(status_list=[GoalStatus(status=GoalStatus.STATUS_ABORTED)]))
+    assert not observer.busy(include_replaced=True)
 
 
 def test_ambiguous_servers_cannot_prove_a_generation_change():

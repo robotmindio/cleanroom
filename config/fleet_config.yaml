@@ -36,9 +36,8 @@ rmf_fleet:
     lekiwi_1:
       charger: charger
       navigation_stack: 2
-      # Visual SLAM needs a first camera/odometry update before it can publish
-      # map -> base_footprint. Do not discard an otherwise healthy robot while
-      # that initial map is coming online.
+      # AMCL needs its approved map, initial pose and sensor updates before it
+      # can publish map -> base_footprint and the adapter can resolve the robot.
       init_timeout_sec: 120
       initial_map: L1
       map_frame: map

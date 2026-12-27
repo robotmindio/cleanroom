@@ -121,7 +121,7 @@ def test_negative_evidence_respects_model_motion_bearing_and_age():
     assert np.any(np.abs(bearings) < 0.05)  # The chair's bearing still proves no cup there.
     assert (coverage.sighting > coverage.negative).any()
     assert coverage.counts == {'captures': 3, 'negative_captures': 1, 'other_model': 1, 'other_profile': 0, 'other_query': 0,
-                               'moving': 1, 'occluded_cells': 0, 'no_geometry': 0}
+                               'other_camera': 0, 'moving': 1, 'occluded_cells': 0, 'no_geometry': 0}
     assert not coverage.covered(100 + PROFILE.max_age_sec + 1).any()
     # A later look without the cup refutes the earlier sighting there.
     coverage.add(capture(stamp=200.0), grid, geometry=FREE_SPACE)
@@ -157,11 +157,12 @@ def test_detection_bearings_and_map_positions_from_observation_records():
     record = {'detections': [
         {'label': ' Cup ', 'score': 0.8, 'bbox': [320, 0, 40, 10]},
         {'label': 'cup', 'score': 0.7, 'bbox': [0, 0, 10, 10],
-         'position': {'map': {'frame_id': 'map', 'map_id': 'x' * 64, 'xyz': [1, 2, 0.1], 'uncertainty_m': 0.1}}}]}
-    first, second = detections_from_record(record, CAMERA, 'x' * 64)
+         'position': {'map': {'frame_id': 'map', 'map_id': 'x' * 64, 'epoch': 'b' * 32, 'xyz': [1, 2, 0.1], 'uncertainty_m': 0.1}}}]}
+    first, second = detections_from_record(record, CAMERA, 'x' * 64, 'b' * 32)
     assert first.label == 'cup' and first.left == pytest.approx(0) and first.right < 0
     assert second.map_xyz == (1.0, 2.0, 0.1)
-    assert detections_from_record(record, CAMERA, 'y' * 64)[1].map_xyz is None
+    assert detections_from_record(record, CAMERA, 'y' * 64, 'b' * 32)[1].map_xyz is None
+    assert detections_from_record(record, CAMERA, 'x' * 64, 'c' * 32)[1].map_xyz is None
 
 
 def mount():
@@ -274,6 +275,7 @@ def test_termination_found_coverage_and_incapable_with_honest_report():
     ({'captures': 4, 'other_model': 4}, 'unable_model'),
     ({'captures': 4, 'other_profile': 3, 'other_model': 1}, 'other_profile'),
     ({'captures': 2, 'other_query': 2}, 'other_query'),
+    ({'captures': 2, 'other_camera': 2}, 'other_camera'),
     ({'captures': 5, 'other_model': 2, 'no_geometry': 3}, 'missing_3d_geometry'),
     ({'captures': 5, 'no_geometry': 2}, 'no_new_cells'),
     ({'captures': 2}, 'no_new_cells'),
@@ -348,6 +350,28 @@ def test_fallback_frames_never_cover_labels_only_the_primary_can_report():
     fallback_only.integrate(capture(model='p' * 64), grid, geometry=FREE_SPACE)
     assert fallback_only.fraction(searchable, 100) == 0.0
     assert not search('unicorn').supported
+
+
+def test_search_only_uses_the_requested_camera_and_recognizer_for_find_and_coverage():
+    baseline, grid, origin = session()
+    primary, = baseline.perception['recognizers']
+    perception = baseline.perception | {'recognizers': [
+        primary, primary | {'role': 'fallback', 'model_sha256': 'f' * 64}]}
+    search = SearchSession('cup', perception, PROFILE, (grid, RESOLUTION, origin),
+                           started=50.0, target=0.5, region=((0.0, 0.0), 1.5),
+                           camera_id='front', recognizers={('m' * 64, PROFILE_REVISION)})
+    cup = Detection('cup', 0.9, 0.1, -0.1)
+    valid = capture(detections=[cup])
+    assert not search.integrate(replace(valid, camera_id='wrist'), grid, geometry=FREE_SPACE)
+    assert not search.integrate(replace(valid, profile_revision='d' * 64), grid, geometry=FREE_SPACE)
+    assert not search.integrate(replace(valid, model_sha256='f' * 64), grid, geometry=FREE_SPACE)
+    assert not search.coverage.covered(100).any() and not search.evidence_ids()
+    report = search.report(None, grid, 100, {})['negative_evidence']
+    assert report['ignored_other_camera'] == report['ignored_other_profile'] == report['ignored_unable_model'] == 1
+
+    assert search.integrate(valid, grid, geometry=FREE_SPACE)
+    assert search.evidence_ids() == [valid.observation_id]
+    assert search.coverage.covered(100).any()
 
 
 def test_reprojection_moves_coverage_with_the_corrected_map():

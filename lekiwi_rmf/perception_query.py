@@ -13,22 +13,31 @@ import unicodedata
 
 MAX_LABELS = 16
 MAX_LABEL_CHARS = 48
+MAX_INPUT_LABEL_CHARS = 4 * MAX_LABEL_CHARS
+LABEL_SEPARATORS = " -'"
+PROMPT_SEPARATOR = '. '
+PROMPT_SUFFIX = '.'
 # Grounding DINO truncates its text at 256 tokens; a BERT word piece spans at least one character,
 # so a prompt of at most 254 characters plus [CLS]/[SEP] can never be truncated.
 MAX_PROMPT_CHARS = 254
+
+
+def label_key(text):
+    """Canonical comparison spelling for labels from either vocabulary."""
+    return ' '.join(unicodedata.normalize('NFKC', str(text)).lower().split())
 
 
 def normalize_label(text):
     """Case- and whitespace-insensitive spelling, matching the search and Fiber label comparison."""
     if not isinstance(text, str):
         raise ValueError('query labels must be strings')
-    if len(text) > 4 * MAX_LABEL_CHARS:
+    if len(text) > MAX_INPUT_LABEL_CHARS:
         raise ValueError(f'query labels need 1..{MAX_LABEL_CHARS} characters')
-    label = ' '.join(unicodedata.normalize('NFKC', text).lower().split())
+    label = label_key(text)
     if not 1 <= len(label) <= MAX_LABEL_CHARS:
         raise ValueError(f'query labels need 1..{MAX_LABEL_CHARS} characters')
     # '.' separates Grounding DINO phrases; other punctuation and controls would change the tokenization.
-    if any(not (char.isalnum() or char in " -'") for char in label):
+    if any(not (char.isalnum() or char in LABEL_SEPARATORS) for char in label):
         raise ValueError('query labels may contain only letters, digits, spaces, hyphens and apostrophes')
     return label
 
@@ -54,7 +63,7 @@ class Query:
 
     @property
     def prompt(self):
-        return '. '.join(self.phrases) + '.'
+        return PROMPT_SEPARATOR.join(self.phrases) + PROMPT_SUFFIX
 
     @property
     def reportable(self):
@@ -84,6 +93,23 @@ class Query:
 
 def _hex(value):
     return isinstance(value, str) and len(value) == 64 and all(char in '0123456789abcdef' for char in value)
+
+
+def capture_quality_usable(record):
+    """Only captures with an explicit, clean input-quality assessment are decision evidence."""
+    assessment = record.get('input_quality')
+    return isinstance(assessment, dict) and assessment.get('flags') == []
+
+
+def recognizer_pairs(value):
+    """Validate exact model and proposal revisions at a request boundary."""
+    if (not isinstance(value, list) or not 1 <= len(value) <= 17
+            or any(not isinstance(pair, list) or len(pair) != 2 or not all(map(_hex, pair)) for pair in value)):
+        raise ValueError('recognizers must contain 1..17 model and proposal revision pairs')
+    pairs = {tuple(pair) for pair in value}
+    if len(pairs) != len(value):
+        raise ValueError('recognizer pairs must be distinct')
+    return pairs
 
 
 def make_query(labels, part_of=None, concepts=()):
@@ -133,43 +159,44 @@ def make_query(labels, part_of=None, concepts=()):
 
 def recorded_query(document):
     """A query as a frame carried it; anything not already canonical was not produced by this detector."""
-    if isinstance(document, (list, tuple)):
-        document = {'labels': list(document)}
-    if not isinstance(document, dict) or set(document) - {'revision', 'labels', 'prompt', 'parts', 'concepts'}:
-        raise ValueError('frame query is malformed')
-    labels = document.get('labels')
-    parts = {item.get('label'): item.get('whole') for item in document.get('parts', []) if isinstance(item, dict)}
-    concepts = [ConceptRef(item['name'], item['revision'], tuple(item['prompts']))
-                for item in document.get('concepts', []) if isinstance(item, dict)
-                and set(item) == {'name', 'revision', 'prompts'} and isinstance(item['prompts'], list)]
-    if len(concepts) != len(document.get('concepts', [])) or len(parts) != len(document.get('parts', [])):
-        raise ValueError('frame query is malformed')
-    if not isinstance(labels, list):
-        raise ValueError('frame query labels are not canonical')
-    query = make_query(labels, [parts.get(label, '') for label in labels] if parts else None, concepts)
-    if list(query.labels) != labels or dict(query.parts) != parts:
-        raise ValueError('frame query labels are not canonical')
-    for key in ('revision', 'prompt'):
-        if key in document and document[key] != getattr(query, key):
-            raise ValueError(f'frame query {key} does not match its labels')
+    if not isinstance(document, dict) or not {'labels', 'revision', 'prompt'} <= document.keys():
+        raise ValueError('frame query must include its canonical labels, prompt and revision')
+    labels, parts, concepts = document['labels'], document.get('parts', []), document.get('concepts', [])
+    if (not isinstance(labels, list) or not isinstance(parts, list) or not isinstance(concepts, list)
+            or any(not isinstance(item, dict) or set(item) != {'label', 'whole'} for item in parts)
+            or any(not isinstance(item, dict) or set(item) != {'name', 'revision', 'prompts'}
+                   or not isinstance(item['prompts'], list) for item in concepts)):
+        raise ValueError('frame query fields are malformed')
+    try:
+        whole = {item['label']: item['whole'] for item in parts}
+        refs = [ConceptRef(item['name'], item['revision'], tuple(item['prompts'])) for item in concepts]
+        query = make_query(labels, [whole.get(label, '') for label in labels] if parts else None, refs)
+    except TypeError as error:
+        raise ValueError('frame query fields are malformed') from error
+    if query.document() != document:
+        raise ValueError('frame query does not match its canonical document')
     return query
 
 
-def observation_query_labels(record):
-    """Return the labels this capture can answer, or None for the model's closed catalogue."""
+def observation_query(record):
+    """Recover the exact query from an explicitly marked observation."""
     vocabulary = record.get('vocabulary')
     if vocabulary == 'closed' and 'query' not in record:
         return None
     query = record.get('query')
-    if (vocabulary != 'open' or not isinstance(query, dict)
-            or any(not isinstance(query.get(key, []), list) for key in ('parts', 'concepts'))):
+    if vocabulary != 'open':
         raise ValueError('invalid observation vocabulary or query')
-    try:
-        return recorded_query(query).reportable
-    except (TypeError, KeyError) as error:
-        raise ValueError('invalid observation query') from error
+    return recorded_query(query)
+
+
+def observation_query_labels(record):
+    """Return the labels this capture can answer, or None for the model's closed catalogue."""
+    query = observation_query(record)
+    return query.reportable if query is not None else None
 
 
 def limits():
     return {'max_labels': MAX_LABELS, 'max_label_chars': MAX_LABEL_CHARS, 'max_prompt_chars': MAX_PROMPT_CHARS,
-            'max_concepts': 4, 'max_concept_prompts': 4}
+            'max_concepts': 4, 'max_concept_prompts': 4,
+            'max_input_label_chars': MAX_INPUT_LABEL_CHARS, 'label_normalization': 'nfkc_lower_words',
+            'label_separators': LABEL_SEPARATORS, 'prompt_separator': PROMPT_SEPARATOR, 'prompt_suffix': PROMPT_SUFFIX}

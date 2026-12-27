@@ -35,6 +35,7 @@ jobs:
             python3-opencv \
             python3-pip \
             python3-pytest \
+            python3-pytest-cov \
             python3-yaml \
             python3-zmq \
             shellcheck \
@@ -95,7 +96,8 @@ jobs:
           # CTest freezes build-time package/library paths, so this package is
           # configured on top of the patched overlay restored or built above.
           . install/setup.sh
-          colcon build --packages-select lekiwi_rmf --symlink-install --event-handlers console_cohesion+
+          colcon build --packages-select lekiwi_rmf --symlink-install --event-handlers console_cohesion+ \
+            --cmake-args -DAMENT_CMAKE_PYTEST_WITH_COVERAGE=ON
           . install/setup.sh
           # Isolated DDS domains let the tests run in parallel.
           colcon test --packages-select lekiwi_rmf --event-handlers console_cohesion+ \
@@ -143,29 +145,21 @@ jobs:
           find scripts -type f \( -name '*.sh' -o -name '*.bash' \) -print0 |
             xargs -0 -r shellcheck
       - name: Python coverage report
-        env:
-          # Cyclone DDS derives UDP ports from the domain ID, so it must stay
-          # at or below 232. 221 is outside the isolated CTest domains (1-100).
-          ROS_DOMAIN_ID: 221
         run: |
-          . /opt/ros/jazzy/setup.sh
-          . install/setup.sh
           set -euo pipefail
-          mapfile -t unit_tests < <(
-            find test -maxdepth 1 -type f -name 'test_*.py' ! -name '*_launch.py' -print | sort
-          )
-          # One process per file, as CTest runs them: executors, nodes and
-          # threads a file leaves behind cannot slow the timing of later files.
-          failed=()
-          for test_file in "${unit_tests[@]}"; do
-            PYTHONPATH="$GITHUB_WORKSPACE${PYTHONPATH:+:$PYTHONPATH}" \
-              python3 -m coverage run --parallel-mode --source=lekiwi_rmf -m pytest -q "$test_file" ||
-              failed+=("$test_file")
-          done
-          python3 -m coverage combine
-          if (( ${#failed[@]} )); then
-            printf 'failed under coverage: %s\n' "${failed[@]}" >&2
-            exit 1
-          fi
-          # The measured total was 52.9%; raise the floor as tests are added.
-          python3 -m coverage report --fail-under=52
+          coverage_root="$GITHUB_WORKSPACE/build/lekiwi_rmf/pytest_cov"
+          while IFS= read -r -d '' data; do
+            cp "$data" "$coverage_root/.coverage.$(basename "$(dirname "$data")")"
+          done < <(find "$coverage_root" -mindepth 2 -name .coverage -print0)
+          python3 -m coverage combine "$coverage_root"
+          python3 -m coverage report --include="$GITHUB_WORKSPACE/lekiwi_rmf/*.py"
+          python3 -m coverage json --include="$GITHUB_WORKSPACE/lekiwi_rmf/*.py" -o /tmp/lekiwi-coverage.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          totals = json.loads(Path('/tmp/lekiwi-coverage.json').read_text())['totals']
+          percent = 100 * totals['covered_lines'] / totals['num_statements']
+          if percent < 52:
+              raise SystemExit(f'Python line coverage {percent:.2f}% is below 52%')
+          PY

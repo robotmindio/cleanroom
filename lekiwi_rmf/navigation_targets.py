@@ -112,8 +112,10 @@ def object_standoff_target(answer, identifier, standoff, sigma_ratio, now, max_a
             raise refused('precondition_failed', 'the object has no qualified metric position',
                           'run_search', retryable=True, method=entry['method'])
         seen = metric['stamp_unix_sec']
-        if not valid_id(metric['id']) or type(seen) not in (int, float) or not math.isfinite(seen):
-            raise TypeError('the metric observation must have an ID and finite capture time')
+        if (not all(valid_id(metric[name]) for name in ('id', 'model_sha256', 'profile_revision'))
+                or not isinstance(metric['camera_id'], str) or not metric['camera_id']
+                or type(seen) not in (int, float) or not math.isfinite(seen)):
+            raise TypeError('the metric observation must identify its capture, camera, model and proposal revision')
         if not -0.3 <= now - seen <= max_age:
             raise refused('precondition_failed', 'the metric object observation is outside the evidence window',
                           'run_search', retryable=True)
@@ -131,7 +133,7 @@ def object_standoff_target(answer, identifier, standoff, sigma_ratio, now, max_a
                           'change_standoff' if wider else 'run_search', retryable=not wider,
                           field='target.object.standoff_m' if wider else 'target.object',
                           sigma_m=sigma, max_sigma_m=limit)
-        resolved = {name: entry[name] for name in ('object_id', 'label', 'state', 'method', 'sigma_m', 'qualified',
+        resolved = {name: entry[name] for name in ('object_id', 'label', 'state', 'method', 'sigma_m', 'qualified', 'site_ref',
                                                    'last_seen_unix_sec', 'map_ref', 'revision', 'metric_observation')}
         resolved['verification'] = answer['verification']
     except (KeyError, TypeError) as error:

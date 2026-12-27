@@ -1,10 +1,14 @@
 """Telemetry envelope and request routing, without a broker or a live robot."""
 
 import json
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from lekiwi_rmf.telemetry_bridge import SCHEMA, TASK_API, envelope, _json_text
+from lekiwi_rmf.task_journal import TASK_API, TASK_API_SCHEMA
+from lekiwi_rmf.telemetry_bridge import SCHEMA, TelemetryBridge, envelope, _json_text
 
 
 def test_envelope_carries_the_contract_fields_and_provenance():
@@ -31,9 +35,31 @@ def test_missing_battery_is_explicitly_unavailable_not_a_number():
 def test_request_routing_covers_the_negotiated_api_only():
     assert TASK_API == {
         name: f'/robot/tasks/v2/{name}'
-        for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate')
+        for name in ('validate', 'submit', 'status', 'events', 'cancel', 'transfer', 'compensate', 'verify_place')
     }
     assert 'motion' not in TASK_API
+
+
+def test_timed_out_submit_drops_the_pending_transport_without_claiming_an_outcome(monkeypatch):
+    monkeypatch.setattr('lekiwi_rmf.telemetry_bridge.time.monotonic', lambda: 20.0)
+    service = Mock()
+    bridge = SimpleNamespace(_prefix='robot', _service_clients={'submit': service}, _reply=Mock(),
+                             _pending={}, _pending_lock=threading.Lock())
+    bridge._answered = lambda future: TelemetryBridge._answered(bridge, future)
+    message = SimpleNamespace(topic='robot/command/task/submit', payload=b'{"id":"req","request":{"task_id":"t1"}}')
+    TelemetryBridge._on_message(bridge, None, None, message)
+    request, = service.call_async.call_args.args
+    assert request.schema == TASK_API_SCHEMA and json.loads(request.request_json) == {'task_id': 't1'}
+    future = service.call_async.return_value
+    assert future in bridge._pending
+    monkeypatch.setattr('lekiwi_rmf.telemetry_bridge.time.monotonic', lambda: 31.0)
+    TelemetryBridge._expire_requests(bridge)
+    assert not bridge._pending
+    service.remove_pending_request.assert_called_once_with(future)
+    future.cancel.assert_called_once_with()
+    TelemetryBridge._answered(bridge, future)
+    bridge._reply.assert_called_once_with('submit', 'req', {'ok': False, 'error': 'unavailable',
+        'detail': 'TaskApi reply timed out; request outcome unconfirmed'})
 
 
 def test_json_text_keeps_text_that_is_not_json():
@@ -64,8 +90,6 @@ def test_bridge_publishes_scalar_views_and_a_planar_z(monkeypatch):
     from rclpy.parameter import Parameter
     from std_msgs.msg import Bool, String
 
-    from lekiwi_rmf.telemetry_bridge import TelemetryBridge
-
     monkeypatch.setattr(TelemetryBridge, '_connect', lambda self: None)
 
     class Capture:
@@ -86,6 +110,7 @@ def test_bridge_publishes_scalar_views_and_a_planar_z(monkeypatch):
         node._on_supervisor(String(data='armed'))
         node._on_resources(String(data=json.dumps({'base_authority': 'gateway', 'base_owner': 'gateway'})))
         node._on_task(String(data=json.dumps({'id': 't1', 'state': 'running', 'capability': 'navigate'})))
+        node._on_task(String(data=json.dumps({'id': 't1', 'state': 'unknown', 'capability': 'navigate'})))
         node._publish_state()
         node._on_base(Bool(data=True))
         node._publish_state()
@@ -94,7 +119,7 @@ def test_bridge_publishes_scalar_views_and_a_planar_z(monkeypatch):
 
         assert by_topic['robot/state/safety/state']['value'] == 'armed'
         assert by_topic['robot/state/owner/base_owner']['value'] == 'gateway'
-        assert by_topic['robot/state/task/state']['value'] == 'running'
+        assert by_topic['robot/state/task/state']['value'] == 'unknown'
         assert by_topic['robot/state/pose/z']['value'] == 0.0
         # Still a dict for the TaskApi transport, and provenance is not "real" in sim.
         assert by_topic['robot/state/safety']['value']['base_motion_permitted'] is True

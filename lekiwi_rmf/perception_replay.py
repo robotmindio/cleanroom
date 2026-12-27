@@ -15,7 +15,7 @@ from std_msgs.msg import Header
 from lekiwi_rmf.object_detector import detect
 from lekiwi_rmf.object_observations import artifact_pixels, inference_id
 from lekiwi_rmf.perception_profiles import recorded_profile
-from lekiwi_rmf.perception_query import recorded_query
+from lekiwi_rmf.perception_query import observation_query
 
 SCORE_TOLERANCE, BOX_TOLERANCE = 1e-4, 1e-2
 
@@ -46,7 +46,7 @@ def replay(record, artifact, recognizer, *, profile=None, query=None):
         raise ValueError('artifact is not the byte-exact evidence of that observation')
     original_profile = recorded_profile(record['profile'], recognizer.backend) if record.get('model_sha256') == recognizer.sha256 else None
     profile = profile or original_profile or recognizer.default_profile
-    original_query = recorded_query(record['query']) if record.get('vocabulary') == 'open' else None
+    original_query = observation_query(record)
     if recognizer.open_vocabulary:
         query = query or original_query or recognizer.default_query
     elif query is not None:

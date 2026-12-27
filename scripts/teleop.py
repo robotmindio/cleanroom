@@ -20,15 +20,15 @@ zeroes it on exit.
 There is nothing here that ros-jazzy-teleop-twist-keyboard would not do; it is only that
 apt needs a password and this does not.
 """
-import os
 import sys
-import select
 import termios
 import tty
 
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
+
+from lekiwi_rmf.operator_io import read_key
 
 # x, y, yaw per key, scaled by the current speed setting. Arrows arrive as escape
 # sequences; the terminal sends these three bytes for them in normal cursor mode.
@@ -45,20 +45,6 @@ SLOWER, FASTER = "9", "0"
 # The base is geared for walking pace; these are gentle enough for an indoor first drive.
 LINEAR = 0.15  # m/s
 ANGULAR = 0.8  # rad/s
-
-
-def read_key(timeout):
-    """One keypress, or None if nothing arrives within timeout seconds.
-
-    Reads the file descriptor rather than sys.stdin, because Python's buffer would
-    swallow the tail of an arrow key's escape sequence where select cannot see it.
-    """
-    if not select.select([sys.stdin], [], [], timeout)[0]:
-        return None
-    key = os.read(sys.stdin.fileno(), 3).decode(errors="ignore")
-    if key.startswith("\x1bO"):  # some terminals put the cursor keys in application mode
-        key = "\x1b[" + key[2:]
-    return key
 
 
 def main():

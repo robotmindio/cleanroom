@@ -8,6 +8,7 @@ setpoints, and evaluates tolerances against physics-produced joint states.
 from __future__ import annotations
 
 import math
+import sqlite3
 import threading
 import time
 
@@ -23,6 +24,8 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
+from lekiwi_rmf.arm_start_guard import ArmStartGuard
+from lekiwi_rmf.execution_stop import CONTROLLER_ACTION, ExecutionStops
 from lekiwi_rmf.arm_trajectory import (
     ARM_JOINTS,
     duration_seconds,
@@ -85,13 +88,15 @@ class SimArmController(Node):
         self.create_subscription(
             Bool, "/safety/arm_motion_permitted", self._permission, latched
         )
+        self._start_guard = ArmStartGuard(self)
+        self._stops = ExecutionStops(self, CONTROLLER_ACTION, ReentrantCallbackGroup())
         self._action = ActionServer(
             self,
             FollowJointTrajectory,
-            "/arm_controller/follow_joint_trajectory",
+            CONTROLLER_ACTION,
             goal_callback=self._goal,
             cancel_callback=self._cancel,
-            execute_callback=self._execute,
+            execute_callback=self._execute_recorded,
             callback_group=ReentrantCallbackGroup(),
         )
 
@@ -210,6 +215,19 @@ class SimArmController(Node):
         ]
         return feedback
 
+    def _execute_recorded(self, goal):
+        try:
+            self._start_guard.begin(goal)
+        except (IndexError, ValueError, sqlite3.Error) as error:
+            with self._reservation:
+                self._goal_reserved = False
+            goal.abort()
+            return self._result(FollowJointTrajectory.Result.INVALID_GOAL, str(error))
+        result = self._execute(goal)
+        self._start_guard.finish(goal)
+        self._stops.record_terminal(goal, result, arm_stopped=True)
+        return result
+
     def _execute(self, goal_handle):
         names = tuple(goal_handle.request.trajectory.joint_names)
         with self._reservation:
@@ -230,6 +248,7 @@ class SimArmController(Node):
                     "safety supervisor denies simulated arm motion",
                 )
             try:
+                deadline = self._start_guard.deadline(goal_handle.request.trajectory)
                 points = prepare_trajectory(names, trajectory_rows(goal_handle.request.trajectory), start)
                 path_tolerances = position_tolerances(
                     names, goal_handle.request.path_tolerance, {}
@@ -270,6 +289,13 @@ class SimArmController(Node):
                         FollowJointTrajectory.Result.INVALID_GOAL,
                         "trajectory canceled or safety permission withdrawn before dispatch",
                     )
+            try:
+                if self._start_guard.authorize_start(goal_handle) != deadline:
+                    raise ValueError("arm authorization changed before start")
+            except (IndexError, ValueError, sqlite3.Error) as error:
+                self._hold(names)
+                goal_handle.abort()
+                return self._result(FollowJointTrajectory.Result.INVALID_GOAL, str(error))
             execution_start_ns = self.get_clock().now().nanoseconds
             final_time = points[-1].time
             if goal_time <= 0.0:
@@ -332,6 +358,7 @@ class SimArmController(Node):
 
     def destroy_node(self):
         self._action.destroy()
+        self._start_guard.close()
         return super().destroy_node()
 
 

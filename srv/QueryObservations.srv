@@ -1,6 +1,8 @@
-# Bounded query: after_sequence+limit, or observation_ids+limit.
+# Bounded query: cursor, exact IDs, or latest observations for the requested camera.
 string request_json
 ---
 bool success
+# Stable failure code. An epoch mismatch returns epoch_changed.
+string error
 string detail
 string response_json

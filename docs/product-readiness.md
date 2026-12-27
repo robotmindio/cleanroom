@@ -657,3 +657,19 @@ Fiber policy update or deployment was performed. Shared-memory recall was
 unavailable because its refresh credential was missing; repository sources were
 used instead. Branch validation results and the review link are recorded in the
 delivery message; local tests do not close the physical or hosted-CI gates above.
+
+
+## Site acceptance for measured capabilities
+
+The installed launch checks observation freshness for each camera listed under
+`required_cameras` in `config/object_perception_deployment.yaml`. The list
+contains the cameras qualified for the installed profile. Fiber Plan can
+verify a surveyed navigation destination, report mapped area from Explore, and
+verify a calibrated object sighting in an approved named place. These paths
+need the corresponding approved site map and measured camera binding.
+
+Grasp, carry and place require a registered artifact, measured workspace and
+physical evaluation with retained before and after evidence. Battery telemetry
+reports unavailable when a configured physical source is absent, invalid or
+stale. The tracked RMF fleet leaves battery-based scheduling and charging
+disabled until the site qualifies its power source and charger.

@@ -125,7 +125,8 @@ class FakeRunner(Node):
             self.controller.poses['block'] = [x, y, .1, yaw]
         handle.succeed()
         # The runner always claims it finished; only ground truth says whether the block moved.
-        return RunSkill.Result(outcome='finished', result_json=json.dumps({'artifact_sha256': self.weights}))
+        return RunSkill.Result(outcome='finished', result_json=json.dumps(
+            {'artifact_sha256': self.weights, 'arm_stopped': True, 'base_stopped': True}))
 
 
 @pytest.fixture

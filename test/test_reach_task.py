@@ -4,8 +4,11 @@ import json
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
+from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from control_msgs.action import FollowJointTrajectory
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import MoveItErrorCodes
 import pytest
@@ -18,10 +21,12 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 from sensor_msgs.msg import JointState
 from std_srvs.srv import Trigger
-from trajectory_msgs.msg import JointTrajectoryPoint
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 import yaml
 
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS, JOINT_LIMITS
+from lekiwi_rmf.arm_start_guard import ArmStartGuard
+from lekiwi_rmf.execution_stop import CONTROLLER_ACTION
 from lekiwi_rmf.motion_constraints import PLANNING_FRAME, TOOL_LINK
 from lekiwi_rmf.srv import TaskApi
 from lekiwi_rmf.skills import Skill
@@ -59,7 +64,7 @@ def wait(predicate, timeout=10):
 ])
 def test_invalid_reach_targets_are_refused(parameters):
     with pytest.raises(ValueError):
-        task_goal('reach', json.dumps(parameters))
+        task_goal('reach', parameters)
 
 
 @pytest.mark.parametrize('parameters', [
@@ -69,13 +74,13 @@ def test_invalid_reach_targets_are_refused(parameters):
 ])
 def test_invalid_gripper_targets_are_refused(parameters):
     with pytest.raises(ValueError):
-        task_goal('gripper', json.dumps(parameters))
+        task_goal('gripper', parameters)
 
 
 @pytest.mark.parametrize('name', ['home', 'travel_stow', 'supported_rest'])
 def test_a_named_reach_is_the_srdf_arm_state(name):
-    goal, canonical = task_goal('reach', json.dumps({'named': name}))
-    assert json.loads(canonical) == {'named': name} and goal.request.group_name == 'arm'
+    goal = task_goal('reach', {'named': name})
+    assert goal.request.group_name == 'arm'
     constraints = goal.request.goal_constraints[0].joint_constraints
     assert {item.joint_name: item.position for item in constraints} == srdf_state('arm', name)
     assert set(srdf_state('arm', name)) == set(REACH_JOINTS)
@@ -86,8 +91,8 @@ def test_a_named_reach_is_the_srdf_arm_state(name):
     ({'state': 'closed'}, srdf_state('gripper', 'closed')['arm_gripper']),
     ({'state': 'travel_stow'}, srdf_state('gripper', 'travel_stow')['arm_gripper']), ({'position_rad': 0.4}, 0.4)])
 def test_a_gripper_goal_moves_only_the_claw_through_the_same_moveit_request(parameters, position):
-    goal, _ = task_goal('gripper', json.dumps(parameters))
-    reach, _ = task_goal('reach', json.dumps({'joints': TARGET}))
+    goal = task_goal('gripper', parameters)
+    reach = task_goal('reach', {'joints': TARGET})
     assert goal.request.group_name == 'gripper' and not goal.planning_options.plan_only
     constraint, = goal.request.goal_constraints[0].joint_constraints
     assert (constraint.joint_name, constraint.position) == ('arm_gripper', position)
@@ -97,8 +102,7 @@ def test_a_gripper_goal_moves_only_the_claw_through_the_same_moveit_request(para
 
 
 def test_reach_goal_asks_moveit_to_plan_and_execute_to_the_joint_target():
-    goal, canonical = task_goal('reach', json.dumps({'joints': TARGET}))
-    assert json.loads(canonical)['joints'] == TARGET
+    goal = task_goal('reach', {'joints': TARGET})
     request = goal.request
     assert request.group_name == 'arm' and request.start_state.is_diff and not goal.planning_options.plan_only
     constraints = request.goal_constraints[0].joint_constraints
@@ -117,8 +121,11 @@ def test_reach_result_keeps_only_moveits_outcome_and_final_joints():
 
 
 class FakeMoveGroup(Node):
-    def __init__(self, context):
+    def __init__(self, context, arm_store):
         super().__init__('fake_move_group', context=context)
+        self.arm = ArmStartGuard(self, path=arm_store)
+        self.jogging = threading.Event()
+        self.jog_requests = []
         self.code = MoveItErrorCodes.SUCCESS
         self.hold = False
         self.fill = True  # whether the result carries an executed trajectory
@@ -127,35 +134,60 @@ class FakeMoveGroup(Node):
                                    goal_callback=lambda _: GoalResponse.ACCEPT,
                                    cancel_callback=lambda _: CancelResponse.ACCEPT,
                                    callback_group=ReentrantCallbackGroup())
+        self.controller = ActionServer(self, FollowJointTrajectory, CONTROLLER_ACTION, self.jog,
+                                       callback_group=ReentrantCallbackGroup())
 
     def destroy_node(self):
         self.server.destroy()
+        self.controller.destroy()
+        self.arm.close()
         return super().destroy_node()
 
     def execute(self, goal):
         self.goals.append(goal.request)
         result = MoveGroup.Result()
         result.error_code.val = self.code
+        constraints = goal.request.request.goal_constraints[0].joint_constraints
         if self.fill:
             result.executed_trajectory.joint_trajectory.joint_names = list(REACH_JOINTS)
-            point = JointTrajectoryPoint(positions=[item.position for item in
-                                                    goal.request.request.goal_constraints[0].joint_constraints])
+            point = JointTrajectoryPoint(positions=[item.position for item in constraints])
             result.executed_trajectory.joint_trajectory.points = [point]
+        child = None
+        if result.error_code.val != MoveItErrorCodes.PLANNING_FAILED:
+            child = SimpleNamespace(goal_id=SimpleNamespace(uuid=uuid4().bytes),
+                                    request=FollowJointTrajectory.Goal(trajectory=JointTrajectory(
+                                        joint_names=[item.joint_name for item in constraints],
+                                        points=[JointTrajectoryPoint(positions=[item.position for item in constraints])])))
+            self.arm.begin(child)
+            self.arm.authorize_start(child)
         while self.hold:
             goal.publish_feedback(MoveGroup.Feedback(state='MONITOR'))
             time.sleep(0.05)
+        if child is not None and result.error_code.val == MoveItErrorCodes.SUCCESS:
+            self.arm.finish(child)
         goal.succeed()
         return result
+
+    def jog(self, goal):
+        self.arm.begin(goal)
+        self.arm.authorize_start(goal)
+        self.jog_requests.append(goal.request)
+        self.jogging.set()
+        while self.hold:
+            time.sleep(0.02)
+        self.arm.finish(goal)
+        goal.succeed()
+        return FollowJointTrajectory.Result(error_code=FollowJointTrajectory.Result.SUCCESSFUL)
 
 
 @pytest.fixture
 def reach(tmp_path):
     context = Context()
     rclpy.init(context=context)
-    fake = FakeMoveGroup(context)
+    fake = FakeMoveGroup(context, tmp_path / 'arm-scopes.db')
     gateway = TaskGateway(context=context, parameter_overrides=[
         Parameter('database_path', value=str(tmp_path / 'tasks.sqlite3')), Parameter('allow_reach', value=True),
-        Parameter('allow_gripper', value=True)])
+        Parameter('allow_gripper', value=True), Parameter('allow_arm_jog', value=True)])
     solver = Node('fake_motion_solver', context=context)
     solver.create_service(TaskApi, '/robot/motion/solve', lambda _request, response: response)
     client = Node('reach_client', context=context)
@@ -181,7 +213,8 @@ def reach(tmp_path):
         return json.loads(call(capabilities, Trigger.Request()).message)
 
     wait(lambda: all(item.service_is_ready() for item in services.values())
-         and gateway._action_clients['reach'].server_is_ready())
+         and gateway._action_clients['reach'].server_is_ready()
+         and gateway._action_clients['arm_jog'].server_is_ready())
     try:
         yield fake, api, catalog
     finally:
@@ -192,7 +225,7 @@ def test_reach_and_the_motion_solver_are_advertised(reach):
     _, _, catalog = reach
     document = catalog()
     entry = next(item for item in document['capabilities'] if item['name'] == 'reach')
-    assert entry['available'] and entry['resources'] == ['arm', 'base'] and entry['units'] == {'joints': 'rad'}
+    assert entry['available'] and entry['resources'] == ['arm', 'base'] and entry['units'] == {'joints': 'rad', 'deadline_unix_sec': 's'}
     assert entry['effects']['reversibility'] == 'reversible'
     assert document['task_api']['schemas'] == [2]
     assert entry['joints'] == list(REACH_JOINTS) and entry['solver'] == '/robot/motion/solve'
@@ -201,11 +234,14 @@ def test_reach_and_the_motion_solver_are_advertised(reach):
     assert motion['operations'] == ['solve', 'verify'] and motion['execute'] == 'reach'
     assert motion['schema'] == 1
     assert (motion['planning_frame'], motion['tool_link']) == (PLANNING_FRAME, TOOL_LINK)
-    assert entry['parameters'] == ['joints', 'named'] and entry['required_parameters'] == ['joints']
+    assert entry['parameters'] == ['joints', 'deadline_unix_sec', 'named'] and entry['required_parameters'] == []
+    assert entry['schema']['alternatives'] == [
+        {'required': ['joints'], 'optional': ['deadline_unix_sec']}, {'required': ['named']}]
 
 
 @pytest.mark.parametrize('code,state', [(MoveItErrorCodes.SUCCESS, 'succeeded'),
-                                        (MoveItErrorCodes.PLANNING_FAILED, 'failed')])
+                                        (MoveItErrorCodes.PLANNING_FAILED, 'failed'),
+                                        (MoveItErrorCodes.CONTROL_FAILED, 'unknown')])
 def test_reach_terminal_state_is_moveits_error_code(reach, code, state):
     fake, api, _ = reach
     fake.code = code
@@ -215,10 +251,12 @@ def test_reach_terminal_state_is_moveits_error_code(reach, code, state):
     assert view['admitted'] and view['task']['resources'] == ['arm', 'base']
 
     def terminal():
-        return api('status', {'task_id': f'reach-{code}'})[2]['task']['state'] in ('succeeded', 'failed')
+        return api('status', {'task_id': f'reach-{code}'})[2]['task']['state'] == state
     wait(terminal)
     view = api('status', {'task_id': f'reach-{code}'})[2]['task']
     assert view['state'] == state
+    if state == 'unknown':
+        assert view['holding_resources'] and view['reason_code'] == 'arm_stop_unconfirmed'
     assert len(fake.goals) == 1
 
 
@@ -233,6 +271,32 @@ def test_a_running_reach_reports_moveits_own_state(reach):
     finally:
         fake.hold = False
     wait(lambda: api('status', {'task_id': 'reach-held'})[2]['task']['state'] == 'succeeded')
+
+
+def test_a_jog_binds_the_controller_to_its_exact_action_uuid(reach):
+    fake, api, _ = reach
+    joint = 'arm_shoulder_pan'
+    publisher = fake.create_publisher(JointState, '/joint_states', 10)
+    fake.hold = True
+    try:
+        def measured():
+            publisher.publish(JointState(name=[joint], position=[0.0]))
+            return fake.gateway._measured is not None
+
+        wait(measured)
+        ok, error, view = api('submit', {'task_id': 'jog', 'capability': 'arm_jog', 'owner': 'operator/arm-jog',
+                                         'parameters': {'joint': joint, 'position_rad': 0.04, 'duration_sec': 0.5}})
+        assert ok, (error, view)
+        wait(fake.jogging.is_set)
+        request, = fake.jog_requests
+        unrelated = SimpleNamespace(goal_id=SimpleNamespace(uuid=uuid4().bytes), request=request)
+        with pytest.raises(ValueError, match='does not own the jog reservation'):
+            fake.arm.begin(unrelated)
+    finally:
+        fake.hold = False
+    wait(lambda: api('status', {'task_id': 'jog'})[2]['task']['state'] == 'succeeded')
+    task = api('status', {'task_id': 'jog'})[2]['task']
+    assert task['result']['arm_scope_id'] and task['result']['arm_stopped'] and not task['holding_resources']
 
 
 def test_a_named_reach_runs_as_the_joints_it_names(reach):
@@ -256,7 +320,8 @@ def test_the_gripper_is_advertised_and_holds_the_arm_like_a_reach(reach):
     fake, api, catalog = reach
     entry = next(item for item in catalog()['capabilities'] if item['name'] == 'gripper')
     assert entry['available'] and entry['resources'] == ['arm', 'base'] and entry['units'] == {'position_rad': 'rad'}
-    assert entry['parameters'] == ['state', 'position_rad'] and entry['required_parameters'] == ['state']
+    assert entry['parameters'] == ['state', 'position_rad'] and entry['required_parameters'] == []
+    assert entry['schema']['alternatives'] == [{'required': ['state']}, {'required': ['position_rad']}]
     # Opening releases and closing grasps. Moving back requires a separate compensating task.
     assert entry['effects']['reversibility'] == 'compensable'
     assert entry['named_states'] == {name: srdf_state('gripper', name)['arm_gripper']
@@ -320,7 +385,7 @@ def test_the_arm_capabilities_follow_the_tracked_deployment_switch(tmp_path):
             assert not entry['available'] and not entry['schema']['preconditions'][0]['satisfied']
             with pytest.raises(Refused) as refusal:
                 parameters = {'reach': {'named': 'home'}, 'gripper': {'state': 'open'},
-                              'skill': {'skill_id': 'any'}}[name]
+                              'skill': {'skill_id': 'any', 'version': 1, 'artifact_sha256': 'a' * 64}}[name]
                 gateway._admit({'task_id': 'probe', 'capability': name, 'parameters': parameters, 'owner': 'planner'})
             assert refusal.value.code == 'capability_unavailable'
             assert refusal.value.data == {'retryable': False, 'next_condition': 'enable_capability'}

@@ -28,9 +28,10 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 import yaml
 
-from lekiwi_rmf.coverage_search import Profile, camera_from_info, normalize_label
+from lekiwi_rmf.coverage_search import Profile, camera_from_info
+from lekiwi_rmf.perception_query import label_key
 from lekiwi_rmf.object_cameras import camera_bindings, config_directory
-from lekiwi_rmf.object_map import Absence, Limits, ObjectMap, parse_query
+from lekiwi_rmf.object_map import Instrument, Limits, ObjectMap, parse_query
 from lekiwi_rmf.object_recognition import reject_parameter_changes
 from lekiwi_rmf.search_evidence import parse_profile
 from lekiwi_rmf.search_octomap import MAX_MAP_BYTES, SearchOctomap
@@ -146,9 +147,8 @@ class SpatialMemory(Node):
     # ── object map ───────────────────────────────────────────────────────────
 
     def _observe(self, value):
-        profile, topic, self._octomap_age = absence_criteria(
+        self._absence, topic, self._octomap_age = absence_criteria(
             value['objects_absence_config'] or config_directory() / 'exploration.yaml')
-        self._absence = Absence(profile, {})
         self._budget = value['objects_tick_budget_sec']
         self._bindings, self._intrinsics, self._profile_at = {}, {}, None
         self._octomaps, self._octree = deque(maxlen=OCTOMAPS), (None, None)
@@ -165,7 +165,7 @@ class SpatialMemory(Node):
             self.object_counts[reason] = self.object_counts.get(reason, 0) + amount
 
     def _on_profile(self, message):
-        """The detector's operating point: which cameras observe and which models may prove absence."""
+        """Admit the native operating point for both sightings and absence."""
         try:
             profile = parse_profile(message.data)
             bindings = camera_bindings(sorted(profile['cameras']))
@@ -173,12 +173,14 @@ class SpatialMemory(Node):
                 raise ValueError('perception cameras differ from the tracked bindings')
         except (ValueError, TypeError, KeyError, RecursionError, OSError) as error:
             self.get_logger().error(f'perception profile rejected: {error}', throttle_duration_sec=10)
-            self._absence = Absence(self._absence.profile, {})
+            self._objects.instrument = Instrument({}, {})
+            self._profile_at = None
             return
-        self._absence = Absence(self._absence.profile, {
+        self._objects.instrument = Instrument({
             item['model_sha256']: (item['profile']['revision'],
-                                   frozenset(normalize_label(label) for label in item['labels']))
-            for item in profile['recognizers']})
+                                   frozenset(label_key(label) for label in item['labels']))
+            for item in profile['recognizers']},
+            {name: (binding['optical_frame'], binding['sha256']) for name, binding in bindings.items()})
         for name, binding in bindings.items():
             if name not in self._bindings:
                 self.create_subscription(CameraInfo, binding['camera_info_topic'],
@@ -248,7 +250,7 @@ class SpatialMemory(Node):
         try:
             response = future.result()
             if not response.success:
-                if 'epoch changed' in response.detail:
+                if response.error == 'epoch_changed':
                     self._cursor = None  # A new observation store is read from its start.
                 raise ValueError(response.detail)
             result = json.loads(response.response_json)
@@ -395,7 +397,7 @@ class SpatialMemory(Node):
                 revision = (self._store.revision(value['revision']) if 'revision' in value
                             else self._store.latest())
                 if revision is None:
-                    raise ValueError('revision unknown or pruned')
+                    raise SpatialError('revision_unknown', 'revision unknown or pruned')
                 anchors, truncated = self._store.anchors(revision, after=value.get('after_anchor', ''),
                                                          limit=value.get('limit', 1000))
                 result = {**revision.to_dict(), 'anchors': anchors, 'truncated': truncated,
@@ -408,6 +410,8 @@ class SpatialMemory(Node):
                     item['map_pose'], item.get('points', []), value.get('target')))}
             response.response_json = json.dumps(result, allow_nan=False)
             response.success = True
+        except SpatialError as error:
+            response.error, response.detail = error.code, str(error)
         except (ValueError, TypeError, sqlite3.Error) as error:
             response.detail = str(error)
         return response

@@ -17,9 +17,13 @@ robot_tasks:
     allow_reach: true
     # `gripper`: an SRDF gripper state or a claw position, through the same MoveGroup path as `reach`.
     allow_gripper: true
+    # Both manual jog tools reserve the same arm and base resources as MoveIt.
+    allow_arm_jog: true
     # `navigate` to `target.object`: qualified metric geometry, with sigma_m at most this share of standoff_m.
     # The base stops standoff_m from the estimate, facing it. At 0.5 an object one sigma from its
     # estimate is still at least half the standoff away and within 30 degrees of the heading; a
     # larger share lets the robot stop on the object or beside it. Review measured position
     # error before commissioning this capability at the site.
     object_target_max_sigma_ratio: 0.5
+    # Position observations for movement have their own expiry, independent of search coverage.
+    object_target_max_age_sec: 5.0

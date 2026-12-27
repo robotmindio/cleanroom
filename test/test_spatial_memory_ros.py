@@ -27,7 +27,7 @@ from lekiwi_rmf.object_recognition import recognition_identity
 from lekiwi_rmf.spatial_memory_node import SpatialMemory, parse_request
 from lekiwi_rmf.srv import QueryObservations, QuerySpatial
 from ros_test_utils import release_graph
-from test_object_observations import capture, operating_point
+from test_object_observations import PROFILE, capture, operating_point
 from lekiwi_rmf.msg import PerceptionOperatingPoint
 
 MODEL_SHA256 = recognition_identity('yolox')[0]
@@ -274,9 +274,9 @@ def test_stored_observations_become_object_entries_and_the_robot_pose_is_answere
         # The detector's operating point names the cameras; a stored capture then becomes an entry.
         profiles.publish(String(data=json.dumps({'schema': 1, 'cameras': {'front': binding['sha256']}, 'recognizers': [
             {'role': 'primary', 'model_sha256': MODEL_SHA256, 'model_name': 'yolox', 'open_vocabulary': False,
-             'labels': ['cup'], 'profile': {'revision': 'b' * 64}}]})))
+             'labels': ['cup'], 'profile': {'revision': PROFILE.revision}}]})))
         assert call(object_query, {})[1]['objects'] == []
-        image, found = capture(count=1)
+        image, found = capture(count=1, textured=True)
         image.header.frame_id = binding['optical_frame']
         image.header.stamp = peer.get_clock().now().to_msg()
         found.header = image.header

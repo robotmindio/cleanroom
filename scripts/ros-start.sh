@@ -44,6 +44,9 @@ runtime_dir="${LEKIWI_RUNTIME_DIR:-${LEKIWI_LOGS:-$HOME/.ros/lekiwi}/runtime}"
 mkdir -p "$runtime_dir"
 chmod 700 "$runtime_dir"
 printf '%s\n' "$$" > "$runtime_dir/stack.pid"
+if [[ ${LEKIWI_SLEEP_INHIBITED:-false} == true ]]; then
+  export LEKIWI_DEPLOYMENT_CONTRACT="$runtime_dir/launch-contract.json"
+fi
 # ROS's own setup.bash reads unset variables (AMENT_TRACE_SETUP_FILES and friends),
 # so `set -u` has to stand down for the sourcing.
 set +u

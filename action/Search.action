@@ -6,6 +6,9 @@ string query
 float64 region_x
 float64 region_y
 float64 region_radius_m
+# The exact map context for a region resolved from a named place.
+string map_id
+string map_epoch
 # Zero limits select the tracked defaults; positive limits may only reduce them.
 float64 max_duration_sec
 float64 max_travel_m
@@ -14,9 +17,18 @@ float64 target_coverage
 # Candidate thresholds in [0, 1]. Zero imposes no threshold.
 float64 minimum_score
 float64 minimum_blue_fraction
+# Limits the whole request, including queueing and recoverable pauses. Zero omits the wall deadline.
+float64 deadline_unix_sec
+# Empty selects the tracked instrument. Otherwise constrain the camera and exact model/profile pairs.
+string camera_id
+string camera_sha256
+string[] model_sha256s
+string[] proposal_revisions
 ---
 # Complete means found, or the target coverage was reached without finding it.
 bool complete
+# True only when there is no live or unresolved child navigation goal.
+bool navigation_stopped
 # found, coverage_reached, inaccessible, budget_exhausted, incapable, unmapped, canceled or failed.
 string outcome
 string message
@@ -29,6 +41,8 @@ float64 unobserved_area_m2
 uint32 viewpoints_visited
 uint32 viewpoints_unreachable
 float64 travel_m
+# True when travel was measured continuously through the confirmed stop, or no navigation was sent.
+bool travel_confirmed
 # Bounded JSON: negative evidence, unobserved space, plan revisions and perception identity.
 string report_json
 ---

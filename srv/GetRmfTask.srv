@@ -1,0 +1,5 @@
+# The booking identity supplied by the gateway when it submitted to the robot.
+string task_id
+---
+# Empty until the configured fleet adapter publishes state for that booking.
+string state

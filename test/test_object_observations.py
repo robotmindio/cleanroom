@@ -40,9 +40,11 @@ def bare_recognizer(backend):
     recognizer.name = backend
     return recognizer
 
-def capture(count=1, stamp=1, blue=True):
+def capture(count=1, stamp=1, blue=True, textured=False):
     pixels = np.zeros((40, 60, 3), np.uint8)
     pixels[:] = (255, 0, 0) if blue else (0, 0, 255)
+    if textured:
+        pixels[::2, :, :] = (200, 200, 200)
     image = CvBridge().cv2_to_imgmsg(pixels, 'bgr8')
     image.header = Header(stamp=Time(sec=stamp), frame_id='camera_optical')
     detections = Detection2DArray(header=image.header)
@@ -696,118 +698,153 @@ def test_open_recognizer_is_evaluated_under_the_manifest_vocabulary(tmp_path, ev
         evaluator.evaluate(manifest, recognizer=recognizer)
 
 
+PREPARE_BINDING = 'c' * 64
+
+
+def preparable(record):
+    record['stationary'] = True
+    record.update(clock_domain='ros_system_time', camera_sha256=PREPARE_BINDING)
+    record['input_quality']['flags'] = []
+    return record
+
+
+def prepare_pair(store, request, now=100, ready=True):
+    return store.prepare(request, now=now, ready_cameras={'astra_color': PREPARE_BINDING} if ready else {},
+                         closed_labels={(model, PROFILE.revision): {'cup'} for model in (MODEL_SHA256, 'a' * 64)})
+
+
 def preparation_request(**changes):
     return json.dumps({'request_id': 'goal-test-1', 'camera_id': 'astra_color',
+                       'camera_sha256': PREPARE_BINDING, 'label': 'cup',
                        'recognizers': [[MODEL_SHA256, PROFILE.revision]],
-                       'after': 98.0, 'max_age_sec': 2.0, **changes})
+                       'after': 98.0, 'confirmation_window_sec': 2.0, 'max_age_sec': 2.0, **changes})
 
 
 def test_preparation_returns_newest_distinct_captures_with_owned_hash_checked_receipt(tmp_path):
-    import base64
     import hashlib
+
     with closing(ObservationStore(tmp_path / 'observations.db')) as store:
+        images = {}
         for stamp in (97, 98, 99, 100, 101):
             record, jpeg = document(stamp=stamp)
-            record['clock_domain'] = 'ros_system_time'
+            preparable(record)
             store.put(record, jpeg, now=100)
-        result = store.prepare(preparation_request(), now=100)
+            images[record['id']] = jpeg
+        alternate_model = 'a' * 64
+        alternate, jpeg = observation(*capture(stamp=100), alternate_model, 'astra_color',
+                                      profile=PROFILE, quality_limits=QUALITY)
+        preparable(alternate)
+        store.put(alternate, jpeg, now=100)
+        images[alternate['id']] = jpeg
+        text = preparation_request(recognizers=[[MODEL_SHA256, PROFILE.revision],
+                                                [alternate_model, PROFILE.revision]])
+
+        result = prepare_pair(store, text, now=100)
+        assert result['schema'] == 2 and result['stream_ready']
         assert [r['stamp']['sec'] for r in result['observations']] == [99, 100]
+        assert result['observations'][-1]['id'] == alternate['id']
         ids = sorted(r['id'] for r in result['observations'])
         digest = hashlib.sha256(json.dumps(ids, separators=(',', ':')).encode()).hexdigest()
         assert result['request_id'] == 'goal-test-1-' + digest
         assert set(result['pins']) == set(result['evidence']) == set(ids)
         for row in result['observations']:
-            proof = result['evidence'][row['id']]
-            raw = base64.b64decode(proof['data_base64'], validate=True)
-            assert proof['sha256'] == row['evidence']['sha256'] == hashlib.sha256(raw).hexdigest()
-            assert result['pins'][row['id']] > 100
-        assert store.prepare(preparation_request(), now=100) == result
-        assert store._db.execute('SELECT COUNT(*) FROM pins').fetchone()[0] == 2
-        # A later pair gets another immutable receipt under the same goal prefix.
-        newer = store.prepare(preparation_request(), now=101)
-        assert newer['request_id'] != result['request_id']
-        assert set(store.query(json.dumps({'observation_ids': ids, 'pin_request_id': result['request_id']}), now=101)['pins']) == set(ids)
-
-
-def test_native_hash_receipts_read_and_hash_actual_bytes_without_transferring_them(tmp_path):
-    import hashlib
-    with closing(ObservationStore(tmp_path / 'observations.db')) as store:
-        images = {}
-        for stamp in (99, 100):
-            record, jpeg = document(stamp=stamp)
-            record['clock_domain'] = 'ros_system_time'
-            store.put(record, jpeg, now=100)
-            images[record['id']] = jpeg
-        result = store.prepare(preparation_request(evidence_format='native_sha256_v1'), now=100)
-        assert result['evidence_format'] == 'native_sha256_v1'
-        assert set(result['evidence']) == set(result['pins']) == set(images)
-        for identifier, raw in images.items():
-            assert result['evidence'][identifier] == {
+            raw = images[row['id']]
+            assert result['evidence'][row['id']] == {
                 'mime_type': 'image/jpeg', 'sha256': hashlib.sha256(raw).hexdigest(),
-                'size': len(raw), 'verification': 'native_sha256_v1'}
-            assert result['pins'][identifier] > 100
+                'size': len(raw)}
+            assert result['evidence'][row['id']]['sha256'] == row['evidence']['sha256']
+            assert result['pins'][row['id']] > 100
+        assert prepare_pair(store, text, now=100) == result
         assert store._db.execute('SELECT COUNT(*) FROM pins').fetchone()[0] == 2
-        assert store.prepare(preparation_request(evidence_format='native_sha256_v1'), now=100) == result
-        # Representation does not change the capture set or its owned reservation identity.
-        legacy = store.prepare(preparation_request(), now=100)
-        assert legacy['request_id'] == result['request_id'] and 'evidence_format' not in legacy
+        newer = prepare_pair(store, text, now=101)
+        assert newer['request_id'] != result['request_id']
+        old = store.query(json.dumps({'observation_ids': ids, 'pin_request_id': result['request_id']}), now=101)
+        assert set(old['pins']) == set(ids)
+
+
+def test_preparation_refuses_an_old_format_option(tmp_path):
+    with closing(ObservationStore(tmp_path / 'observations.db')) as store:
+        request = json.loads(preparation_request())
+        request['evidence_format'] = 'native_sha256_v1'
+        with pytest.raises(ValueError, match='request fields'):
+            prepare_pair(store, json.dumps(request), now=100)
 
 
 def test_preparation_window_follows_the_collector_limit(tmp_path):
     with closing(ObservationStore(tmp_path / 'observations.db', max_age_sec=5.0)) as store:
         for stamp in (95, 96):
             record, jpeg = document(stamp=stamp)
-            record['clock_domain'] = 'ros_system_time'
+            preparable(record)
             store.put(record, jpeg, now=100)
         # A capture the collector admitted at 5 s freshness is usable evidence, not a widened request.
-        result = store.prepare(preparation_request(max_age_sec=5.0, after=90.0), now=100)
+        result = prepare_pair(store, preparation_request(max_age_sec=5.0, after=90.0), now=100)
         assert [r['stamp']['sec'] for r in result['observations']] == [95, 96]
         with pytest.raises(ValueError):
-            store.prepare(preparation_request(max_age_sec=5.01, after=90.0), now=100)
+            prepare_pair(store, preparation_request(max_age_sec=5.01, after=90.0), now=100)
 
 
 @pytest.mark.parametrize('changes', [
     {'max_age_sec': 5.01}, {'max_age_sec': True}, {'max_age_sec': float('nan')},
     {'after': -1}, {'after': float('inf')}, {'request_id': '../bad'},
     {'request_id': 'x' * 64}, {'recognizers': []}, {'recognizers': [['invalid', '']]},
-    {'recognizers': [[MODEL_SHA256, 'invalid']]}, {'unknown': True},
-    {'evidence_format': None}, {'evidence_format': True}, {'evidence_format': {}},
-    {'evidence_format': ['jpeg']}, {'evidence_format': 'metadata_only'},
+    {'recognizers': [[MODEL_SHA256, 'invalid']]}, {'recognizers': [[MODEL_SHA256, '']]},
+    {'recognizers': [[MODEL_SHA256, PROFILE.revision]] * 2}, {'unknown': True},
+    {'camera_sha256': ''}, {'label': ''}, {'label': ' TWO '},
 ])
 def test_preparation_rejects_invalid_or_widened_requests(tmp_path, changes):
     with closing(ObservationStore(tmp_path / 'observations.db')) as store:
         with pytest.raises(ValueError):
-            store.prepare(preparation_request(**changes), now=100)
+            prepare_pair(store, preparation_request(**changes), now=100)
         assert store._db.execute('SELECT COUNT(*) FROM pins').fetchone()[0] == 0
 
 
-@pytest.mark.parametrize('evidence_format', ['jpeg', 'native_sha256_v1'])
-def test_preparation_never_pins_incomplete_wrong_identity_or_corrupt_evidence(tmp_path, evidence_format):
+def test_preparation_never_pins_incomplete_wrong_identity_or_corrupt_evidence(tmp_path):
     with closing(ObservationStore(tmp_path / 'observations.db')) as store:
         for stamp in (99, 100):
             record, jpeg = document(stamp=stamp)
-            record['clock_domain'] = 'ros_system_time'
+            preparable(record)
             store.put(record, jpeg, now=100)
         for changes in ({'camera_id': 'another'}, {'recognizers': [['a' * 64, PROFILE.revision]]},
-                        {'after': 100}, {'max_age_sec': .5}):
-            result = store.prepare(preparation_request(evidence_format=evidence_format, **changes), now=100)
-            assert result['observations'] == [] and result['pins'] == {} and result['evidence'] == {}
+                        {'recognizers': [[MODEL_SHA256, 'b' * 64]]}, {'after': 100}, {'max_age_sec': .5}):
+            result = prepare_pair(store, preparation_request(**changes), now=100)
+            assert result == {'schema': 2, 'epoch': store.epoch, 'observations': [], 'pins': {}, 'evidence': {},
+                              'stream_ready': ('camera_id' not in changes)}
         store._db.execute('UPDATE observations SET evidence=? WHERE id=?', (b'corrupt', record['id']))
         store._db.commit()
         with pytest.raises(RuntimeError, match='hash mismatch'):
-            store.prepare(preparation_request(evidence_format=evidence_format), now=100)
+            prepare_pair(store, preparation_request(), now=100)
         assert store._db.execute('SELECT COUNT(*) FROM pins').fetchone()[0] == 0
 
 
-def test_preparation_handles_legacy_null_proposal_profiles(tmp_path):
+def test_preparation_excludes_records_without_proposal_profiles(tmp_path):
     with closing(ObservationStore(tmp_path / 'legacy.db')) as store:
         for stamp in (99, 100):
             record, jpeg = document(stamp=stamp)
-            record['clock_domain'] = 'ros_system_time'
+            preparable(record)
             record['profile'] = None
             store.put(record, jpeg, now=100)
-        result = store.prepare(preparation_request(recognizers=[[MODEL_SHA256, '']]), now=100)
-        assert len(result['observations']) == 2 and len(result['pins']) == 2
+        result = prepare_pair(store, preparation_request(), now=100)
+        assert result['observations'] == [] and result['pins'] == {}
+
+
+def test_preparation_filters_ineligible_captures_before_reserving_the_pair(tmp_path):
+    with closing(ObservationStore(tmp_path / 'observations.db')) as store:
+        for stamp, label in [(95, 'cup'), (96, 'cup'), (97, 'spoon'), (98, 'cup'), (99, 'cup'), (100, 'cup')]:
+            record, jpeg = observation(*capture(count=0, stamp=stamp), MODEL_SHA256, 'astra_color',
+                                       query=make_query([label]), profile=PROFILE, quality_limits=QUALITY)
+            preparable(record)
+            if stamp == 98:
+                record['camera_sha256'] = 'b' * 64
+            if stamp >= 99:
+                record['input_quality']['flags'] = ['blurred']
+            store.put(record, jpeg, now=100)
+        request = preparation_request(after=95, max_age_sec=5)
+        offline = prepare_pair(store, request, ready=False)
+        assert not offline['stream_ready'] and not offline['pins']
+        result = prepare_pair(store, request)
+        assert result['stream_ready']
+        assert [record['stamp']['sec'] for record in result['observations']] == [95, 96]
+        assert all(not record['detections'] for record in result['observations'])
 
 
 def test_recall_filters_select_by_label_time_camera_and_capture_place(tmp_path):

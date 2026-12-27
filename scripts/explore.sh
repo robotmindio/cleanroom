@@ -14,4 +14,4 @@ set +u
 source scripts/setup.bash
 set -u
 
-exec /usr/bin/python3 -P -m lekiwi_rmf.explore_client
+exec /usr/bin/python3 -P -m lekiwi_rmf.explore_client "$@"

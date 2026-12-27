@@ -1,6 +1,7 @@
 """Motor-host trajectory execution; clocks and feedback never cross the network."""
 
 import math
+import time
 from copy import deepcopy
 
 from lekiwi_rmf.arm_trajectory import (
@@ -74,7 +75,11 @@ class LocalArmExecutor:
         if (type(settling) not in (int, float) or not math.isfinite(settling) or not 0 < settling <= 60
                 or type(delay) not in (int, float) or not math.isfinite(delay) or not 0 <= delay <= 2):
             raise ValueError("invalid arm settling window or start delay")
-        self.goal = {"request": request, "points": points, "start": actual, "elapsed": -delay}
+        deadline = request.get("start_deadline_unix_sec")
+        if deadline is not None and (type(deadline) not in (int, float)
+                                     or not math.isfinite(deadline) or deadline <= time.time()):
+            raise ValueError("arm start authorization has expired")
+        self.goal = {"request": request, "points": points, "start": actual, "elapsed": -delay, "started": False}
         self.status = {"id": goal_id, "state": "waiting", "elapsed": 0.0, "code": 0, "detail": ""}
         self.hold = {f"{name}.pos": observation[f"{name}.pos"] for name in ARM_JOINTS}
         self.lease_at = None
@@ -106,6 +111,10 @@ class LocalArmExecutor:
         dt, self.last_tick = max(0.0, now - self.last_tick), now
         if not self.active:
             return None
+        deadline = self.goal["request"].get("start_deadline_unix_sec")
+        if deadline is not None and not self.goal["started"] and time.time() >= deadline:
+            self.status.update(state="aborted", code=-1, detail="arm start authorization expired")
+            return {**self.hold, "x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
         # A delayed host loop, stale bus read, or missing remote safety decision
         # pauses the local clock. No elapsed gap is replayed when traffic returns.
         permitted = self.lease_at is not None and 0 <= now - self.lease_at <= self.lease_timeout
@@ -122,6 +131,7 @@ class LocalArmExecutor:
             dt = 0.0
         self.status["state"] = "running"
         self.goal["elapsed"] += dt
+        self.goal["started"] |= self.goal["elapsed"] > 0
         elapsed = max(0.0, self.goal["elapsed"])
         self.status["elapsed"] = elapsed
         request = self.goal["request"]

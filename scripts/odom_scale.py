@@ -175,6 +175,9 @@ class OdomScale(Node):
         poses, and demanding a detection at exactly the start and end pose fails the
         whole run. Any two well-separated samples measure the motion between them.
         """
+        for _ in range(3):
+            self.cmd_pub.publish(Twist())
+            self.spin(0.1)
         deadline = time.monotonic() + seconds
         next_sample = 0.0
         while rclpy.ok() and time.monotonic() < deadline:

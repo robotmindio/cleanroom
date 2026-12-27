@@ -77,6 +77,7 @@
      "navigation_params_file": "$(share lekiwi_rmf)/config/nav2_params.yaml",
      "navigation_timeout_sec": 180.0,
      "observation_distance_m": 0.8,
+     "require_localization_for_search": false,
      "revisit_spacing_m": 1.0,
      "search_capture_log": 2000,
      "search_dwell_sec": 4.0,
@@ -639,16 +640,19 @@
   "node": "lekiwi_rmf/robot_tasks",
   "output": "screen",
   "parameters": {
+   "allow_arm_jog": true,
    "allow_capture": true,
    "allow_exploration": true,
    "allow_gripper": true,
    "allow_navigation": true,
    "allow_reach": true,
    "allow_skills": true,
+   "allow_unreserved_skill_base": false,
    "arm_calibration_file": "$(env HOME)/.ros/lekiwi_arm_calibration.json",
    "base_authority": "gateway",
    "map_bundle": "",
    "navigation_params_file": "$(share lekiwi_rmf)/config/nav2_params.yaml",
+   "object_target_max_age_sec": 5.0,
    "object_target_max_sigma_ratio": 0.5,
    "use_sim_time": false
   },
@@ -666,7 +670,8 @@
   "output": "screen",
   "parameters": {
    "allow_experimental": false,
-   "base_command_topic": "/cmd_vel_manual",
+   "base_command_topic": "/cmd_vel_skill",
+   "base_odometry_topic": "/wheel/odometry",
    "base_stop_sec": 0.5,
    "max_observation_age_sec": 0.5,
    "use_sim_time": false

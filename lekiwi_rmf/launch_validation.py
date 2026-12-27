@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import ipaddress
+import json
 import math
 import os
 from pathlib import Path
@@ -293,7 +294,10 @@ def validate_launch_arguments(
     if start_rmf or localization == "amcl" or static_map:
         from lekiwi_rmf.map_bundle import validate_map_bundle
 
-        return validate_map_bundle(map_bundle, require_approved=True)
+        bundle = validate_map_bundle(map_bundle, require_approved=True)
+        if localization == 'amcl' and bundle.initial_pose is None:
+            raise ValueError('AMCL requires an approved map bundle with a measured initial_pose')
+        return bundle
     return None
 
 
@@ -438,6 +442,22 @@ def validate_context(context, *_args, **_kwargs):
     selected = [SetLaunchConfiguration("astra_serial", astra_serial)]
     if bundle is not None:
         selected.append(SetLaunchConfiguration("selected_map", str(bundle.occupancy_yaml)))
+        if (_bool(values['static_map'], 'static_map') and str(values['localization']) == 'visual_slam'
+                and bundle.localization_graph_sha256):
+            if str(values['slam_mode']) != 'localization':
+                raise ValueError('the surveyed RTAB-Map graph must run in localization mode')
+            selected.append(SetLaunchConfiguration('selected_localization_graph', bundle.localization_graph_sha256))
+        if str(values['localization']) == 'amcl':
+            pose = bundle.initial_pose
+            assert pose is not None  # Checked by validate_launch_arguments.
+            covariance = [0.0] * 36
+            covariance[0] = covariance[7] = pose.position_variance_m2
+            covariance[35] = pose.yaw_variance_rad2
+            message = {'header': {'frame_id': 'map'}, 'pose': {'pose': {
+                'position': {'x': pose.x, 'y': pose.y},
+                'orientation': {'z': math.sin(pose.yaw / 2), 'w': math.cos(pose.yaw / 2)},
+            }, 'covariance': covariance}}
+            selected.append(SetLaunchConfiguration('selected_initial_pose', json.dumps(message)))
         if _bool(values["start_rmf"], "start_rmf"):
             selected.extend([
                 SetLaunchConfiguration("selected_nav_graph", str(bundle.navigation_graph)),

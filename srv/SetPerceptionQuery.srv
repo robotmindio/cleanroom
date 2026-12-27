@@ -1,19 +1,29 @@
-# Labels the open-vocabulary detector localizes from the next frame on. Labels are normalized
-# (NFKC, lower case, single spaces), de-duplicated in order and bounded; see /robot/capabilities.
-# Empty labels and concept_revisions restore the tracked default query.
+# Commissioning SET changes the detector's unreserved query.
+# ACQUIRE and RELEASE manage an exact workflow lease without returning its saved query.
+# Operation 0 is invalid, including requests that omit the operation.
+uint8 SET=1
+uint8 ACQUIRE=2
+uint8 RELEASE=3
+uint8 operation
+# The lease ID and absolute Unix deadline are required by ACQUIRE. RELEASE needs the ID only.
+string lease_id
+float64 deadline_unix_sec
+# Labels are normalized, de-duplicated in order and bounded. SET with neither
+# labels nor concepts restores the tracked default. ACQUIRE must name a query.
 string[] labels
-# Optional, parallel to labels: the label each one is a part of ('' for none). A part detection is
-# tied only to a detection of its whole that contains it.
+# Optional, parallel to labels: the label each one is a part of ('' for none).
 string[] part_of
-# Learned concepts matched by exemplar; may be queried alone. Their names become labels.
+# Learned concepts matched by exemplar. Their names become reportable labels.
 string[] concept_revisions
-# Optimistic concurrency: when set, the change applies only while this revision is in force.
+# SET applies only while this revision is in force when a revision is provided.
 string expected_revision
 ---
 bool success
+# True only when the detector is temporarily reserved by another owner.
+bool retryable
 string detail
-# The query in force after this call (unchanged on failure), and the one it replaced.
+# The effective query after this call.
 string revision
 string[] labels
-string previous_revision
-string[] previous_labels
+# ACQUIRE and RELEASE echo the exact lease ID on success.
+string lease_id

@@ -6,6 +6,7 @@ sensor dropping off USB never holds the map (and Nav2) back.
 """
 
 from pathlib import Path
+from shlex import quote
 
 import yaml
 
@@ -44,7 +45,10 @@ def _slam(context):
     search = exploration['robot_explorer']['ros__parameters']['allow_search']
     if type(search) is not bool:
         raise ValueError('allow_search must be a YAML boolean')
-    search = search and not (topology.static_map or topology.start_rmf) and camera_on and (topology.sim or dual_rgbd)
+    graph_sha256 = LaunchConfiguration('selected_localization_graph', default='').perform(context)
+    search = (search and not topology.start_rmf and (not topology.static_map or bool(graph_sha256))
+              and camera_on and (topology.sim or dual_rgbd))
+    graph_constraint = f' --sha256 {graph_sha256}' if graph_sha256 else ''
     sim_search_depth = search and topology.sim
     wait_for_loop = rtabmap_waits_for_loop(context)
     actions = [] if wait_for_loop else [LogInfo(
@@ -60,6 +64,7 @@ def _slam(context):
         ))
     rtabmap = Node(
         package="rtabmap_slam", executable="rtabmap", name="rtabmap",
+        prefix=f"/usr/bin/python3 -m lekiwi_rmf.store_lock {quote(database.perform(context))}{graph_constraint} --",
         ros_arguments=["--log-level", "warn"],
         parameters=[PathJoinSubstitution([package, "config", "rtabmap.yaml"]), {
             "use_sim_time": topology.sim,
@@ -119,6 +124,7 @@ def _slam(context):
             "mapping_max_seconds": ParameterValue(LaunchConfiguration("rtabmap_mapping_max_seconds"), value_type=float),
             "allow_exploration": not (topology.static_map or topology.start_rmf),
             "allow_search": search,
+            "require_localization_for_search": bool(graph_sha256),
         }],
         # Keep watching mapping transitions even when startup selected localization.
         additional_env={"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},

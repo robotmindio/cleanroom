@@ -69,6 +69,8 @@ MAX_BOUNDARY_RECOVERY_OVERRUN = 0.15
 # Match MoveIt's start-state allowance; encoder samples need not be identical
 # between planning, action acceptance, and the Pi's local execution start.
 MAX_INITIAL_POSITION_ERROR = 0.01
+# FollowJointTrajectory result extension used only when the motor host did not confirm cancellation.
+STOP_UNCONFIRMED = -100
 
 
 @dataclass(frozen=True)

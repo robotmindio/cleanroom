@@ -8,6 +8,7 @@ otherwise fresh navigation command without physical hardware.
 
 from __future__ import annotations
 
+import json
 import time
 import unittest
 
@@ -18,7 +19,7 @@ import launch_testing.actions
 import pytest
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 from ros_test_utils import spin_until
 
@@ -64,6 +65,7 @@ class TestCmdVelMuxInterlock(unittest.TestCase):
             Bool, "/test/base_motion_permitted", permission_qos
         )
         self.navigation = self.node.create_publisher(Twist, "/test/cmd_vel_navigation", 10)
+        self.authority = self.node.create_publisher(String, '/robot/resources', 10)
         self.output = self.node.create_subscription(
             Twist, "/test/cmd_vel_muxed", self.received.append, 10
         )
@@ -77,6 +79,8 @@ class TestCmdVelMuxInterlock(unittest.TestCase):
         self.permission.publish(message)
 
     def _publish_navigation(self, speed: float) -> None:
+        self.authority.publish(String(data=json.dumps({'schema': 1, 'base_command_source': 'navigation',
+                                                      'authority_epoch': 'fixture', 'resources': {'base': None}})))
         message = Twist()
         message.linear.x = speed
         self.navigation.publish(message)
@@ -85,6 +89,7 @@ class TestCmdVelMuxInterlock(unittest.TestCase):
         self.assertTrue(spin_until(self.node,
             lambda: self.permission.get_subscription_count() == 1
             and self.navigation.get_subscription_count() == 1
+            and self.authority.get_subscription_count() == 1
             and self.node.count_publishers("/test/cmd_vel_muxed") == 1
         ))
 

@@ -30,6 +30,8 @@ import uuid
 
 import numpy as np
 
+from lekiwi_rmf.store_lock import lock_store
+
 SCHEMA = 'robotmind.spacetime/1'
 REF = re.compile(r'^[A-Za-z0-9._:/-]{1,128}$')
 CAUSES = ('initial', 'optimization', 'loop_closure', 'merge', 'relocalization', 'static')
@@ -40,7 +42,7 @@ ROTATION_TOLERANCE_RAD = 1e-3
 MAX_RELINKS = 8
 
 # Version 3 adds the provenance of each qualified metric object estimate.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 TABLES = '''
     CREATE TABLE IF NOT EXISTS site (site_ref TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS maps (map_ref TEXT PRIMARY KEY, created_at REAL NOT NULL,
@@ -69,7 +71,7 @@ TABLES = '''
         epoch TEXT NOT NULL, sequence INTEGER NOT NULL, stamp REAL NOT NULL,
         PRIMARY KEY (object_id, observation_id));
     CREATE TABLE IF NOT EXISTS object_metric_evidence (object_id TEXT PRIMARY KEY,
-        observation_id TEXT NOT NULL, stamp REAL NOT NULL);
+        observation_id TEXT NOT NULL, stamp REAL NOT NULL, model_sha256 TEXT, profile_revision TEXT, camera_id TEXT);
     CREATE TABLE IF NOT EXISTS object_history (id INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL,
         label TEXT NOT NULL, stamp REAL NOT NULL, event TEXT NOT NULL, observation_id TEXT, detail TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS object_history_object ON object_history(object_id, id);
@@ -261,11 +263,11 @@ class SpatialStore:
         self.site_ref, self.observer_ref = site_ref, observer_ref
         self.retention_sec, self.max_revisions = retention_sec, max_revisions
         path = Path(path).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch(mode=0o600, exist_ok=True)
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._lock = lock_store(path)
         try:
+            path.touch(mode=0o600, exist_ok=True)
+            self._db = sqlite3.connect(path, check_same_thread=False)
+            self._db.row_factory = sqlite3.Row
             version = self._db.execute('PRAGMA user_version').fetchone()[0]
             fresh = version == 0 and self._db.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone() is None
             if fresh:
@@ -280,15 +282,17 @@ class SpatialStore:
                     self._db.execute('INSERT INTO site VALUES (?)', (site_ref,))
                 elif stored[0] != site_ref:
                     raise ValueError(f'spatial store belongs to site {stored[0]!r}, not {site_ref!r}')
+            self._current = {}
+            for row in self._db.execute('''SELECT p.anchor_ref, p.map_ref, p.pose FROM poses p
+                    JOIN (SELECT anchor_ref, MAX(sequence) AS sequence FROM poses GROUP BY anchor_ref) latest
+                    ON latest.anchor_ref = p.anchor_ref AND latest.sequence = p.sequence'''):
+                if row['pose'] is not None:
+                    self._current[row['anchor_ref']] = (row['map_ref'], Transform.from_dict(json.loads(row['pose'])))
         except BaseException:
-            self._db.close()
+            if hasattr(self, '_db'):
+                self._db.close()
+            self._lock.close()
             raise
-        self._current = {}
-        for row in self._db.execute('''SELECT p.anchor_ref, p.map_ref, p.pose FROM poses p
-                JOIN (SELECT anchor_ref, MAX(sequence) AS sequence FROM poses GROUP BY anchor_ref) latest
-                ON latest.anchor_ref = p.anchor_ref AND latest.sequence = p.sequence'''):
-            if row['pose'] is not None:
-                self._current[row['anchor_ref']] = (row['map_ref'], Transform.from_dict(json.loads(row['pose'])))
         self.session = None
         self._tables = {}
 
@@ -298,7 +302,10 @@ class SpatialStore:
         return self._db
 
     def close(self):
-        self._db.close()
+        try:
+            self._db.close()
+        finally:
+            self._lock.close()
 
     # ── sessions ─────────────────────────────────────────────────────────────
 

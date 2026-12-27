@@ -14,8 +14,10 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from collections import deque
+from dataclasses import dataclass
 import hashlib
 import json
+import re
 import threading
 import time
 import numpy as np
@@ -29,7 +31,7 @@ from lekiwi_rmf.object_cameras import camera_bindings
 from lekiwi_rmf.object_observations import artifact_pixels, capture_artifact, evidence_size
 from lekiwi_rmf.perception_concepts import load_concept, reference
 from lekiwi_rmf.perception_profiles import make_profile, tracked_profiles
-from lekiwi_rmf.perception_query import make_query
+from lekiwi_rmf.perception_query import Query, make_query
 from lekiwi_rmf.perception_study import admitted_candidate
 from lekiwi_rmf.msg import PerceptionOperatingPoint
 from lekiwi_rmf.srv import ApplyPerceptionProfile, SetPerceptionQuery
@@ -40,6 +42,18 @@ PROFILE_TOPIC = '/robot/perception/profile'
 PROFILE_HISTORY = 16
 # The task gateway's exclusive-resource holders; a running search reserves the query.
 RESOURCE_TOPIC = '/robot/resources'
+
+MAX_QUERY_LEASE_SEC = 600.0
+MAX_RELEASED_QUERY_LEASES = 256
+_QUERY_LEASE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')
+
+
+@dataclass(frozen=True)
+class QueryLease:
+    identifier: str
+    query: Query
+    deadline_unix_sec: float
+    expires_at: float
 
 
 def canonical(document):
@@ -119,7 +133,12 @@ class ObjectDetector(Node):
         # calibration study, and every frame carries the snapshot it ran under, so a change mid-inference
         # cannot relabel that frame.
         self._query_lock = threading.Lock()
-        self._query = self._detector.default_query
+        self._manual_query = self._detector.default_query
+        self._query = self._manual_query
+        self._lease = None
+        self._released_leases = {}
+        self._query_holder = None
+        self._reserved = None
         self._profiles = {role: recognizer.default_profile for role, recognizer in self._recognizers.items()}
         self._history = {role: deque(maxlen=PROFILE_HISTORY) for role in self._recognizers}
         # Remote requests are stateless; local models still need exclusive access.
@@ -169,10 +188,10 @@ class ObjectDetector(Node):
         self._profile = self.create_publisher(String, PROFILE_TOPIC,
                                               QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self._publish_profile()
-        self._query_holder = None
-        # (task, the query it replaced) while a reservation's own labels are in force.
-        self._reserved = None
-        self.create_service(SetPerceptionQuery, QUERY_SERVICE, self._set_query, callback_group=self._receipt_group)
+        self.create_timer(.2, self._expire_query, clock=self._inference_clock,
+                          callback_group=self._receipt_group)
+        if self._manual_query is not None:
+            self.create_service(SetPerceptionQuery, QUERY_SERVICE, self._set_query, callback_group=self._receipt_group)
         self.create_service(ApplyPerceptionProfile, PROFILE_SERVICE, self._apply_profile, callback_group=self._profile_group)
         self.create_subscription(String, RESOURCE_TOPIC, self._resources_message,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
@@ -200,74 +219,132 @@ class ObjectDetector(Node):
                 'query': query.document() if recognizer.open_vocabulary else None}
                 for role, recognizer in self._recognizers.items()]}, ensure_ascii=False)))
 
+    def _prune_query_lease(self):
+        lease, now = self._lease, time.monotonic()
+        if lease is not None and (time.time() >= lease.deadline_unix_sec or now >= lease.expires_at):
+            self._lease = None
+        self._released_leases = {key: until for key, until in self._released_leases.items() if now < until}
+
+    def _unreserved_query(self):
+        return self._lease.query if self._lease is not None else self._manual_query
+
+    def _refresh_query(self):
+        previous = self._query
+        self._query = self._reserved[1] if self._reserved is not None else self._unreserved_query()
+        return self._query != previous
+
+    def _expire_query(self):
+        with self._query_lock:
+            self._prune_query_lease()
+            changed = self._refresh_query()
+        if changed:
+            self._publish_profile()
+
     def _resources_message(self, message):
-        """Who reserves the query. A holder that states its `query` labels (a search) has exactly them
-        asked for while it holds the reservation, and its release puts back the query they replaced.
-        Nobody else can change the query meanwhile, so that restoration is exact."""
+        """Freeze the effective query for a task; release reveals the live lower owner."""
         try:
             holder = json.loads(message.data)['resources']['perception_query']
-            if holder is not None and not isinstance(holder, dict):
-                raise TypeError('holder must be an object')
+            if holder is not None and (not isinstance(holder, dict)
+                                       or not isinstance(holder.get('task_id'), str) or not holder['task_id']):
+                raise ValueError('holder must name a task')
         except (ValueError, KeyError, TypeError) as error:
-            # Fail closed: an unreadable reservation is treated as held, and a reserved query stays.
             self.get_logger().error(f'invalid resource state: {error}')
             with self._query_lock:
                 self._query_holder = {'task_id': 'unknown'}
+                if self._reserved is None:
+                    self._reserved = (None, self._query)
             return
-        task = holder.get('task_id') if holder else None
+        task = holder['task_id'] if holder else None
         with self._query_lock:
+            self._prune_query_lease()
             self._query_holder = holder
-            previous = self._query
-            if self._reserved is not None and self._reserved[0] != task:
-                self._query, self._reserved = self._reserved[1], None
-            labels = holder.get('query') if holder else None
-            if labels and self._reserved is None and self._query is not None:
-                try:
-                    query = make_query(labels)
-                    # Labels the query in force already asks for change nothing.
-                    if not set(query.labels) <= set(self._query.reportable):
-                        self._reserved, self._query = (task, self._query), query
-                except ValueError as error:
-                    self.get_logger().warning(f'task {task} reserves a query that cannot be asked: {error}')
-            query, reserved = self._query, self._reserved is not None
-        if query != previous:
+            if self._reserved is not None and (holder is None or self._reserved[0] != task):
+                self._reserved = None
+            if holder is not None and self._reserved is None:
+                query = self._unreserved_query()
+                if holder.get('query') and query is not None:
+                    try:
+                        asked = make_query(holder['query'])
+                        if not set(asked.labels) <= set(query.reportable):
+                            query = asked
+                    except ValueError as error:
+                        self.get_logger().warning(f'task {task} reserves a query that cannot be asked: {error}')
+                if query is not None:
+                    self._reserved = (task, query)
+            changed = self._refresh_query()
+        if changed:
             self._publish_profile()
-            self.get_logger().info(f'perception query {query.revision[:12]}: {", ".join(query.reportable)} '
-                                   f'({f"reserved by task {task}" if reserved else "reservation released"})')
+
+    def _requested_query(self, request, *, default=False):
+        concepts = [reference(load_concept(revision)) for revision in request.concept_revisions]
+        if concepts and not getattr(self._detector, 'supports_concepts', False):
+            raise ValueError(f'{self._detector.name} cannot match learned concepts')
+        if request.labels or concepts:
+            return make_query(list(request.labels), list(request.part_of) or None, concepts)
+        if default and not request.part_of:
+            return self._detector.default_query
+        raise ValueError('a query needs labels or learned concepts')
+
+    def _apply_query_request(self, request, response):
+        op, identifier = request.operation, request.lease_id
+        if op == request.RELEASE:
+            if (not _QUERY_LEASE_ID.fullmatch(identifier) or request.deadline_unix_sec
+                    or request.labels or request.part_of or request.concept_revisions or request.expected_revision):
+                raise ValueError('release takes only a lease ID')
+            if identifier not in self._released_leases:
+                if len(self._released_leases) >= MAX_RELEASED_QUERY_LEASES:
+                    response.retryable = True
+                    raise ValueError('the detector cannot record another lease release yet')
+                self._released_leases[identifier] = time.monotonic() + MAX_QUERY_LEASE_SEC
+            if self._lease is not None and self._lease.identifier == identifier:
+                self._lease = None
+            response.lease_id = identifier
+            return 'query lease released'
+        if op not in (request.SET, request.ACQUIRE):
+            raise ValueError('unknown query operation')
+        if self._manual_query is None:
+            raise ValueError('the active recognizer has a closed vocabulary and cannot take a query')
+        if op == request.SET:
+            if identifier or request.deadline_unix_sec:
+                raise ValueError('commissioning set does not take a lease identity')
+        else:
+            remaining = request.deadline_unix_sec - time.time()
+            if (not _QUERY_LEASE_ID.fullmatch(identifier) or request.expected_revision
+                    or not math.isfinite(remaining) or not 0 < remaining <= MAX_QUERY_LEASE_SEC):
+                raise ValueError('acquire needs a lease ID and a deadline in the next 600 seconds')
+            if identifier in self._released_leases:
+                raise ValueError('the query lease was released')
+        if self._query_holder is not None or (
+                self._lease is not None and (op == request.SET or self._lease.identifier != identifier)):
+            response.retryable = True
+            raise ValueError('the perception query is reserved by another operation')
+        if op == request.SET:
+            if request.expected_revision and request.expected_revision != self._manual_query.revision:
+                raise ValueError('the active query changed; read its revision and retry')
+            self._manual_query = self._requested_query(request, default=True)
+            return 'query applies from the next inference'
+        lease = self._lease
+        if lease is not None and lease.deadline_unix_sec != request.deadline_unix_sec:
+            raise ValueError('a lease ID cannot change its deadline')
+        query = self._requested_query(request)
+        expires_at = lease.expires_at if lease is not None else time.monotonic() + remaining
+        self._lease = QueryLease(identifier, query, request.deadline_unix_sec, expires_at)
+        response.lease_id = identifier
+        return 'query lease active'
 
     def _set_query(self, request, response):
         with self._query_lock:
-            current = self._query
-            if current is not None:
-                response.revision, response.labels = current.revision, list(current.labels)
+            self._prune_query_lease()
             try:
-                if self._query_holder is not None:
-                    raise ValueError(f'resource_busy: task {self._query_holder.get("task_id")} reserves the '
-                                     'perception query until it stops')
-                if current is None:
-                    raise ValueError('the active recognizer has a closed vocabulary and cannot take a query')
-                if request.expected_revision and request.expected_revision != current.revision:
-                    raise ValueError('the active query changed; read its revision and retry')
-                concepts = [reference(load_concept(revision)) for revision in request.concept_revisions]
-                if concepts and not getattr(self._detector, 'supports_concepts', False):
-                    raise ValueError(f'{self._detector.name} cannot match learned concepts')
-                if request.labels or concepts:
-                    query = make_query(list(request.labels), list(request.part_of) or None, concepts)
-                elif request.part_of:
-                    raise ValueError('parts need labels')
-                else:
-                    query = self._detector.default_query
+                response.detail = self._apply_query_request(request, response)
+                response.success = True
             except ValueError as error:
                 response.success, response.detail = False, str(error)
-                self.get_logger().warning(f'perception query rejected: {error}')
-                return response
-            self._query = query
-            response.success, response.detail = True, 'query applies from the next inference'
-            response.previous_revision, response.previous_labels = current.revision, list(current.labels)
-            response.revision, response.labels = query.revision, list(query.labels)
-        self._publish_profile()
-        if query != current:
-            self.get_logger().info(f'perception query {query.revision[:12]}: {", ".join(query.reportable)}')
+            changed = self._refresh_query()
+            if self._query is not None:
+                response.revision, response.labels = self._query.revision, list(self._query.reportable)
+        if changed:
+            self._publish_profile()
         return response
 
     def _candidate(self, role, recognizer, request):

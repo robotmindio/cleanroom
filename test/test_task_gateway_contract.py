@@ -71,67 +71,57 @@ def test_waypoint_pose_requires_no_tolerance_in_the_contract():
     waypoints = {'bench': (0.0, 0.0)}
     assert name_for_pose(waypoints, math.copysign(0.0, -1.0), 0.0) == 'bench'
 
-def test_rmf_submits_a_station_task_and_follows_its_summary():
-    from rmf_task_msgs.msg import TaskSummary, TaskType
-    from rmf_task_msgs.srv import CancelTask, SubmitTask
+def test_rmf_uses_the_original_booking_for_submission_status_and_cancel():
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rmf_task_msgs.msg import ApiResponse
+    from rclpy.task import Future
+
     from lekiwi_rmf.rmf_navigation import RmfNavigation
+    from lekiwi_rmf.srv import GetRmfTask
 
-    class Future:
-        def __init__(self, value):
-            self._value = value
+    node, publisher = Mock(), Mock()
+    publisher.get_subscription_count.return_value = 2
+    node.create_publisher.return_value = publisher
+    node.create_client.return_value.service_is_ready.return_value = True
+    rmf = RmfNavigation(node, CONFIG / 'fleet_config.yaml')
+    booking = 'lekiwi-' + 'a' * 32
+    assert rmf.submit(booking, 'workcell', 'openfactory/graphene')
+    request, = publisher.publish.call_args.args
+    assert request.request_id == booking
+    assert json.loads(request.json_msg) == {
+        'type': 'robot_task_request', 'fleet': 'lekiwi', 'robot': 'lekiwi_1',
+        'request': {'category': 'patrol', 'description': {'places': ['workcell'], 'rounds': 1},
+                    'requester': 'openfactory/graphene'},
+    }
+    reply = ApiResponse(type=ApiResponse.TYPE_RESPONDING, request_id=booking)
+    reply.json_msg = json.dumps({'success': True, 'state': {'booking': {'id': 'foreign'}}})
+    rmf._response(reply)
+    assert rmf.submission(booking) is None
+    reply.json_msg = json.dumps({
+        'success': True,
+        'state': {'booking': {'id': booking}, 'assigned_to': {'group': 'lekiwi', 'name': 'lekiwi_1'}},
+    })
+    rmf._response(reply)
+    assert rmf.submission(booking) is True
 
-        def done(self):
-            return True
+    receipt = Future()
+    node.create_client.return_value.call_async.return_value = receipt
+    assert rmf.state(booking, 10.0) is None
+    request, = node.create_client.return_value.call_async.call_args.args
+    assert isinstance(request, GetRmfTask.Request) and request.task_id == booking
+    receipt.set_result(SimpleNamespace(state='succeeded'))
+    assert rmf.state(booking, 10.1) == 'succeeded'
 
-        def result(self):
-            return self._value
-
-    class Client:
-        def __init__(self, srv_type, response):
-            self.srv_type, self.response, self.requests = srv_type, response, []
-
-        def service_is_ready(self):
-            return True
-
-        def call_async(self, request):
-            self.requests.append(request)
-            return Future(self.response)
-
-        def remove_pending_request(self, _future):
-            raise AssertionError('a completed call must not be cancelled')
-
-    class FakeNode:
-        def __init__(self, clients):
-            self.clients = clients
-            self.subscription = None
-
-        def create_client(self, srv_type, _name):
-            return self.clients[srv_type]
-
-        def create_subscription(self, _type, _topic, callback, _qos):
-            self.subscription = callback
-
-    submit_response = SubmitTask.Response(success=True, task_id='rmf-1', message='queued')
-    cancel_response = CancelTask.Response(success=True, message='canceled')
-    clients = {SubmitTask: Client(SubmitTask, submit_response), CancelTask: Client(CancelTask, cancel_response)}
-    node = FakeNode(clients)
-    rmf = RmfNavigation(node, None, CONFIG.parent / 'maps' / 'nav_graph.yaml')
-
-    ok, task_id, _detail = rmf.submit('workcell', 'openfactory/graphene')
-    assert (ok, task_id) == (True, 'rmf-1')
-    request = clients[SubmitTask].requests[0]
-    assert request.requester == 'openfactory/graphene'
-    assert request.description.task_type.type == TaskType.TYPE_STATION
-    assert request.description.station.place_name == 'workcell'
-
-    assert rmf.state('rmf-1') is None
-    summary = TaskSummary()
-    summary.task_profile.task_id = 'rmf-1'
-    summary.state = TaskSummary.STATE_COMPLETED
-    node.subscription(summary)
-    assert rmf.state('rmf-1') == 'succeeded'
-    assert rmf.cancel('rmf-1', 'operator/alice') is True
-    assert clients[CancelTask].requests[0].task_id == 'rmf-1'
+    cancel = rmf.cancel(booking)
+    request, = publisher.publish.call_args.args
+    assert json.loads(request.json_msg) == {'type': 'cancel_task_request', 'task_id': booking}
+    rmf._response(ApiResponse(type=ApiResponse.TYPE_RESPONDING, request_id=request.request_id,
+                              json_msg='{"success":true}'))
+    assert cancel.result().success
+    assert rmf.state(booking, 10.2) == 'succeeded'
 
 
 def test_gateway_denies_explore_to_a_production_owner(tmp_path):

@@ -17,6 +17,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 
 from lekiwi_rmf import training
+from lekiwi_rmf.observation_criterion import judge
 from lekiwi_rmf.action import RunSkill
 from lekiwi_rmf.arm_trajectory import ARM_JOINTS
 from lekiwi_rmf.qualification import canonical_sha256, load_suites, stored_report
@@ -284,6 +285,7 @@ def registry_file(tmp_path):
 
 
 def run_register(monkeypatch, registry_file, artifacts, *arguments):
+    monkeypatch.setattr(register, 'verify_retained_reports', lambda _reports: None)
     suites = registry_file.with_name('qualification_suites.yaml')
     if not suites.exists():
         suites.write_text('# suites\nrecognizers: {}\nskills: {}\n')
@@ -478,9 +480,9 @@ def test_wilson_interval_and_predicate_contract():
     inside = {'id': 'a', 'camera_id': 'front', 'stamp': {}, 'evidence': {'sha256': 'e'}, 'width': 100, 'height': 100,
               'detections': [{'label': 'cup', 'score': .9, 'bbox': [10, 10, 10, 10]}]}
     outside = {**inside, 'id': 'b', 'detections': [{'label': 'cup', 'score': .9, 'bbox': [80, 10, 10, 10]}]}
-    assert evaluate.judge([inside, inside], predicate)[0]
-    assert not evaluate.judge([inside], predicate)[0]  # too few observations
-    holds, evidence = evaluate.judge([inside, outside], predicate)
+    assert judge([inside, inside], predicate)[0]
+    assert not judge([inside], predicate)[0]  # too few observations
+    holds, evidence = judge([inside, outside], predicate)
     assert not holds and [item['satisfied'] for item in evidence] == [True, False]
 
 
@@ -494,16 +496,16 @@ def test_a_volume_predicate_reads_measured_positions_and_is_never_satisfied_blin
     ungrounded = seen('d', None)
     above = {'frame': 'map', 'min': [0, 0, .2], 'max': [2, 3, 1]}
     predicate = evaluate.success_predicate({'label': 'cup', 'volume': above, 'min_observations': 1})
-    assert evaluate.judge([lifted], predicate)[0]
+    assert judge([lifted], predicate)[0]
     for other in (resting, camera_only, ungrounded):
-        assert not evaluate.judge([other], predicate)[0]
+        assert not judge([other], predicate)[0]
     near = evaluate.success_predicate({'label': 'cup', 'min_observations': 1,
                                        'volume': {'frame': 'camera', 'min': [-1, -1, 0], 'max': [1, 1, 1]}})
-    assert evaluate.judge([camera_only], near)[0] and not evaluate.judge([ungrounded], near)[0]
+    assert judge([camera_only], near)[0] and not judge([ungrounded], near)[0]
     # Absence from the volume holds only when every detection of the label is measured outside it.
     gone = evaluate.success_predicate({'label': 'cup', 'present': False, 'volume': above, 'min_observations': 1})
-    assert evaluate.judge([resting], gone)[0]
-    assert not evaluate.judge([lifted], gone)[0] and not evaluate.judge([ungrounded], gone)[0]
+    assert judge([resting], gone)[0]
+    assert not judge([lifted], gone)[0] and not judge([ungrounded], gone)[0]
     for bad in ({'frame': 'base', 'min': [0, 0, 0], 'max': [1, 1, 1]}, {'frame': 'map', 'min': [0, 0, 1], 'max': [1, 1, 1]},
                 {'frame': 'map', 'min': [0, 0], 'max': [1, 1]}, {'frame': 'map', 'min': [0, 0, 0]}):
         with pytest.raises(ValueError, match='volume'):
@@ -518,6 +520,7 @@ class FakeWorld(Node):
     def __init__(self, context, weights):
         super().__init__('fake_world', context=context)
         self.cup_present, self.runner_changes_world, self.weights = False, True, weights
+        self.base_stopped = True
         self.observations, self.pins, self.lock = [], {}, threading.Lock()
         self.server = ActionServer(self, RunSkill, '/robot/skills/run', self.execute,
                                    goal_callback=lambda _goal: GoalResponse.ACCEPT)
@@ -530,7 +533,8 @@ class FakeWorld(Node):
         if self.runner_changes_world:
             self.cup_present = True
         handle.succeed()
-        return RunSkill.Result(outcome='finished', result_json=json.dumps({'artifact_sha256': self.weights}))
+        return RunSkill.Result(outcome='finished', result_json=json.dumps(
+            {'artifact_sha256': self.weights, 'arm_stopped': True, 'base_stopped': self.base_stopped}))
 
     def capture(self):
         stamp = self.get_clock().now().nanoseconds
@@ -546,6 +550,12 @@ class FakeWorld(Node):
         with self.lock:
             records = [item for item in self.observations if item['sequence'] > values.get('after_sequence', 0)]
             latest = len(self.observations)
+        if 'criterion' in values:
+            candidates = [item for item in records if item['id'] in values['observation_ids']]
+            _, facts = judge(candidates, values['criterion'])
+            response.response_json = json.dumps({'epoch': 'e' * 32, 'judgments': facts})
+            response.success = True
+            return response
         records = records[:values.get('limit', 20)] if 'after_sequence' in values else []
         response.response_json = json.dumps({'epoch': 'e' * 32, 'observations': records, 'latest_sequence': latest,
                                              'next_sequence': records[-1]['sequence'] if records else values.get('after_sequence', latest),
@@ -594,7 +604,8 @@ def test_evaluation_judges_the_scene_not_the_runner_outcome(world):
     assert result['wilson_interval'] == pytest.approx(evaluate.wilson(2, 2))
     trial = result['trials'][0]
     assert trial['runner']['outcome'] == 'finished' and trial['evidence_pinned']
-    assert set(fake.pins['skill-eval-test-1']) == {item['observation_id'] for item in trial['before'][-10:] + trial['after'][-10:]}
+    for phase in ('before', 'after'):
+        assert set(fake.pins[f'skill-eval-test-1-{phase}']) == {item['observation_id'] for item in trial[phase]}
     # The runner still reports `finished`, but the scene did not change: the verifier says failure.
     fake.cup_present, fake.runner_changes_world = False, False
     result = evaluate.evaluate(evaluator, protocol(1, required_lower_bound=.5), 'skill-eval-test2', log=lambda _line: None)
@@ -613,6 +624,16 @@ def test_trials_that_cannot_be_judged_count_against_the_skill(world):
     assert 'different checkpoint' in result['trials'][0]['reason']
 
 
+def test_an_uncertain_stop_cannot_qualify_even_when_the_goal_appears(world):
+    fake, evaluator = world
+    fake.base_stopped = False
+    resets = []
+    result = evaluate.evaluate(evaluator, protocol(2), 'skill-eval-stop', reset=resets.append, log=lambda _line: None)
+    assert fake.cup_present and result['trials'][0]['verdict'] == 'invalid' and not result['passed']
+    assert len(result['trials']) == 1 and resets == [1]
+    assert 'did not confirm both motion stops' in result['trials'][0]['reason']
+
+
 @pytest.mark.parametrize('acquisition', ['false', 'true'])
 def test_bringup_admits_experimental_skills_only_for_acquisition(acquisition):
     from launch_snapshot import find_nodes, resolve_bringup
@@ -620,6 +641,7 @@ def test_bringup_admits_experimental_skills_only_for_acquisition(acquisition):
         runners = find_nodes(resolve_bringup(profile=profile, skill_acquisition=acquisition), name='skill_runner')
         assert len(runners) == 1 and runners[0]['respawn']
         assert runners[0]['parameters']['allow_experimental'] is (acquisition == 'true')
+        assert runners[0]['parameters']['base_odometry_topic'] == ('/odom' if profile == 'sim' else '/wheel/odometry')
 
 
 def test_runner_uses_the_policy_environment_without_importing_torch_at_startup(monkeypatch, tmp_path):

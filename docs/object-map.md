@@ -22,6 +22,8 @@ are in `config/spatial_memory.yaml` (`objects_*`).
 A stored observation gives an image box, the camera and the capture-time
 `map_pose`. Each detection is placed by the first method that applies; a
 detection no method can place creates nothing.
+Ingestion requires the camera's active optical frame and the exact model and
+proposal revision published by the perception node.
 
 | Method | What it uses | Uncertainty reported | Accuracy class |
 | --- | --- | --- | --- |
@@ -61,7 +63,7 @@ only measurements.
 Because the position is stored relative to an anchor, an entry needs no
 revision to stay placeable: it follows a loop closure without being seen again,
 follows a relinked anchor and a map merge, and outlives the pruning of the
-revision it was made in. The tables are version 3 of the spatial database;
+revision it was made in. The tables are version 4 of the spatial database;
 offline restore prepares older databases while preserving their cartography.
 
 ## Association
@@ -79,7 +81,7 @@ Then:
 
 | Candidates | Result |
 | --- | --- |
-| exactly one | The entry is updated. Two points of the same class are fused by inverse variance, never below `objects_min_sigma_m`. A qualified position replaces an unqualified one and is never changed by one. A bearing confirms a point without moving it. |
+| exactly one | The latest qualified measurement supplies the position and uncertainty as a single observation. Two inferred points are fused by inverse variance, with `objects_min_sigma_m` as a floor. A bearing confirms a point without moving it. |
 | none | A new entry. |
 | two or more, or two detections claiming one entry | Nothing is updated or created; `ambiguous` is recorded on each candidate. |
 
@@ -184,10 +186,12 @@ region and near nothing.
 
 `navigate` resolves an object ID to a standoff pose only for a `present`
 entry with recent qualified metric evidence in the active map revision. The
-`metric_observation` field records the observation ID and capture time that
+`metric_observation` field records the observation ID, capture time, camera,
+model digest and proposal revision that
 support the position. An inferred sighting can update `last_seen_unix_sec`
 without refreshing the metric evidence. Retained landmarks with no recorded
-metric provenance need a new measurement before becoming motion targets. The
+metric provenance, retired instruments or expired supporting observations need
+a new measurement before becoming motion targets. The
 object query resolves `object_id` directly. See
 [navigation targets](robot-tasks.md#navigation-targets) for the full set of
 refusals and recovery hints.

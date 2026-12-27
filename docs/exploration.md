@@ -1,10 +1,9 @@
 # Mapping and exploration from ROS or MCP
 
-Normal visual-SLAM bringup starts `robot_explorer` with the rest of the repository
-stack. It stays idle until an explicit goal arrives on `/robot/explore`, whose
-type is `lekiwi_rmf/action/Explore`. AMCL has no exploration server; fixed-map
-and RMF configurations refuse exploration. There is no startup movement or
-change to arming, disarming, stow, payload acceptance or production speeds.
+Normal visual-SLAM bringup starts `robot_explorer` with the rest of the stack.
+It stays idle until a managed `explore` task is submitted. The task gateway
+reserves the base, dispatches the internal `/robot/explore` action, and records
+the result and stop proof. Fixed-map and RMF profiles refuse exploration.
 
 Start attended exploration with the default ten-metre radius from the starting
 robot pose, for at most 15 minutes:
@@ -19,7 +18,8 @@ space and prints stage changes and the terminal result. A workspace containing
 a managed `current` release selects that release, including `LEKIWI_WS=~/lekiwi_ws`.
 Python imports use
 the selected installation, avoiding source packages hiding generated ROS types.
-Ctrl-C requests cancellation of its own goal. To select another workspace:
+Ctrl-C requests cancellation of the printed task ID through the gateway. To
+select another workspace:
 
 ```bash
 LEKIWI_WS=/path/to/workspace scripts/explore.sh
@@ -29,12 +29,10 @@ The operator must remain at the motor-power stop with the accepted payload and
 folded arm. The robot must fit through the planned route; braking protection
 reduces speed when the moving body would approach an obstacle.
 
-To set reduced limits or search frontiers only, source `scripts/setup.bash` and
-use the existing ROS action directly:
+Set reduced limits or restrict exploration to frontiers through the same CLI:
 
 ```bash
-ros2 action send_goal /robot/explore lekiwi_rmf/action/Explore \
-  '{revisit_known: true, max_duration_sec: 0.0, max_radius_m: 0.0}' --feedback
+scripts/explore.sh --frontiers-only --duration 120 --radius 3
 ```
 
 `revisit_known: false` searches frontiers only. `true` first searches reachable
@@ -46,9 +44,8 @@ and failed target counts, and known map area in the bounded region.
 
 ## Exploring a region
 
-`region_x`, `region_y` and `region_radius_m` (the task API's
-`region {x, y, radius_m}`) name a map-frame disk to map; a zero radius means no
-region. Only frontiers inside the disk are chosen, `revisit_known` visits only
+The task API's `region {x, y, radius_m}` names a map-frame disk to map. Omit it
+to map the whole motion bound. Only frontiers inside the disk are chosen, `revisit_known` visits only
 its observation poses inside it, and `mapped_area_m2` counts the disk. The view of
 a frontier may stand up to `observation_distance_m` outside the disk, and the
 route there crosses already-known free space, planned by `ExploreKnown` as always.
@@ -68,8 +65,7 @@ the task ends incomplete with `no known free space connects the robot to the
 region` instead of reporting an unobserved region as observed.
 
 ```bash
-ros2 action send_goal /robot/explore lekiwi_rmf/action/Explore \
-  '{region_x: 3.2, region_y: -1.5, region_radius_m: 2.0}' --feedback
+scripts/explore.sh --region 3.2 -1.5 2.0
 ```
 
 `max_duration_sec` and `max_radius_m` equal to zero select the tracked defaults
@@ -205,18 +201,17 @@ budget to cover processing, transport and inter-update gaps (the latest observat
 exceeded 2.5 seconds in a live timing sample). TF and motion-permission inputs retain
 the one-second task budget; the independent production motion guards are unchanged.
 
-To cancel the sole active exploration through standard ROS action services:
+Inspect or cancel one journaled exploration by its printed task ID:
 
 ```bash
-ros2 service call /robot/explore/_action/cancel_goal action_msgs/srv/CancelGoal '{}'
+scripts/explore.sh --status TASK_ID
+scripts/explore.sh --cancel TASK_ID
 ```
 
-The zero UUID/stamp selects all goals on this action, which accepts only one
-at a time. Cancellation waits for the owned Nav2 goal to reach a terminal
-status. If acknowledgment is delayed beyond the bounded cleanup deadline, the
-result explicitly reports that the stop is unconfirmed, blocks further
-exploration, and cancels a late acceptance when it arrives. Normal SIGINT and
-SIGTERM keep DDS alive for that cleanup before shutting the server down.
+The gateway sends cancellation only to the recorded task. The executor waits
+for its owned Nav2 goal to stop. If cleanup cannot confirm the stop, the
+gateway reports `stop: uncertain` and keeps the base reservation. A late Nav2
+acceptance is canceled by the executor or independent guard.
 
 An independent `exploration_owner_guard` watches each Explorer-generated Nav2
 UUID with a one-second wall-time ownership lease. The Explorer obtains its
@@ -227,10 +222,11 @@ Ordinary Nav2 client UUIDs are unaffected. The mux, merged SLAM cloud, Explorer 
 owner guard restart after an unexpected exit; permission and sensor leases still
 apply during recovery.
 
-`scripts/explore.sh` returns 0 only for a successful action result, 1 for an
-aborted/canceled result, 2 for rejection, unavailable peers or an unconfirmed stop,
-and 130 after Ctrl-C confirms cancellation. Discovery and cancellation are bounded;
-the server owns the configured task duration. `/diagnostics`, status
+For a submit, `scripts/explore.sh` returns 0 on success, 1 for a confirmed stop
+with failed or canceled execution, 2 for rejection, gateway unavailability or
+an unconfirmed stop, and 130 after Ctrl-C confirms cancellation. `--cancel`
+returns 0 once the gateway confirms the stop. `--status` prints the task view.
+The executor owns the configured task duration. `/diagnostics`, status
 `lekiwi/exploration`, exposes current readiness, stage and the last refusal reason.
 Paused feedback updates when the blocking cause changes.
 Permission pauses distinguish missing, stale and denied inputs. A denied base
@@ -238,16 +234,15 @@ permission includes the supervisor's fault when its diagnostics are fresh, such
 as `denied base_motion_permitted: depth_stream: stale`.
 This detail is informational; permission still comes from the supervisor and
 the task resumes only after its inputs recover.
-The client waits for fresh operational readiness before sending its goal, rather
-than treating action-server discovery as proof that SLAM and safety inputs are
-ready. If a restarted server reports idle while the old result request remains
-unanswered, the client queries that exact goal again. An unknown goal counts as
-stopped only after its original
-acceptance and fresh idle prerequisites, including the independent ownership
-guard, are confirmed. The client then resumes the saved task with
-`resume_task_id` set to the original accepted goal UUID's 32 lowercase hex digits.
-No task resumes merely because the server starts. A running client requests the
-continuation, after the ownership guard confirms the old navigation has stopped.
+If a response is lost, inspect the same ID. A repeated submit with `--task-id`
+and the same parameters returns the journaled admission. The CLI stops waiting
+when the gateway reports uncertainty and displays the ID for status or
+cancellation. Continuation is explicit and requires the earlier task to have a
+confirmed stop and a checkpoint ID:
+
+```bash
+scripts/explore.sh --resume TASK_ID
+```
 
 Checkpoints next to the mapping database retain the original center, radius,
 deadline, region, visited/deferred targets, retry pass and preceding mapping mode.
@@ -259,10 +254,13 @@ superseded checkpoint, changed host boot, another map, or reduced configuration
 limits refuse continuation. The checkpoint records the `map_ref` that
 [spatial memory](spatial-memory.md) publishes on `/robot/spatial/revision`; its
 centre and progress points are coordinates of that map, so a resume is refused
-when RTAB-Map has since started another map or the identity is not published. Cancellation and ordinary terminal results remove the checkpoint;
-server shutdown preserves it for a running client's continuation. The optional
-resume request uses zero duration/radius, no region and the original `revisit_known`
-setting; the saved task keeps its region.
+when RTAB-Map has since started another map or the identity is not published.
+Cancellation and ordinary terminal results remove the checkpoint. Server
+shutdown preserves it for an explicit continuation. The managed task view
+reports `exploration_checkpoint_id`, the identifier the executor expects if
+the checkpoint still exists. `--resume` submits a new managed task with that
+checkpoint ID and the original `revisit_known` setting. The checkpoint supplies
+its saved bounds and region.
 
 ## Mapping lifecycle and quotas
 

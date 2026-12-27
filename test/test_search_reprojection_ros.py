@@ -26,6 +26,7 @@ from std_msgs.msg import String
 from tf2_ros import Buffer
 
 from lekiwi_rmf.object_cameras import camera_bindings
+from lekiwi_rmf.perception_query import make_query
 from lekiwi_rmf.spatial_anchors import SCHEMA as SPATIAL_SCHEMA
 from lekiwi_rmf.search_evidence import SearchEvidence
 from lekiwi_rmf.spatial_memory_node import SpatialMemory
@@ -159,10 +160,11 @@ class Store(Node):
             sequence = len(self.records) + 1
             self.records.append({
                 'schema': 1, 'id': hashlib.sha256(str(sequence).encode()).hexdigest(), 'sequence': sequence,
-                'camera_id': 'front', 'frame_id': self.binding['optical_frame'],
+                'camera_id': 'front', 'frame_id': self.binding['optical_frame'], 'camera_sha256': self.binding['sha256'],
+                'input_quality': {'flags': []},
                 'stamp': {'sec': stamp, 'nanosec': 0}, 'model_sha256': MODEL, 'profile': {'revision': PROFILE_REVISION}, 'stationary': True,
                 'grounding': 'camera_position', 'map_pose': map_pose,
-                'vocabulary': 'open', 'query': {'labels': list(query)},
+                'vocabulary': 'open', 'query': make_query(query).document(),
                 'detections': [{'label': 'cup', 'score': 0.9, 'bbox': [300.0, 200.0, 40.0, 40.0], 'position': {
                     'mode': 'camera', 'xyz': [0.0, 0.0, 1.0], 'frame_id': self.binding['optical_frame'],
                     'uncertainty_m': 0.02}}]})
