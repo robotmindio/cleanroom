@@ -503,10 +503,19 @@ manipulation, docking, unrestricted unattended operation or learned skills.
 
 
 The operator robot belongs to Fiber's `default` tenant, matching the human
-Fiber UI session. The Rosbridge plugin owns the default tenant's
-`routes.d/robot.yaml` workflow. For a separate database tenant, install the
-tracked single-rule `config/fiber_robot_tasks.yaml` through Fiber's
-`append_workflow` operation. Invoke `robot-task-submit` with a stable
+Fiber UI session. The Rosbridge plugin owns
+[`robot-task-submit` and `robot-l2-approval-check`](https://github.com/robotmindio/robotmind/blob/main/fiber-core/plugins/fiber-plugin-rosbridge/src/fiber_plugin_rosbridge/routes.d/robot.yaml).
+A separate tenant opts into the same workflow through its
+[Fiber manifest](https://github.com/robotmindio/robotmind/blob/main/company/docs/schema.md#ref-syntax)
+with `ref: fiber-workflows:robot-task-submit`. Use
+`ref: fiber-workflows:robot-l2-approval-check` if the tenant needs the
+read-only approval check. During the coordinated cutover, remove any stored
+tenant rules with those names after confirming the corresponding manifest refs
+are active. A stored rule takes precedence over its manifest reference. Read
+`GET /workflows` in the tenant and confirm that `robot-task-submit` exposes
+one `parameters` input of form kind `object`.
+
+Invoke `robot-task-submit` with a stable
 `task_id`, a `capability` and a `parameters` object. For a moving search,
 use `capability: search` and supply the object label in `parameters.query`.
 The connector sends the supplied parameters through task schema 2. The
@@ -531,7 +540,7 @@ Fiber's action descriptions and `rosbridge.capabilities`, then submits with
 `rosbridge.tasks.submit` (no arguments required). Fiber selects the authenticated
 tenant's configured robot, defaults capability to `explore`, derives an omitted
 task ID from its existing idempotency context and returns it for observation.
-A structured `parameters` object is preferred to JSON strings in direct calls.
+A direct call that sets `parameters` supplies an object.
 The tracked workflow remains the path for durable approval when policy gates.
 
 No exploration parameters means `revisit_known=false`, empty `resume_task_id`,
