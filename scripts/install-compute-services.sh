@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install the compute-side boot service (lekiwi-stack.service): the ROS
-# bringup -- Nav2, RTAB-Map, MoveIt, RMF, rosbridge -- wherever it should run. The
+# bringup -- Nav2, RTAB-Map, MoveIt, rosbridge -- wherever it should run. The
 # robot's own computer and a separate desk machine are both fine, and the
 # device half (motors + cameras) can sit on either one.
 #
@@ -8,7 +8,7 @@
 #        [--service-user USER] [--workspace PATH] [--curve-dir PATH] [--no-start]
 #   no --remote and no LEKIWI_ROBOT_HOST in .env: the device side runs here too; the stack is
 #                 ordered after lekiwi-host.service and starts once its ZMQ
-#                 port answers (profile:=wired).
+#                 port answers. Sensors stream over loopback (profile:=split).
 #   --remote    : motors and cameras live on DEVICE_ADDR instead; compressed
 #                 frames stream from there and relays in the bringup expand
 #                 them into the same canonical topics. The device-side LD06
@@ -81,8 +81,6 @@ resolve_service_paths "$WORKSPACE_ARG" "" true false
   CURVE_DIR_ARG=$LEKIWI_SERVICE_HOME/.config/lekiwi/curve
 
 host_unit="$UNIT_DIR/lekiwi-host.service"
-cameras_unit="$UNIT_DIR/lekiwi-cameras.service"
-lidar_unit="$UNIT_DIR/lekiwi-lidar.service"
 topology_dir="$UNIT_DIR/lekiwi-stack.service.d"
 topology_conf="$topology_dir/topology.conf"
 
@@ -114,32 +112,17 @@ else
   printf -v topology '%s\n' "[Unit]" "Requires=lekiwi-host.service" \
     "PartOf=lekiwi-host.service" "After=lekiwi-host.service"
   install_unit_config "$topology_conf" lekiwi-stack.service "$topology"
-  if [[ -f $cameras_unit ]]; then
-    # The camera publisher service owns this machine's USB cameras. Letting the
-    # stack open them again would fight it for the devices (v4l2 allows one
-    # reader), so the stack takes the same compressed stream a remote machine
-    # would -- over loopback.
-    log "Camera publisher service found here: stack takes its frames over"
-    log "loopback, so each USB device keeps exactly one reader."
-    STACK_ARGS="profile:=split remote_ip:=127.0.0.1"
-  else
-    if [[ ! -f $host_unit ]]; then
-      log "No device services here yet. If the motors and cameras end up on"
-      log "this machine, also run: scripts/install-device-services.sh"
-      log "Until something answers on :5555 the stack will keep retrying."
-    fi
-    # The standard device installer owns the LD06 serial port through its
-    # service, even when this compute stack shares the same machine.
-    [[ -f $lidar_unit ]] && STACK_ARGS="profile:=wired-lidar-service" || STACK_ARGS="profile:=wired"
+  if [[ ! -f $host_unit ]]; then
+    log "No local device services yet. Run scripts/install-device-services.sh on this host."
   fi
+  # The device services own each USB device and the motor bus even on this host.
+  STACK_ARGS="profile:=split remote_ip:=127.0.0.1"
 fi
 
 # Device sensors cross the network through the mutual-TLS zenoh bridge; make sure both
 # ends have their identities (a no-op once they are installed).
-if [[ $STACK_ARGS == profile:=split* || $STACK_ARGS == profile:=wired-lidar-service ]]; then
-  log "Ensuring the zenoh bridge TLS identities"
-  as_root "$PROJECT_ROOT/scripts/setup-zenoh-tls.sh" --user "$LEKIWI_SERVICE_USER" "${REMOTE:-local}"
-fi
+log "Ensuring the zenoh bridge TLS identities"
+as_root "$PROJECT_ROOT/scripts/setup-zenoh-tls.sh" --user "$LEKIWI_SERVICE_USER" "${REMOTE:-local}"
 
 [[ -z $curve_args ]] || STACK_ARGS="${STACK_ARGS:+$STACK_ARGS }$curve_args"
 
@@ -153,12 +136,8 @@ fi
 
 if [[ -n $REMOTE ]]; then
   log "Installing lekiwi-stack.service (--remote $REMOTE, device LD06)"
-elif [[ $STACK_ARGS == profile:=split* ]]; then
-  log "Installing lekiwi-stack.service (camera and lidar services over loopback)"
-elif [[ $STACK_ARGS == profile:=wired-lidar-service* ]]; then
-  log "Installing lekiwi-stack.service (local cameras and lidar service)"
 else
-  log "Installing lekiwi-stack.service (local cameras)"
+  log "Installing lekiwi-stack.service (camera and lidar services over loopback)"
 fi
 # A changed resource slice applies to the stack only after it restarts.
 slice_before=$(as_root sha256sum "$UNIT_DIR/lekiwi.slice" 2>/dev/null || true)

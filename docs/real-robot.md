@@ -93,10 +93,9 @@ the installer.
 
 ## Boot services
 
-The bringup splits into services named for what they own rather than which
-computer they run on. Every topology works: everything on the robot's
-computer, devices there and compute on a desk machine, or a wired robot with
-both on one desktop.
+The managed stack uses the split profile. Device and compute services can run
+on the same host over loopback or on separate hosts. Manual wired bringup is
+available for commissioning through `scripts/up.sh`.
 
 ```bash
 scripts/install-device-services.sh          # where motors and cameras plug in
@@ -153,13 +152,11 @@ Units installed:
 
 The compute installer picks the topology:
 
-- without arguments it assumes the device side is this same machine and
-  orders itself after the host, starting only once its ZMQ port answers. If a
-  `lekiwi-cameras.service` is installed here too, the stack takes that
-  service's compressed frames over loopback (`profile:=split`) — v4l2
-  allows one reader per camera, and the service already holds them. If only
-  the lidar service is installed, the installer selects `profile:=wired-lidar-service`
-  so the stack opens the cameras locally and consumes the lidar stream;
+- without a device address it runs `profile:=split remote_ip:=127.0.0.1`
+  and orders the stack after the local motor service. Install the device
+  services first so each camera and the lidar have one publisher over loopback.
+  A host that previously used a managed wired profile needs those services
+  before rerunning the compute installer.
 - with `--remote <device-address>` it reaches a host on another machine;
   rate-limited compressed camera previews, the compact Astra cloud, and the
   device LD06's `/pi/lidar/scan` arrive through the zenoh bridge; image relays

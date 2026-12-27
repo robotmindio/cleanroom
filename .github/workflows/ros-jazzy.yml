@@ -40,14 +40,15 @@ jobs:
             python3-zmq \
             shellcheck \
             ros-jazzy-launch-testing-ament-cmake \
+            ros-jazzy-rmf-task-msgs \
             ros-jazzy-xacro
           python3 -m pip install --break-system-packages ruff==0.15.9
           rosdep update
-          # Free Fleet, Astra, and the LD06 driver are pinned and built by the
+          # Astra and the LD06 driver are pinned and built by the
           # repository installer; none is an apt/rosdep package or needed to
           # compile this package.
           rosdep install --from-paths . --ignore-src --rosdistro jazzy -y \
-            --skip-keys "free_fleet_adapter astra_camera ldlidar_stl_ros2"
+            --skip-keys "astra_camera ldlidar_stl_ros2"
           # Match the deployed middleware/interface from scripts/setup.bash.
           printf 'CYCLONEDDS_URI=file://%s/config/cyclonedds.xml\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
       # The patched native overlay takes ~11 minutes to build and changes only

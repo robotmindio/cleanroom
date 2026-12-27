@@ -152,8 +152,7 @@ class TelemetryBridge(Node):
 
     def _connect(self) -> None:
         if mqtt is None:
-            self.get_logger().error('paho-mqtt is not installed; telemetry disabled')
-            return
+            raise RuntimeError('MQTT telemetry requires scripts/install.sh --with-mqtt')
         host = str(self.get_parameter('mqtt_host').value)
         port = int(self.get_parameter('mqtt_port').value)
         try:

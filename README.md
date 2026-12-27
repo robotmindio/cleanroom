@@ -1,18 +1,17 @@
-# LeKiwi ROS 2 + RTAB-Map SLAM + Open-RMF
+# LeKiwi ROS 2, Nav2 and RTAB-Map
 
-A shared ROS 2 Jazzy stack for running a LeKiwi mobile manipulator in Gazebo or on real hardware. Nav2 and Open-RMF see the same robot interface in both modes.
+A shared ROS 2 Jazzy stack for a LeKiwi mobile manipulator in Gazebo or on real hardware. Fiber and the robot's TaskApi use the same native Nav2 and Search executors in both modes.
 
 The usual operator commands are indexed in [`scripts/README.md`](scripts/README.md).
 Capability status and delivery epics are in [`docs/product-readiness.md`](docs/product-readiness.md);
 open acceptance work with completion conditions is in [`DEFERRED.md`](DEFERRED.md).
 
 ```text
-Open-RMF -> Free Fleet -> Nav2 -> cmd_vel_smoothed --+
-                         ^                            |-> mux -> collision monitor -> /cmd_vel_safe
-                         |                            |                              |-- Gazebo Harmonic
-                         |                            `-> manual teleop              `-- LeRobot ZMQ host -> LeKiwi
-                RTAB-Map SLAM      
-                RGB-D + LD06/Astra cloud + wheel odometry
+Fiber -> TaskApi -> Search / Nav2 -> cmd_vel_smoothed --+
+                             ^                         |-> mux -> collision monitor -> /cmd_vel_safe
+                             |     manual teleop ------+                                  |-- Gazebo
+                        RTAB-Map SLAM                                                     `-- LeKiwi
+                        RGB-D + LD06/Astra cloud + wheel odometry
 ```
 
 The package includes:
@@ -24,7 +23,7 @@ The package includes:
   the physics-actuated Gazebo arm;
 - RTAB-Map SLAM on RGB-D and the merged LD06/Astra cloud (visual registration
   refined by ICP, with proximity loop closure), using metric wheel odometry;
-- a Free Fleet adapter connecting Nav2 to Open-RMF;
+- optional Open-RMF fleet navigation and MQTT telemetry and commands;
 - a read-only Foxglove dashboard for robot, navigation, sensor, and safety telemetry;
 - optional rosbridge WebSocket access for browsers and external applications;
 - one installer for the supported development/runtime stack.
@@ -41,9 +40,9 @@ procedure are documented in [docs/safety.md](docs/safety.md).
 
 The installer supports Ubuntu 24.04 only and rejects any other platform. The robot and the workstation must run the **same** distro — ROS 2 does not guarantee cross-distro wire compatibility.
 
-## Install everything
+## Standard installation
 
-The installer uses `sudo` for apt packages, downloads pinned Free Fleet/RMF task sources, installs the Zenoh bridge in `~/.local/bin`, creates a Python virtual environment, installs LeRobot, and builds the workspace. It adds an idempotent, marked setup block to `~/.bashrc`; when zsh is the login shell or `~/.zshrc` already exists, it adds the same block there. The block remembers the chosen workspace unless `LEKIWI_WS` is already set. Remove that marked block to opt out of automatic setup.
+The installer uses `sudo` for apt packages, installs the Zenoh bridge in `~/.local/bin`, and sets up the ROS and LeRobot environments. It adds a marked setup block to `~/.bashrc` and to `~/.zshrc` when applicable. The block remembers the chosen workspace unless `LEKIWI_WS` is already set. Remove it to opt out of automatic setup. Fleet and MQTT dependencies are installed only with `--with-rmf` and `--with-mqtt`, respectively.
 
 ```bash
 chmod +x scripts/install.sh
@@ -59,23 +58,20 @@ export LEKIWI_WS=$HOME/robot_ws
 source scripts/setup.bash
 ```
 
-Rerunning the installer is safe. It stops if a managed source checkout contains local changes, except for the one verified LD06 build patch the installer itself reapplies.
+Rerunning the installer preserves the workspace. Managed checkouts must match the pinned source and the repository's tracked patches.
 
 Installed upstream components are pinned where compatibility matters:
 
 | Component | Installed version |
 | --- | --- |
-| ROS/Gazebo/Open-RMF/RTAB-Map | Current Jazzy apt packages |
+| ROS/Gazebo/RTAB-Map | Current Jazzy apt packages |
 | LeRobot | 0.6.1 |
 | Zenoh Python + ROS bridge | 1.5.0 |
-| Free Fleet | Pinned commit from its Jazzy-supported branch |
-| RMF task CLI | rmf_demos 2.3.0 |
 
 Confirm the environment after installation:
 
 ```bash
 ros2 pkg prefix lekiwi_rmf
-ros2 pkg prefix free_fleet_adapter
 ros2 pkg prefix rtabmap_slam
 zenoh-bridge-ros2dds --version
 python -c 'import numpy; print(numpy.__version__)'   # must be 1.x
@@ -84,7 +80,7 @@ python -c 'import numpy; print(numpy.__version__)'   # must be 1.x
 
 LeRobot lives in a second virtualenv, `.venv-lerobot`, and is deliberately absent
 from the ROS environment: it requires `numpy>=2`, while ROS 2 Jazzy's compiled
-extensions are built against numpy 1.26, and mixing them segfaults `rmf_adapter`.
+extensions are built against numpy 1.26.
 `bringup.launch.py` runs the hardware driver against `.venv-lerobot` on its own.
 See [HARDWARE.md](HARDWARE.md).
 
@@ -166,7 +162,9 @@ ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
   '{pose: {header: {frame_id: map}, pose: {position: {x: 0.3, y: 0.0}, orientation: {w: 1.0}}}}'
 ```
 
-RMF is opt-in because it connects the robot to a fleet graph. It is only valid
+For a qualified fleet deployment, install the pinned Free Fleet adapter and RMF
+task CLI with `scripts/install.sh --with-rmf` (add `--simulation` for a simulation-only
+workspace). RMF is only valid
 with `localization:=amcl`, `slam_mode:=localization` and an approved map bundle; the checked-in
 synthetic development bundle cannot start RMF. After installing a surveyed
 bundle, start the managed simulation with its manifest:
@@ -311,8 +309,8 @@ map -> odom -> base_footprint -> base_link -> ld06_body -> laser
 | `/scan` | Gazebo, `free_space.py`, or the LD06 driver (`laser_source`) | Nav2 and `slam_cloud` |
 | `/camera/depth/points` | Astra cloud filter (device or local) | MoveIt, `slam_cloud`, safety supervisor |
 | `/slam/cloud` | `slam_cloud` (LD06 scan plus Astra obstacle band) | RTAB-Map |
-| `map -> odom` | RTAB-Map or AMCL | Nav2 and Free Fleet |
-| `/navigate_to_pose` | Nav2 action server | Free Fleet through Zenoh |
+| `map -> odom` | RTAB-Map or AMCL | Nav2 |
+| `/navigate_to_pose` | Nav2 action server | Task Gateway, or Free Fleet when RMF owns navigation |
 | `safety/driver_state` | `lekiwi_driver` | Safety supervisor |
 | `safety/supervisor_state` | Safety supervisor | Operator/automation |
 | `safety/base_motion_permitted` | Safety supervisor | Mux and driver interlock |

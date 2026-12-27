@@ -68,6 +68,12 @@ MoveIt, perception, and the local safety supervisor. Fiber owns goal admission,
 the operator view, and outcome verification. The supported operator routes
 submit motion to the same `/robot/tasks/v2/submit` service.
 
+The standard compute and simulation installations omit the RMF and MQTT
+dependencies. Install them for deployments that use the corresponding
+integration with `scripts/install.sh --with-rmf` or `scripts/install.sh --with-mqtt`.
+RMF takes authority over base navigation and disables native Search and Explore.
+The MQTT bridge forwards its allowed commands through the native TaskApi.
+
 | Surface | Operator or maintainer use |
 | --- | --- |
 | Fiber dashboard, MCP, and deployed connector | Managed tasks, cancellation receipts, and evidence-backed results |
