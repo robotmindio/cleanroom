@@ -18,7 +18,6 @@ import yaml
 from rclpy.duration import Duration
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.task import Future
-from rmf_task_msgs.msg import ApiRequest, ApiResponse
 
 from lekiwi_rmf.srv import GetRmfTask
 from lekiwi_rmf.task_journal import TERMINAL
@@ -86,8 +85,14 @@ class RmfNavigation:
     """Read native booking receipts and cancel by the original booking identity."""
 
     def __init__(self, node, fleet_config):
+        try:
+            from rmf_task_msgs.msg import ApiRequest, ApiResponse
+        except ImportError as error:
+            raise RuntimeError('RMF navigation requires scripts/install.sh --with-rmf') from error
+
         self.fleet, self.robot = fleet_identity(fleet_config)
         self._node = node
+        self._request_type = ApiRequest
         self._requests = self._publisher()
         qos = QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         node.create_subscription(ApiResponse, '/task_api_responses', self._response, qos)
@@ -100,7 +105,7 @@ class RmfNavigation:
     def _publisher(self):
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          lifespan=Duration(seconds=1.0))
-        return self._node.create_publisher(ApiRequest, '/task_api_requests', qos)
+        return self._node.create_publisher(self._request_type, '/task_api_requests', qos)
 
     def available(self):
         return self._receipts.service_is_ready() and self._requests.get_subscription_count() > 1
@@ -110,7 +115,7 @@ class RmfNavigation:
         # so a newly discovered adapter cannot replay a previous booking from DDS.
         publisher = self._requests
         try:
-            publisher.publish(ApiRequest(request_id=identifier, json_msg=json.dumps(payload)))
+            publisher.publish(self._request_type(request_id=identifier, json_msg=json.dumps(payload)))
             publisher.wait_for_all_acked(Duration(seconds=.3))
         finally:
             self._node.destroy_publisher(publisher)
@@ -147,7 +152,7 @@ class RmfNavigation:
 
     def _response(self, message):
         identifier = message.request_id
-        if message.type != ApiResponse.TYPE_RESPONDING or len(message.json_msg) > 65536:
+        if message.type != message.TYPE_RESPONDING or len(message.json_msg) > 65536:
             return
         if not BOOKING.fullmatch(identifier) and identifier not in self._pending:
             return

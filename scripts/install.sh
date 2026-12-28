@@ -19,18 +19,24 @@ source "$PROJECT_ROOT/scripts/thirdparty-common.sh"
 source "$PROJECT_ROOT/scripts/lib/service-install-common.sh"
 load_lekiwi_env "$PROJECT_ROOT/.env"
 
-if [[ ${1:-} == --help ]]; then
-  printf 'Usage: LEKIWI_WS=/path/to/workspace %s [--simulation]\n' "$0"
-  printf '  --simulation  install the Gazebo/ROS stack without the LeRobot hardware environment\n'
-  exit 0
-fi
 install_mode=full
-[[ $# -le 1 ]] || die "unknown argument: $2"
-case ${1:-} in
-  '') ;;
-  --simulation) install_mode=simulation ;;
-  *) die "unknown argument: $1" ;;
-esac
+install_rmf=false
+install_mqtt=false
+while (( $# )); do
+  case $1 in
+    --simulation) install_mode=simulation ;;
+    --with-rmf) install_rmf=true ;;
+    --with-mqtt) install_mqtt=true ;;
+    --help)
+      printf 'Usage: LEKIWI_WS=/path/to/workspace %s [--simulation] [--with-rmf] [--with-mqtt]\n' "$0"
+      printf '  --simulation  install the Gazebo/ROS stack without the LeRobot hardware environment\n'
+      printf '  --with-rmf    install the optional Open-RMF fleet integration\n'
+      printf '  --with-mqtt   install the optional MQTT bridge dependency\n'
+      exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+  shift
+done
 
 # shellcheck disable=SC1091
 source /etc/os-release
@@ -80,7 +86,7 @@ apt_get install -y \
 
 install_ros_apt_source
 
-log "Installing ROS 2 ${ROS_DISTRO}, Nav2, Gazebo, RTAB-Map, and Open-RMF"
+log "Installing ROS 2 ${ROS_DISTRO}, Nav2, Gazebo, and RTAB-Map"
 apt_get update
 if dpkg-query -W -f='${Status}' python3-paraview 2>/dev/null | grep -q 'ok installed'; then
   die "Ubuntu ParaView conflicts with RTAB-Map's python3-vtk9; remove it first: sudo apt-get remove paraview python3-paraview"
@@ -91,7 +97,6 @@ apt_get install -y \
   "ros-$ROS_DISTRO-nav2-bringup" \
   "ros-$ROS_DISTRO-navigation2" \
   "ros-$ROS_DISTRO-moveit" \
-  "ros-$ROS_DISTRO-rmf-dev" \
   "ros-$ROS_DISTRO-rmw-cyclonedds-cpp" \
   "ros-$ROS_DISTRO-rqt-image-view" \
   "ros-$ROS_DISTRO-topic-tools" \
@@ -114,6 +119,12 @@ apt_get install -y \
   python3-zmq \
   psmisc \
   v4l-utils
+if [[ $install_rmf == true ]]; then
+  apt_get install -y "ros-$ROS_DISTRO-rmf-dev"
+fi
+if [[ $install_mqtt == true ]]; then
+  apt_get install -y python3-paho-mqtt
+fi
 
 if [[ $(dpkg-query -W -f='${Version}' foxglove-studio 2>/dev/null || true) == "$FOXGLOVE_VERSION" ]]; then
   log "Foxglove Desktop $FOXGLOVE_VERSION is already installed"
@@ -150,17 +161,21 @@ done
 
 mkdir -p "$WORKSPACE/src" "$HOME/.local/bin"
 
-log "Fetching pinned Free Fleet and RMF task tools"
-checkout_with_patches free_fleet https://github.com/open-rmf/free_fleet.git \
-  "$WORKSPACE/src/free_fleet" "$FREE_FLEET_REV"
-checkout_pinned https://github.com/open-rmf/rmf_demos.git "$WORKSPACE/src/rmf_demos" "$RMF_DEMOS_REV"
+extra_source_paths=()
+extra_packages=()
+if [[ $install_rmf == true ]]; then
+  log "Fetching pinned Free Fleet and RMF task tools"
+  checkout_with_patches free_fleet https://github.com/open-rmf/free_fleet.git \
+    "$WORKSPACE/src/free_fleet" "$FREE_FLEET_REV"
+  checkout_pinned https://github.com/open-rmf/rmf_demos.git "$WORKSPACE/src/rmf_demos" "$RMF_DEMOS_REV"
+  extra_source_paths+=("$WORKSPACE/src/free_fleet" "$WORKSPACE/src/rmf_demos/rmf_demos_tasks")
+  extra_packages+=(free_fleet free_fleet_adapter rmf_demos_tasks)
+fi
 
 log "Fetching the pinned LDROBOT LD06 driver"
 ldlidar_source="$WORKSPACE/src/ldlidar_stl_ros2"
 checkout_with_patches ldlidar_stl_ros2 "$LDLIDAR_STL_REPOSITORY" "$ldlidar_source" "$LDLIDAR_STL_REV"
 
-extra_source_paths=()
-extra_packages=()
 if [[ $install_mode == full ]]; then
   log "Fetching the pinned Orbbec Astra Pro ROS 2 driver"
   astra_source="$WORKSPACE/src/ros2_astra_camera"
@@ -198,8 +213,8 @@ set -u
 # shellcheck disable=SC1091
 source "$WORKSPACE/.venv/bin/activate"
 python -m pip install --upgrade pip
-# ROS's compiled extensions (rmf_adapter, cv_bridge) are built against the system numpy,
-# so this venv must match it or rmf_adapter segfaults mid-run: Jazzy/Noble ships numpy
+# ROS's compiled extensions (for example cv_bridge) are built against the system numpy,
+# so this venv must match it: Jazzy/Noble ships numpy
 # 1.26. setuptools<80 is colcon-core's ceiling.
 # transforms3d 0.4.2 replaces the np.maximum_sctype call that Ubuntu's 0.4.1 makes, which
 # numpy removed in 2.0.
@@ -228,9 +243,7 @@ fi
 log "Resolving package dependencies and building the workspace"
 rosdep install --from-paths \
   "$PROJECT_ROOT" \
-  "$WORKSPACE/src/free_fleet" \
-  "$WORKSPACE/src/ldlidar_stl_ros2" \
-  "$WORKSPACE/src/rmf_demos/rmf_demos_tasks" \
+  "$ldlidar_source" \
   "${extra_source_paths[@]}" \
   --ignore-src --rosdistro "$ROS_DISTRO" -yr
 # colcon reuses each package's CMake cache. If this repository was previously built from
@@ -260,9 +273,8 @@ if (( mem_total_mb < 8000 )); then
   export MAKEFLAGS=-j1
 fi
 colcon --log-base "$WORKSPACE/log" build \
-  --base-paths "$PROJECT_ROOT" "$WORKSPACE/src/free_fleet" \
-    "$WORKSPACE/src/ldlidar_stl_ros2" "$WORKSPACE/src/rmf_demos/rmf_demos_tasks" "${extra_source_paths[@]}" \
-  --packages-select lekiwi_rmf free_fleet free_fleet_adapter ldlidar_stl_ros2 rmf_demos_tasks "${extra_packages[@]}" \
+  --base-paths "$PROJECT_ROOT" "$ldlidar_source" "${extra_source_paths[@]}" \
+  --packages-select lekiwi_rmf ldlidar_stl_ros2 "${extra_packages[@]}" \
   --build-base "$WORKSPACE/build" \
   --install-base "$WORKSPACE/install" \
   --cmake-clean-cache \
@@ -283,11 +295,14 @@ missing=()
 for exe in \
   "$WORKSPACE/install/lekiwi_rmf/lib/lekiwi_rmf/lekiwi_driver" \
   "$WORKSPACE/install/lekiwi_rmf/lib/lekiwi_rmf/camera_relay" \
-  "$WORKSPACE/install/ldlidar_stl_ros2/lib/ldlidar_stl_ros2/ldlidar_stl_ros2_node" \
-  "$WORKSPACE/install/free_fleet_adapter/lib/free_fleet_adapter/fleet_adapter.py"
+  "$WORKSPACE/install/ldlidar_stl_ros2/lib/ldlidar_stl_ros2/ldlidar_stl_ros2_node"
 do
   [[ -x $exe ]] || missing+=("$exe")
 done
+if [[ $install_rmf == true ]]; then
+  adapter="$WORKSPACE/install/free_fleet_adapter/lib/free_fleet_adapter/fleet_adapter.py"
+  [[ -x $adapter ]] || missing+=("$adapter")
+fi
 if [[ $install_mode == full ]]; then
   [[ -x "$WORKSPACE/install/astra_camera/lib/astra_camera/astra_camera_node" ]] \
     || missing+=("$WORKSPACE/install/astra_camera/lib/astra_camera/astra_camera_node")

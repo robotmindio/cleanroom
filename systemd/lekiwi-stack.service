@@ -10,9 +10,8 @@
 #     pulls in lekiwi-host.service and orders the stack after it, so the stack
 #     starts only once :5555 answers -- the wait up.sh performs by hand. This
 #     keeps both halves moving together like one ros-stop.sh invocation.
-#     When a lekiwi-cameras.service is installed here as well, the installer
-#     points the stack at it over loopback: v4l2 allows one reader per
-#     camera, and the service already holds the devices.
+#     The stack reads the device services over loopback so each camera and
+#     the lidar have one owner.
 #
 #   devices elsewhere (--remote <addr>): the base unit has no local host
 #     dependency, and
@@ -47,16 +46,14 @@ WorkingDirectory=@PROJECT_ROOT@
 # on every installer run; extra arguments (slam_mode:=localization) belong in a
 # drop-in that repeats ExecStart= with them appended.
 Environment=LEKIWI_SLEEP_INHIBITED=true
-Environment=LEKIWI_STACK_ARGS=
+Environment="LEKIWI_STACK_ARGS=profile:=split remote_ip:=127.0.0.1"
 EnvironmentFile=-/etc/default/lekiwi-stack
 ExecStart=@PROJECT_ROOT@/scripts/ros-start.sh $LEKIWI_STACK_ARGS
 # DDS transport failures must not exhaust disk through journald/rsyslog before
 # the service restart budget can contain a broken network path.
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
-# The ROS graph and RTAB-Map database write beneath the service HOME. Keep
-# that path writable; device isolation is not safe because a local deployment
-# can launch camera nodes directly.
+# The ROS graph and RTAB-Map database write beneath the service HOME.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

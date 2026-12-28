@@ -976,6 +976,8 @@ def test_standard_installers_start_and_relay_the_host_lidar_without_an_opt_in():
     device = (ROOT / "scripts" / "install-device-services.sh").read_text(encoding="utf-8")
 
     assert "--remote-lidar" not in installer
+    assert 'STACK_ARGS="profile:=split remote_ip:=127.0.0.1"' in installer
+    assert "profile:=wired" not in installer
     assert "units=(lekiwi-host.service lekiwi-lidar.service)" in device
     assert 'as_root systemctl enable --now --no-block "${units[@]}"' in device
     assert "ldlidar_stl_ros2 is unavailable; the standard device installation requires the LD06 driver" in device
