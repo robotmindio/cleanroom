@@ -166,7 +166,8 @@ def test_restore_marks_closed_observations_without_rewriting_the_source(tmp_path
                                 (original['id'],)).fetchone() == (raw,)
 
 
-def test_restore_prepares_version_2_spatial_metric_evidence(tmp_path):
+@pytest.mark.parametrize('opening_version', [2, 4])
+def test_restore_prepares_the_current_spatial_layout(tmp_path, opening_version):
     home, target = tmp_path / 'robot', tmp_path / 'replacement'
     path = store_paths(load_policy(), home)['spatial_memory']
     store_options = {'site_ref': 'home', 'observer_ref': 'lekiwi'}
@@ -175,8 +176,10 @@ def test_restore_prepares_version_2_spatial_metric_evidence(tmp_path):
         revision = store.ingest({'test:1': Transform((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))},
                                 created_at=2.0)
     with closing(sqlite3.connect(path)) as database, database:
-        database.execute('DROP TABLE object_metric_evidence')
-        database.execute('PRAGMA user_version=2')
+        if opening_version == 2:
+            database.execute('DROP TABLE object_metric_evidence')
+        database.execute('DROP INDEX poses_map_anchor')
+        database.execute(f'PRAGMA user_version={opening_version}')
     with pytest.raises(ValueError, match='prepare it through robot-data.py restore'):
         SpatialStore(path, **store_options)
     assert not verify(home)['healthy']
@@ -188,9 +191,10 @@ def test_restore_prepares_version_2_spatial_metric_evidence(tmp_path):
     with closing(SpatialStore(restored, **store_options)) as store:
         assert store.latest() == revision
         assert store.connection.execute('SELECT * FROM object_metric_evidence').fetchall() == []
+        assert store.nearest_anchor(revision, (1.0, 2.0, 3.0))[0] == 'test:1'
 
     with closing(sqlite3.connect(snapshot / 'spatial_memory.sqlite3')) as database:
-        assert database.execute('PRAGMA user_version').fetchone() == (2,)
+        assert database.execute('PRAGMA user_version').fetchone() == (opening_version,)
 
 
 @pytest.mark.parametrize('evidence', [b'\x00', 'not a binary image', 42])

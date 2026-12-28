@@ -63,7 +63,7 @@ only measurements.
 Because the position is stored relative to an anchor, an entry needs no
 revision to stay placeable: it follows a loop closure without being seen again,
 follows a relinked anchor and a map merge, and outlives the pruning of the
-revision it was made in. The tables are version 4 of the spatial database;
+revision it was made in. The tables are version 5 of the spatial database;
 offline restore prepares older databases while preserving their cartography.
 
 ## Association

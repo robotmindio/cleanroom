@@ -42,8 +42,8 @@ ROTATION_TOLERANCE_RAD = 1e-3
 # Relinks of compacted anchors form chains; a longer one is reported, never followed.
 MAX_RELINKS = 8
 
-# Version 3 adds the provenance of each qualified metric object estimate.
-SCHEMA_VERSION = 4
+# Version 5 indexes anchor references by map for bounded historical lookups.
+SCHEMA_VERSION = 5
 TABLES = '''
     CREATE TABLE IF NOT EXISTS site (site_ref TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS maps (map_ref TEXT PRIMARY KEY, created_at REAL NOT NULL,
@@ -53,6 +53,7 @@ TABLES = '''
         cause TEXT NOT NULL, session TEXT NOT NULL, observer_ref TEXT NOT NULL, anchors INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS poses (anchor_ref TEXT NOT NULL, sequence INTEGER NOT NULL,
         map_ref TEXT NOT NULL, pose TEXT, PRIMARY KEY (anchor_ref, map_ref, sequence));
+    CREATE INDEX IF NOT EXISTS poses_map_anchor ON poses(map_ref, anchor_ref);
     CREATE TABLE IF NOT EXISTS relinks (anchor_ref TEXT NOT NULL, map_ref TEXT NOT NULL,
         sequence INTEGER NOT NULL, via_anchor TEXT NOT NULL, pose TEXT NOT NULL,
         PRIMARY KEY (anchor_ref, map_ref, sequence));
@@ -283,7 +284,12 @@ class SpatialStore:
                     self._db.execute('INSERT INTO site VALUES (?)', (site_ref,))
                 elif stored[0] != site_ref:
                     raise ValueError(f'spatial store belongs to site {stored[0]!r}, not {site_ref!r}')
-            self._load_anchor_catalog()
+            self._current = {}
+            for row in self._db.execute('''SELECT p.anchor_ref, p.map_ref, p.pose FROM poses p
+                    JOIN (SELECT anchor_ref, MAX(sequence) AS sequence FROM poses GROUP BY anchor_ref) latest
+                    ON latest.anchor_ref = p.anchor_ref AND latest.sequence = p.sequence'''):
+                if row['pose'] is not None:
+                    self._current[row['anchor_ref']] = (row['map_ref'], Transform.from_dict(json.loads(row['pose'])))
         except BaseException:
             if hasattr(self, '_db'):
                 self._db.close()
@@ -291,27 +297,6 @@ class SpatialStore:
             raise
         self.session = None
         self._tables = {}
-
-    def _load_anchor_catalog(self):
-        """Seek through anchor and map keys without walking all their stored revisions."""
-        self._map_anchors = {}
-        self._current = {}
-        ref = ''
-        while (anchor := self._db.execute('SELECT anchor_ref FROM poses WHERE anchor_ref>? '
-                                         'ORDER BY anchor_ref LIMIT 1', (ref,)).fetchone()) is not None:
-            ref = anchor[0]
-            map_ref = ''
-            latest = None
-            while (owner := self._db.execute('SELECT map_ref FROM poses WHERE anchor_ref=? AND map_ref>? '
-                                            'ORDER BY map_ref LIMIT 1', (ref, map_ref)).fetchone()) is not None:
-                map_ref = owner[0]
-                row = self._db.execute('SELECT map_ref, sequence, pose FROM poses WHERE anchor_ref=? AND map_ref=? '
-                                       'ORDER BY sequence DESC LIMIT 1', (ref, map_ref)).fetchone()
-                self._map_anchors.setdefault(map_ref, set()).add(ref)
-                if latest is None or row['sequence'] > latest['sequence']:
-                    latest = row
-            if latest is not None and latest['pose'] is not None:
-                self._current[ref] = (latest['map_ref'], Transform.from_dict(json.loads(latest['pose'])))
 
     @property
     def connection(self):
@@ -441,8 +426,6 @@ class SpatialStore:
                 self._db.execute('INSERT OR REPLACE INTO relinks VALUES (?,?,?,?,?)',
                                  (ref, map_ref, sequence, nearest, json.dumps(relation.to_dict())))
             self._prune(created_at)
-        # Pruning removes superseded poses, always retaining a row for the anchor and map.
-        self._map_anchors.setdefault(map_ref, set()).update(changed, removed)
         for ref in removed:
             self._current.pop(ref, None)
         for ref, pose in changed.items():
@@ -516,8 +499,11 @@ class SpatialStore:
             return target, alignment[0].compose(self.anchor_pose(self.latest(map_ref), anchor_ref)[0]), 'merge_alignment'
 
     def _anchor_rows(self, revision, after=''):
-        """Read each anchor via the pose primary key, independent of the size of pose history."""
-        for ref in sorted(ref for ref in self._map_anchors.get(revision.map_ref, ()) if ref > after):
+        """Seek through the map's anchor keys, skipping each anchor's older pose rows."""
+        ref = after
+        while (anchor := self._db.execute('SELECT anchor_ref FROM poses WHERE map_ref=? AND anchor_ref>? '
+                                         'ORDER BY anchor_ref LIMIT 1', (revision.map_ref, ref)).fetchone()) is not None:
+            ref = anchor[0]
             row = self._pose_at(revision, ref)
             if row is not None and row['pose'] is not None:
                 yield ref, row['pose']
