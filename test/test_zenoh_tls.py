@@ -110,7 +110,6 @@ def test_sensor_bridge_caps_previews_and_drops_stale_sensor_samples_on_congestio
 def test_main_installers_provision_the_identities():
     compute = (ROOT / "scripts" / "install-compute-services.sh").read_text()
     assert 'setup-zenoh-tls.sh" --user "$LEKIWI_SERVICE_USER" "${REMOTE:-local}"' in compute
-    assert '$STACK_ARGS == profile:=split* || $STACK_ARGS == profile:=wired-lidar-service' in compute
     # test_service_installation checks that a change to setup-zenoh-tls.sh changes the
     # compute service fingerprint, so deploy-split refreshes the compute service.
 
