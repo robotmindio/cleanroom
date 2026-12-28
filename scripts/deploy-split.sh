@@ -70,17 +70,27 @@ require_clean() { # require_clean <repository> [description]
   [[ -z $(git -C "$repository" status --porcelain) ]] || die "$description has uncommitted or untracked files"
 }
 ros_setup() {
-  local pid item
-  pid=$(systemctl show -P MainPID lekiwi-stack.service)
-  [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/environ ]] || die "cannot read the running compute launcher environment"
+  local pid item deadline=$((SECONDS + 20))
+  local -a launcher_environment
+  # A simple unit becomes active before its launcher has exec'd as the service user.
+  while true; do
+    pid=$(systemctl show -P MainPID lekiwi-stack.service)
+    if [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+        { mapfile -d '' -t launcher_environment < "/proc/$pid/environ"; } 2>/dev/null &&
+        [[ -n ${launcher_environment[0]:-} ]]; then
+      break
+    fi
+    (( SECONDS < deadline )) || die "cannot read the running compute launcher environment"
+    sleep 1
+  done
   ROS_DOMAIN_ID=0
   opening_launch_contract=""
-  while IFS= read -r -d '' item; do
+  for item in "${launcher_environment[@]}"; do
     case $item in
       ROS_DOMAIN_ID=*) ROS_DOMAIN_ID=${item#*=} ;;
       LEKIWI_DEPLOYMENT_CONTRACT=*) opening_launch_contract=${item#*=} ;;
     esac
-  done < "/proc/$pid/environ"
+  done
   ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
   if [[ ! $ROS_DOMAIN_ID =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( ROS_DOMAIN_ID > 232 )); then
     die "invalid launched ROS domain"
@@ -505,14 +515,14 @@ stack_started=false
 for unit in lekiwi-host.service lekiwi-cameras.service lekiwi-lidar.service lekiwi-zenoh.service; do
   if has_device_unit "$unit" && ! remote_unit_active "$unit"; then
     log "Starting stopped $unit"
-    "${ssh_command[@]}" sudo -n /usr/bin/systemctl reset-failed "$unit"
+    reset_failed_unit "$unit" "${ssh_command[@]}"
     "${ssh_command[@]}" sudo -n /usr/bin/systemctl start "$unit"
     remote_unit_active "$unit" || die "$unit did not become active"
   fi
 done
 if ! /usr/bin/systemctl is-active --quiet lekiwi-stack.service; then
   log "Starting stopped lekiwi-stack.service"
-  sudo -n /usr/bin/systemctl reset-failed lekiwi-stack.service
+  reset_failed_unit lekiwi-stack.service
   sudo -n /usr/bin/systemctl start lekiwi-stack.service
   wait_for 120 /usr/bin/systemctl is-active --quiet lekiwi-stack.service || \
     die "lekiwi-stack.service did not become active"
@@ -606,25 +616,25 @@ if [[ $refresh_device == true ]]; then
 fi
 
 log "Starting and validating device services"
-"${ssh_command[@]}" sudo -n /usr/bin/systemctl reset-failed lekiwi-host.service
+reset_failed_unit lekiwi-host.service "${ssh_command[@]}"
 "${ssh_command[@]}" sudo -n /usr/bin/systemctl start lekiwi-host.service
 remote_unit_active lekiwi-host.service || die "lekiwi-host.service did not become active"
 for unit in lekiwi-astra.service lekiwi-cameras.service; do
   has_device_unit "$unit" || continue
-  "${ssh_command[@]}" sudo -n /usr/bin/systemctl reset-failed "$unit"
+  reset_failed_unit "$unit" "${ssh_command[@]}"
   "${ssh_command[@]}" sudo -n /usr/bin/systemctl start "$unit"
   remote_unit_active "$unit" || die "$unit did not become active"
 done
-"${ssh_command[@]}" sudo -n /usr/bin/systemctl reset-failed lekiwi-lidar.service
+reset_failed_unit lekiwi-lidar.service "${ssh_command[@]}"
 "${ssh_command[@]}" sudo -n /usr/bin/systemctl start lekiwi-lidar.service
 remote_unit_active lekiwi-lidar.service || die "lekiwi-lidar.service did not become active"
 # Restart, not start: the bridge reads its allow-list from the source tree.
-"${ssh_command[@]}" sudo -n /usr/bin/systemctl reset-failed lekiwi-zenoh.service
+reset_failed_unit lekiwi-zenoh.service "${ssh_command[@]}"
 "${ssh_command[@]}" sudo -n /usr/bin/systemctl restart lekiwi-zenoh.service
 remote_unit_active lekiwi-zenoh.service || die "lekiwi-zenoh.service did not become active"
 
 log "Starting the compute stack disarmed"
-sudo -n /usr/bin/systemctl reset-failed lekiwi-stack.service
+reset_failed_unit lekiwi-stack.service
 sudo -n /usr/bin/systemctl start lekiwi-stack.service
 wait_for 120 /usr/bin/systemctl is-active --quiet lekiwi-stack.service || \
   die "lekiwi-stack.service did not become active"

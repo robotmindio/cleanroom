@@ -20,6 +20,7 @@ reads as an object that moved.
 
 from dataclasses import dataclass
 import hashlib
+from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -41,15 +42,16 @@ ROTATION_TOLERANCE_RAD = 1e-3
 # Relinks of compacted anchors form chains; a longer one is reported, never followed.
 MAX_RELINKS = 8
 
-# Version 3 adds the provenance of each qualified metric object estimate.
-SCHEMA_VERSION = 4
+# Version 5 records the active anchor references of each retained revision.
+SCHEMA_VERSION = 5
 TABLES = '''
     CREATE TABLE IF NOT EXISTS site (site_ref TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS maps (map_ref TEXT PRIMARY KEY, created_at REAL NOT NULL,
         merged_into TEXT);
     CREATE TABLE IF NOT EXISTS revisions (sequence INTEGER PRIMARY KEY AUTOINCREMENT,
         revision TEXT NOT NULL UNIQUE, map_ref TEXT NOT NULL, parent TEXT, created_at REAL NOT NULL,
-        cause TEXT NOT NULL, session TEXT NOT NULL, observer_ref TEXT NOT NULL, anchors INTEGER NOT NULL);
+        cause TEXT NOT NULL, session TEXT NOT NULL, observer_ref TEXT NOT NULL, anchors INTEGER NOT NULL,
+        anchor_refs TEXT NOT NULL DEFAULT '[]');
     CREATE TABLE IF NOT EXISTS poses (anchor_ref TEXT NOT NULL, sequence INTEGER NOT NULL,
         map_ref TEXT NOT NULL, pose TEXT, PRIMARY KEY (anchor_ref, map_ref, sequence));
     CREATE TABLE IF NOT EXISTS relinks (anchor_ref TEXT NOT NULL, map_ref TEXT NOT NULL,
@@ -83,6 +85,28 @@ TABLES = '''
 def initialize_spatial(database):
     """Install the current cartography and object-map layout in one transaction."""
     database.executescript(f'BEGIN IMMEDIATE;{TABLES}PRAGMA user_version={SCHEMA_VERSION};COMMIT;')
+
+
+def prepare_revision_anchors(database):
+    """Derive each retained revision's membership from its existing pose history."""
+    revisions = database.execute('SELECT sequence, map_ref, anchors FROM revisions ORDER BY sequence').fetchall()
+    poses = database.execute('SELECT sequence, map_ref, anchor_ref, pose IS NOT NULL '
+                             'FROM poses ORDER BY sequence')
+    active = {}
+    pose = poses.fetchone()
+    for sequence, map_ref, expected in revisions:
+        while pose is not None and pose[0] <= sequence:
+            _, pose_map, ref, present = pose
+            anchors = active.setdefault(pose_map, set())
+            if present:
+                anchors.add(ref)
+            else:
+                anchors.discard(ref)
+            pose = poses.fetchone()
+        refs = sorted(active.get(map_ref, ()))
+        if len(refs) != expected:
+            raise ValueError(f'spatial revision {sequence} reports {expected} anchors but retains {len(refs)} poses')
+        database.execute('UPDATE revisions SET anchor_refs=? WHERE sequence=?', (json.dumps(refs), sequence))
 
 
 class SpatialError(ValueError):
@@ -395,9 +419,9 @@ class SpatialStore:
             table = {ref: (pose if ref in changed else self._current[ref][1]) for ref, pose in poses.items()}
             digest = table_digest(map_ref, previous.revision if previous else None, table)
             cursor = self._db.execute('INSERT INTO revisions (revision,map_ref,parent,created_at,cause,session,'
-                                      'observer_ref,anchors) VALUES (?,?,?,?,?,?,?,?)',
+                                      'observer_ref,anchors,anchor_refs) VALUES (?,?,?,?,?,?,?,?,?)',
                                       (digest, map_ref, previous.revision if previous else None, created_at, cause,
-                                       self.session, self.observer_ref, len(table)))
+                                       self.session, self.observer_ref, len(table), json.dumps(sorted(table))))
             sequence = cursor.lastrowid
             for ref in absorbed:
                 old = self.latest(ref)
@@ -423,11 +447,11 @@ class SpatialStore:
                 self._db.execute('INSERT INTO poses VALUES (?,?,?,NULL)', (ref, sequence, map_ref))
                 self._db.execute('INSERT OR REPLACE INTO relinks VALUES (?,?,?,?,?)',
                                  (ref, map_ref, sequence, nearest, json.dumps(relation.to_dict())))
-            for ref in removed:
-                self._current.pop(ref, None)
-            for ref, pose in changed.items():
-                self._current[ref] = (map_ref, pose)
             self._prune(created_at)
+        for ref in removed:
+            self._current.pop(ref, None)
+        for ref, pose in changed.items():
+            self._current[ref] = (map_ref, pose)
         return self.revision(digest)
 
     def _prune(self, now):
@@ -450,13 +474,16 @@ class SpatialStore:
 
     # ── anchor tables ────────────────────────────────────────────────────────
 
+    def _pose_at(self, revision, anchor_ref):
+        return self._db.execute('SELECT pose FROM poses WHERE anchor_ref=? AND map_ref=? AND sequence<=? '
+                                'ORDER BY sequence DESC LIMIT 1',
+                                (anchor_ref, revision.map_ref, revision.sequence)).fetchone()
+
     def anchor_pose(self, revision, anchor_ref):
         """``T_map_anchor`` in ``revision``, following relinks of compacted anchors."""
         relinks = []
         for _ in range(MAX_RELINKS + 1):
-            row = self._db.execute('SELECT pose FROM poses WHERE anchor_ref=? AND map_ref=? AND sequence<=? '
-                                   'ORDER BY sequence DESC LIMIT 1',
-                                   (anchor_ref, revision.map_ref, revision.sequence)).fetchone()
+            row = self._pose_at(revision, anchor_ref)
             if row is None:
                 raise SpatialError('anchor_missing', f'anchor {anchor_ref} is not in revision {revision.revision}')
             if row[0] is not None:
@@ -493,25 +520,33 @@ class SpatialStore:
             # The anchor never joined the survivor's graph; the merge transform still places it.
             return target, alignment[0].compose(self.anchor_pose(self.latest(map_ref), anchor_ref)[0]), 'merge_alignment'
 
+    def _anchor_rows(self, revision, after=''):
+        """Resolve only the active anchors recorded in the requested revision."""
+        membership = self._db.execute('SELECT anchor_refs, anchors FROM revisions WHERE sequence=? AND map_ref=?',
+                                      (revision.sequence, revision.map_ref)).fetchone()
+        if membership is None:
+            return
+        refs = json.loads(membership['anchor_refs'])
+        if not isinstance(refs, list) or len(refs) != membership['anchors']:
+            raise ValueError(f'invalid anchor membership for spatial revision {revision.revision}')
+        for ref in refs:
+            if ref <= after:
+                continue
+            row = self._pose_at(revision, ref)
+            if row is None or row['pose'] is None:
+                raise ValueError(f'spatial revision {revision.revision} lacks the recorded pose for {ref}')
+            yield ref, row['pose']
+
     def anchors(self, revision, *, after='', limit=5000):
         """One page of a revision's anchor table, ordered by reference."""
-        rows = self._db.execute('''SELECT p.anchor_ref, p.pose FROM poses p
-            JOIN (SELECT anchor_ref, MAX(sequence) AS sequence FROM poses
-                  WHERE map_ref=? AND sequence<=? AND anchor_ref>? GROUP BY anchor_ref) latest
-            ON latest.anchor_ref = p.anchor_ref AND latest.sequence = p.sequence AND p.map_ref=?
-            WHERE p.pose IS NOT NULL ORDER BY p.anchor_ref LIMIT ?''',
-                                (revision.map_ref, revision.sequence, after, revision.map_ref, limit + 1)).fetchall()
-        page = [{'anchor_ref': row[0], 'pose': json.loads(row[1])} for row in rows[:limit]]
+        rows = list(islice(self._anchor_rows(revision, after), limit + 1))
+        page = [{'anchor_ref': ref, 'pose': json.loads(pose)} for ref, pose in rows[:limit]]
         return page, len(rows) > limit
 
     def nearest_anchor(self, revision, point):
         table = self._tables.get(revision.sequence)
         if table is None:
-            rows = self._db.execute('''SELECT p.anchor_ref, p.pose FROM poses p
-                JOIN (SELECT anchor_ref, MAX(sequence) AS sequence FROM poses
-                      WHERE map_ref=? AND sequence<=? GROUP BY anchor_ref) latest
-                ON latest.anchor_ref = p.anchor_ref AND latest.sequence = p.sequence AND p.map_ref=?
-                WHERE p.pose IS NOT NULL''', (revision.map_ref, revision.sequence, revision.map_ref)).fetchall()
+            rows = list(self._anchor_rows(revision))
             if not rows:
                 raise SpatialError('anchor_missing', f'revision {revision.revision} has no anchors')
             poses = [Transform.from_dict(json.loads(row[1])) for row in rows]

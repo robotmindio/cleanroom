@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Source-only helpers for scripts/deploy-split.sh; die() comes from runtime-common.sh.
 
+reset_failed_unit() { # reset_failed_unit <unit> [ssh command...]
+  local unit=$1; shift
+  # An inactive, unloaded unit can be started, but systemd refuses to reset it.
+  if "$@" /usr/bin/systemctl is-failed --quiet "$unit"; then
+    "$@" sudo -n /usr/bin/systemctl reset-failed "$unit"
+  fi
+}
+
 transfer_device_revision() ( # transfer_device_revision <source-repo> <device-repo> <revision> <ssh command...>
   # The compute revision is already verified against origin. The device can
   # receive those same Git objects over SSH when its DNS/Internet is unavailable.

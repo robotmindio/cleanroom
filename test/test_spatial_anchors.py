@@ -218,6 +218,30 @@ def test_retention_prunes_revisions_and_reports_the_gap(tmp_path):
     store.close()
 
 
+def test_anchor_reads_do_not_scan_unrelated_pose_history(tmp_path):
+    path = tmp_path / 'spatial.db'
+    store = SpatialStore(path, site_ref='home', observer_ref='robot-a')
+    store.start_session(now=0.0)
+    historical = store.ingest(corridor(range(1, 7)), created_at=1.0)
+    for step in range(2, 66):
+        store.ingest(corridor([1, 2, 4, 5, 6, 100 + step]), created_at=float(step))
+    for step in range(66, 131):
+        store.ingest(corridor(range(20, 28), lambda i: (0.0, 0.01 * step, 0.0)), created_at=float(step))
+    store.close()
+
+    store = SpatialStore(path, site_ref='home', observer_ref='robot-a')
+    # A few indexed pose lookups fit this instruction budget even after reopening.
+    store.connection.set_progress_handler(lambda: 1, 3000)
+    try:
+        ref, pose = store.nearest_anchor(historical, (3.0, 0.0, 0.0))
+        assert ref == 'rtabmap:test:3' and pose.t == (3.0, 0.0, 0.0)
+        anchors, truncated = store.anchors(historical, after='rtabmap:test:2', limit=2)
+        assert [row['anchor_ref'] for row in anchors] == ['rtabmap:test:3', 'rtabmap:test:4']
+        assert truncated
+    finally:
+        store.close()
+
+
 def test_revision_identity_includes_its_parent():
     table = corridor(range(1, 4))
     assert table_digest('m', None, table) != table_digest('m', 'parent', table)

@@ -1237,6 +1237,7 @@ def test_deploy_rerun_resumes_a_selected_release_without_stopping_anything(
     # Everything that cuts torque or stops a service comes after the resume block.
     assert end < deploy.index("\ndisarm\n") < deploy.index("systemctl stop")
     block = deploy[start:end].replace("/usr/bin/systemctl", "systemctl")
+    helpers = (ROOT / "scripts/lib/deploy-common.sh").read_text().replace("/usr/bin/systemctl", "systemctl")
     assert not re.search(r"systemctl (stop|restart|try-restart|reboot)|^\s*disarm\b", block, re.M)
     calls = tmp_path / "calls"
     harness = r'''
@@ -1246,11 +1247,13 @@ note() { printf '%s\n' "$*" >> "$LEKIWI_TEST_CALLS"; }
 systemctl() {
   case $1 in
     is-active) [[ $inactive != *" ${*: -1} "* ]] ;;
+    is-failed) return 1 ;;
     start) note "start $2"; inactive=${inactive/ $2 / } ;;
+    *) return 2 ;;
   esac
 }
 sudo() { shift; "$@"; }
-device() { shift 3; systemctl "$@"; }
+device() { "$@"; }
 ssh_command=(device)
 device_units=(lekiwi-host.service lekiwi-lidar.service lekiwi-zenoh.service lekiwi-astra.service)
 has_device_unit() { [[ " ${device_units[*]} " == *" $1 "* ]]; }
@@ -1270,7 +1273,7 @@ release_selected=$LEKIWI_TEST_SELECTED pi_reboot_needed=$LEKIWI_TEST_REBOOT
            "LEKIWI_TEST_VALIDATION": str(validation), "LEKIWI_TEST_SELECTED": selected,
            "LEKIWI_TEST_REBOOT": reboot}
     env.pop("LEKIWI_DISARM_ON_FAILURE", None)
-    result = subprocess.run(["bash", "-c", harness + block + "note 'full restart'\ntrap - EXIT\n"],
+    result = subprocess.run(["bash", "-c", harness + helpers + block + "note 'full restart'\ntrap - EXIT\n"],
                             env=env, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
     log = calls.read_text().splitlines()

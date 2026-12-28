@@ -166,17 +166,22 @@ def test_restore_marks_closed_observations_without_rewriting_the_source(tmp_path
                                 (original['id'],)).fetchone() == (raw,)
 
 
-def test_restore_prepares_version_2_spatial_metric_evidence(tmp_path):
+@pytest.mark.parametrize('opening_version', [2, 4])
+def test_restore_prepares_the_current_spatial_layout(tmp_path, opening_version):
     home, target = tmp_path / 'robot', tmp_path / 'replacement'
     path = store_paths(load_policy(), home)['spatial_memory']
     store_options = {'site_ref': 'home', 'observer_ref': 'lekiwi'}
     with closing(SpatialStore(path, **store_options)) as store:
         store.start_session(now=1.0)
-        revision = store.ingest({'test:1': Transform((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))},
-                                created_at=2.0)
+        poses = {'test:1': Transform((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0)),
+                 'test:2': Transform((2.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))}
+        revision = store.ingest(poses, created_at=2.0)
+        latest = store.ingest({'test:2': poses['test:2']}, created_at=3.0)
     with closing(sqlite3.connect(path)) as database, database:
-        database.execute('DROP TABLE object_metric_evidence')
-        database.execute('PRAGMA user_version=2')
+        if opening_version == 2:
+            database.execute('DROP TABLE object_metric_evidence')
+        database.execute('ALTER TABLE revisions DROP COLUMN anchor_refs')
+        database.execute(f'PRAGMA user_version={opening_version}')
     with pytest.raises(ValueError, match='prepare it through robot-data.py restore'):
         SpatialStore(path, **store_options)
     assert not verify(home)['healthy']
@@ -186,11 +191,13 @@ def test_restore_prepares_version_2_spatial_metric_evidence(tmp_path):
     assert restore(snapshot, target)['verification']['healthy']
     restored = store_paths(load_policy(), target)['spatial_memory']
     with closing(SpatialStore(restored, **store_options)) as store:
-        assert store.latest() == revision
+        assert store.latest() == latest
         assert store.connection.execute('SELECT * FROM object_metric_evidence').fetchall() == []
+        assert store.nearest_anchor(revision, (1.0, 2.0, 3.0))[0] == 'test:1'
+        assert store.nearest_anchor(latest, (1.0, 2.0, 3.0))[0] == 'test:2'
 
     with closing(sqlite3.connect(snapshot / 'spatial_memory.sqlite3')) as database:
-        assert database.execute('PRAGMA user_version').fetchone() == (2,)
+        assert database.execute('PRAGMA user_version').fetchone() == (opening_version,)
 
 
 @pytest.mark.parametrize('evidence', [b'\x00', 'not a binary image', 42])

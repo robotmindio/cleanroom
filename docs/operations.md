@@ -207,7 +207,7 @@ timer runs once a day, and `stage-release.sh` refuses to start under 1 GB
 | `/robot/tasks/v2/*`, `/robot/capabilities` | `robot_tasks` | Fiber robot connector | Schema 2 task requests and original task IDs for status and cancellation |
 | Observation store (`user_version` 1), documents and `/robot/observations/*` (`schema` 1) | `object_observations` | Fiber sighting importer, search evidence | IDs are content digests; a reused ID with other content is refused |
 | `robotmind.spacetime/1` | `spatial_memory` | Knowledge spacetime memory, search | Shared conventions in [spatial memory](spatial-memory.md) |
-| `lekiwi.object_map/1` (`/robot/objects/query`; tables of spatial database version 4) | `spatial_memory` | `robot_tasks` object targets; allow-listed for Fiber | `robot_tasks` refuses an answer under another schema; versioned offline restore prepares older spatial databases |
+| `lekiwi.object_map/1` (`/robot/objects/query`; spatial database version 5) | `spatial_memory` | `robot_tasks` object targets; allow-listed for Fiber | `robot_tasks` refuses an answer under another schema; versioned offline restore prepares older spatial databases |
 | `/robot/perception/profile` (`schema` 1) | `object_detector` | search, Fiber | Every frame records the model and query revision it ran under |
 | Perception provider `/v1/infer` (`schema` 1) | RobotMind perception-provider | `object_recognition` | A response outside the pinned operating point is refused; `timings_ms` is optional |
 | Skill registry | `config/robot_skills.yaml` | `skill_runner`, `robot_tasks` | Exact field set; a malformed entry rejects the registry |

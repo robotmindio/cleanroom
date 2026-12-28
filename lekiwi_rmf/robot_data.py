@@ -26,7 +26,7 @@ from lekiwi_rmf.arm_trajectory import load_calibration
 from lekiwi_rmf.object_cameras import config_directory
 from lekiwi_rmf.object_observations import OBSERVATION_SCHEMA, initialize_observations, observation_epoch, valid_id
 from lekiwi_rmf.perception_query import observation_query_labels
-from lekiwi_rmf.spatial_anchors import SCHEMA_VERSION as SPATIAL_VERSION, initialize_spatial
+from lekiwi_rmf.spatial_anchors import SCHEMA_VERSION as SPATIAL_VERSION, initialize_spatial, prepare_revision_anchors
 from lekiwi_rmf.store_lock import lock_store, restore_fence
 from lekiwi_rmf.task_journal import CAPABILITY_RESOURCES
 from lekiwi_rmf.task_journal import SCHEMA as JOURNAL_SCHEMA
@@ -323,11 +323,16 @@ def _prepare_spatial_snapshot(staging):
             raise ValueError(f'unsupported spatial database version {version} in backup')
         if version < SPATIAL_VERSION:
             columns = {row[1] for row in database.execute('PRAGMA table_info(object_metric_evidence)')}
-            if columns:
-                with database:
+            revisions = {row[1] for row in database.execute('PRAGMA table_info(revisions)')}
+            with database:
+                if columns:
                     for name in ('model_sha256', 'profile_revision', 'camera_id'):
                         if name not in columns:
                             database.execute(f'ALTER TABLE object_metric_evidence ADD COLUMN {name} TEXT')
+                if revisions:
+                    if 'anchor_refs' not in revisions:
+                        database.execute("ALTER TABLE revisions ADD COLUMN anchor_refs TEXT NOT NULL DEFAULT '[]'")
+                    prepare_revision_anchors(database)
             initialize_spatial(database)
 
 
@@ -774,6 +779,9 @@ def _verify_paths(paths, policy, *, required, release=None, thorough=True):
                                 entry['evidence'] = _evidence(database)
                         elif name == 'spatial_memory':
                             _verify_layout(database, initialize_spatial)
+                            if database.execute("""SELECT 1 FROM revisions WHERE json_type(anchor_refs) != 'array'
+                                              OR json_array_length(anchor_refs) != anchors LIMIT 1""").fetchone():
+                                raise ValueError('a spatial revision has incomplete anchor membership')
                     entry['indexes_rebuilt'] = False
             except (sqlite3.DatabaseError, RuntimeError, ValueError) as error:
                 entry['integrity'] = f'unreadable: {error}'
