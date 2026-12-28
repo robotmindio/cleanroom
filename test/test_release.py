@@ -733,6 +733,58 @@ def test_release_check_rejects_a_stale_safety_acceptance(tmp_path):
         checker.check_safety_acceptance(source)
 
 
+@pytest.mark.parametrize('state, reset', [('inactive', ''), ('failed', 'reset-failed lekiwi-stack.service\n')])
+def test_deployment_resets_only_failed_units(state, reset):
+    script = '''
+set -eu
+source "$1"
+remote() {
+  case "$*" in
+    '/usr/bin/systemctl is-failed --quiet lekiwi-stack.service') [[ $LEKIWI_TEST_STATE == failed ]] ;;
+    'sudo -n /usr/bin/systemctl reset-failed lekiwi-stack.service') echo 'reset-failed lekiwi-stack.service' ;;
+    *) return 10 ;;
+  esac
+}
+reset_failed_unit lekiwi-stack.service remote
+'''
+    result = subprocess.run(
+        ['bash', '-c', script, '_', str(ROOT / 'scripts/lib/deploy-common.sh')],
+        env={**os.environ, 'LEKIWI_TEST_STATE': state}, capture_output=True, text=True, check=True,
+    )
+    assert result.stdout == reset
+
+
+def test_deployment_waits_for_the_compute_launcher_environment(tmp_path):
+    deploy = (ROOT / 'scripts/deploy-split.sh').read_text()
+    start = deploy.index('ros_setup() {')
+    setup = deploy[start:deploy.index('\n}\n', start) + 3]
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts/setup.bash').write_text(':\n')
+    script = '''
+set -eu
+project_root=$1
+workspace=$1
+compute_current=$1/current
+env ROS_DOMAIN_ID=27 LEKIWI_DEPLOYMENT_CONTRACT=/test/contract sleep 20 &
+launcher=$!
+trap 'kill "$launcher"' EXIT
+systemctl() {
+  if [[ -f "$workspace/first-probe" ]]; then
+    echo "$launcher"
+  else
+    touch "$workspace/first-probe"
+    echo 0
+  fi
+}
+reset_ros2_daemon() { :; }
+die() { echo "$*" >&2; exit 1; }
+''' + setup + '\nros_setup\necho "$ROS_DOMAIN_ID $opening_launch_contract"\n'
+    result = subprocess.run(
+        ['bash', '-c', script, '_', str(tmp_path)], capture_output=True, text=True, check=True, timeout=12,
+    )
+    assert result.stdout == '27 /test/contract\n'
+
+
 @pytest.mark.parametrize('arm_ok, readiness_ok, strict, expected', [
     (True, True, False, 0), (False, True, False, 1),
     (True, False, False, 1), (False, True, True, 0),
