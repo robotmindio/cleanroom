@@ -223,8 +223,9 @@ def test_anchor_reads_do_not_scan_unrelated_pose_history(tmp_path):
     store = SpatialStore(path, site_ref='home', observer_ref='robot-a')
     store.start_session(now=0.0)
     historical = store.ingest(corridor(range(1, 7)), created_at=1.0)
-    store.ingest(corridor([1, 2, 4, 5, 6]), created_at=2.0)
-    for step in range(3, 131):
+    for step in range(2, 66):
+        store.ingest(corridor([1, 2, 4, 5, 6, 100 + step]), created_at=float(step))
+    for step in range(66, 131):
         store.ingest(corridor(range(20, 28), lambda i: (0.0, 0.01 * step, 0.0)), created_at=float(step))
     store.close()
 

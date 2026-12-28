@@ -173,12 +173,14 @@ def test_restore_prepares_the_current_spatial_layout(tmp_path, opening_version):
     store_options = {'site_ref': 'home', 'observer_ref': 'lekiwi'}
     with closing(SpatialStore(path, **store_options)) as store:
         store.start_session(now=1.0)
-        revision = store.ingest({'test:1': Transform((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))},
-                                created_at=2.0)
+        poses = {'test:1': Transform((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0)),
+                 'test:2': Transform((2.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))}
+        revision = store.ingest(poses, created_at=2.0)
+        latest = store.ingest({'test:2': poses['test:2']}, created_at=3.0)
     with closing(sqlite3.connect(path)) as database, database:
         if opening_version == 2:
             database.execute('DROP TABLE object_metric_evidence')
-        database.execute('DROP INDEX poses_map_anchor')
+        database.execute('ALTER TABLE revisions DROP COLUMN anchor_refs')
         database.execute(f'PRAGMA user_version={opening_version}')
     with pytest.raises(ValueError, match='prepare it through robot-data.py restore'):
         SpatialStore(path, **store_options)
@@ -189,9 +191,10 @@ def test_restore_prepares_the_current_spatial_layout(tmp_path, opening_version):
     assert restore(snapshot, target)['verification']['healthy']
     restored = store_paths(load_policy(), target)['spatial_memory']
     with closing(SpatialStore(restored, **store_options)) as store:
-        assert store.latest() == revision
+        assert store.latest() == latest
         assert store.connection.execute('SELECT * FROM object_metric_evidence').fetchall() == []
         assert store.nearest_anchor(revision, (1.0, 2.0, 3.0))[0] == 'test:1'
+        assert store.nearest_anchor(latest, (1.0, 2.0, 3.0))[0] == 'test:2'
 
     with closing(sqlite3.connect(snapshot / 'spatial_memory.sqlite3')) as database:
         assert database.execute('PRAGMA user_version').fetchone() == (opening_version,)
