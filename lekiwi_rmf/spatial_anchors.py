@@ -464,12 +464,15 @@ class SpatialStore:
             if row[0] not in keep]
         if not stale:
             return
-        self._db.execute('DELETE FROM revisions WHERE sequence IN (%s)' % ','.join('?' * len(stale)), stale)
         oldest = self._db.execute('SELECT MIN(sequence) FROM revisions').fetchone()[0]
-        # A pose row superseded at or before the oldest retained revision is unreachable.
-        self._db.execute('''DELETE FROM poses WHERE EXISTS (SELECT 1 FROM poses newer
-            WHERE newer.anchor_ref = poses.anchor_ref AND newer.map_ref = poses.map_ref
-            AND newer.sequence > poses.sequence AND newer.sequence <= ?)''', (oldest,))
+        self._db.execute('DELETE FROM revisions WHERE sequence IN (%s)' % ','.join('?' * len(stale)), stale)
+        # New poses have higher sequences. Only advancing the oldest revision makes
+        # more pose rows unreachable, even when another map loses a newer revision.
+        if oldest in stale:
+            oldest = self._db.execute('SELECT MIN(sequence) FROM revisions').fetchone()[0]
+            self._db.execute('''DELETE FROM poses WHERE sequence < ? AND EXISTS (SELECT 1 FROM poses newer
+                WHERE newer.anchor_ref = poses.anchor_ref AND newer.map_ref = poses.map_ref
+                AND newer.sequence > poses.sequence AND newer.sequence <= ?)''', (oldest, oldest))
         self._db.execute('DELETE FROM alignments WHERE to_revision NOT IN (SELECT revision FROM revisions)')
 
     # ── anchor tables ────────────────────────────────────────────────────────
