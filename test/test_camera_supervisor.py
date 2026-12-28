@@ -88,7 +88,18 @@ def test_camera_supervisor_kills_reparented_camera_process(tmp_path):
         process.terminate()
         process.wait(timeout=8)
         stat = Path(f"/proc/{child_pid}/stat")
-        assert not stat.exists() or stat.read_text().split()[2] == "Z"
+        # The reparented child may still be scheduled as the supervisor exits
+        # after sending SIGKILL. Require it to exit within a bounded interval.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                state = stat.read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            assert time.monotonic() < deadline, "camera child survived supervisor shutdown"
+            time.sleep(0.05)
     finally:
         if process.poll() is None:
             process.terminate()
