@@ -2066,6 +2066,7 @@ echo "$*" >> "{log}"
     _executable(fakes / "sleep", "exit 0\n")
     _executable(fakes / "pgrep", "exit 1\n")
     _executable(fakes / "fuser", "exit 1\n")
+    _executable(fakes / "ss", "exit 0\n")
     home = tmp_path / "home"
     motor_file = home / ".cache/huggingface/lerobot/calibration/robots/lekiwi/lekiwi_1.json"
 
