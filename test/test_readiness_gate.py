@@ -1,5 +1,6 @@
 """Keep launch dependency gates tied to concrete ROS message types."""
 
+import json
 import os
 import pathlib
 import types
@@ -450,6 +451,25 @@ def test_stack_readiness_bounds_rpc_traffic_even_with_immediate_callbacks(monkey
         assert 'not confirmed active' in module.StackReadiness.reason(node, armed=False, exploration=False)
     assert probes == [0., .25, .5, .75]
     assert len(sent) == (4 if available else 0)
+
+
+def test_stack_readiness_requires_a_current_anchored_pose():
+    from rclpy.context import Context
+    from lekiwi_rmf.spatial_anchors import SCHEMA
+    from lekiwi_rmf.srv import QuerySpatial
+    from lekiwi_rmf.stack_readiness import StackReadiness
+
+    context = Context()
+    context.init()
+    node = StackReadiness(stores=('spatial_memory',), context=context)
+    try:
+        _, request, interpret = node._store_queries['spatial_memory']
+        assert json.loads(request.request_json) == {'op': 'pose'}
+        assert not interpret(QuerySpatial.Response(detail='localization unavailable'))
+        assert interpret(QuerySpatial.Response(success=True, response_json=json.dumps({'schema': SCHEMA})))
+    finally:
+        node.destroy_node()
+        context.shutdown()
 
 
 def test_stack_readiness_keeps_the_rpc_timeout_and_retries_a_lost_reply(monkeypatch):

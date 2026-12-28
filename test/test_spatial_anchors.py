@@ -218,6 +218,25 @@ def test_retention_prunes_revisions_and_reports_the_gap(tmp_path):
     store.close()
 
 
+def test_retention_skips_pose_cleanup_with_an_unchanged_oldest_revision(tmp_path):
+    store = SpatialStore(tmp_path / 'spatial.db', site_ref='home', observer_ref='robot-a', max_revisions=2)
+    store.start_session(now=0.0)
+    inactive = store.ingest(corridor(range(1, 5)), created_at=1.0)
+    moving = store.ingest(corridor(range(5, 9)), created_at=2.0)
+    store.ingest(corridor(range(5, 9), lambda i: (0.0, 0.1, 0.0)), created_at=3.0)
+
+    statements = []
+    store.connection.set_trace_callback(statements.append)
+    latest = store.ingest(corridor(range(5, 9), lambda i: (0.0, 0.2, 0.0)), created_at=4.0)
+    store.connection.set_trace_callback(None)
+
+    assert store.revision(moving.revision) is None
+    assert store.revision(inactive.revision) == inactive
+    assert store.anchors(inactive)[0] and store.anchors(latest)[0]
+    assert not any(statement.startswith('DELETE FROM poses') for statement in statements)
+    store.close()
+
+
 def test_anchor_reads_do_not_scan_unrelated_pose_history(tmp_path):
     path = tmp_path / 'spatial.db'
     store = SpatialStore(path, site_ref='home', observer_ref='robot-a')

@@ -44,11 +44,11 @@ def _probe(node, name, client, request, interpret, now):
             node.requests[name] = (client.call_async(request), now)
 
 
-def _data_reply(reply, schema, *, current=False):
+def _data_reply(reply, schema):
     if not reply.success:
         return False
     data = json.loads(reply.response_json)
-    return data.get('schema') == schema and (not current or data.get('ready') is True)
+    return data.get('schema') == schema
 
 
 def _observation_reply(reply, cameras):
@@ -82,8 +82,8 @@ class StackReadiness(Node):
         if 'spatial_memory' in stores:
             self._store_queries['spatial_memory'] = (
                 self.create_client(QuerySpatial, '/robot/spatial/query'),
-                QuerySpatial.Request(request_json='{"op":"current"}'),
-                lambda reply: _data_reply(reply, SPATIAL_SCHEMA, current=True),
+                QuerySpatial.Request(request_json='{"op":"pose"}'),
+                lambda reply: _data_reply(reply, SPATIAL_SCHEMA),
             )
         if 'observations' in stores:
             self._store_queries['observations'] = (

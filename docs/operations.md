@@ -151,6 +151,10 @@ The tool checks the sealed release's readers on disposable copies before
 activating the opening generation. Select the matching sealed release on
 each host before the next start.
 
+When spatial memory is enabled, deployment readiness queries the robot's
+current anchored pose. The spatial service must resolve an anchor and a fresh
+map-to-base transform before the release is marked verified.
+
 Run the data rehearsal on a retained, sealed opening backup before the
 coordinated cutover:
 
