@@ -22,19 +22,43 @@ from test_perception_query import DEFAULT, Harness, closed_recognizer, open_reco
 DEPLOYED_RUNTIME = {'opencv': '4.6.0', 'numpy': '1.26.4'}
 
 
-@pytest.mark.parametrize('filename,camera,proposal', [
+REMOTE_FIBER_CANARIES = [
     ('fiber_perception_wrist_canary.json', 'wrist', 'near_field'),
+    ('fiber_perception_wrist_gpu_canary.json', 'wrist', 'standard'),
     ('fiber_perception_front_canary.json', 'front', 'standard'),
-])
+]
+LOCAL_FIBER_CANARY = 'fiber_perception_wrist_yolox_canary.json'
+
+
+def test_fiber_canary_inventory_is_explicit():
+    root = Path(__file__).resolve().parents[1]
+    actual = {path.name for path in (root / 'config').glob('fiber_perception_*_canary.json')}
+    expected = {filename for filename, _, _ in REMOTE_FIBER_CANARIES} | {LOCAL_FIBER_CANARY}
+    assert actual == expected
+
+
+def assert_disabled_fiber_canary(profile):
+    assert profile['enabled'] is False and profile['allow_search'] is False
+    assert profile['open_vocabulary'] is False and profile['allow_any_color'] is True
+    assert profile['labels'] == ['cup'] and profile['minimum_score'] == .5
+    assert profile['max_duration_sec'] == 15 and profile['max_travel_m'] == .12
+    assert profile['max_evidence_age_sec'] == profile['confirmation_window_sec'] == 2
+
+
+@pytest.mark.parametrize('filename,camera,proposal', REMOTE_FIBER_CANARIES)
 def test_fiber_canary_profile_matches_the_tracked_camera_and_proposal(filename, camera, proposal):
+    import yaml
     from lekiwi_rmf.object_cameras import camera_bindings
+    from lekiwi_rmf.object_recognition import perception_config, recognition_identity
 
     root = Path(__file__).resolve().parents[1]
     profile = json.loads((root / 'config' / filename).read_text())
+    assert profile['camera_id'] == camera
     assert profile['camera_sha256'] == camera_bindings([camera])[camera]['sha256']
     assert profile['profile_revision'] == tracked_profiles()[1]['remote_grounding_dino'][proposal].revision
-    assert not profile['enabled'] and not profile['allow_search']
-    assert profile['max_evidence_age_sec'] == profile['confirmation_window_sec'] == 2
+    primary = yaml.safe_load(perception_config('remote').read_text())['/**']['ros__parameters']['model_name']
+    assert profile['model_sha256'] == recognition_identity(primary, DEPLOYED_RUNTIME)[0]
+    assert_disabled_fiber_canary(profile)
 
 
 def test_fiber_stationary_profile_is_the_enabled_open_vocabulary_observation_point():
@@ -69,15 +93,12 @@ def test_local_yolox_canary_keeps_the_wrist_binding_and_existing_safety_bounds()
     from lekiwi_rmf.object_recognition import recognition_identity
 
     root = Path(__file__).resolve().parents[1]
-    value = json.loads((root / 'config/fiber_perception_wrist_yolox_canary.json').read_text())
+    value = json.loads((root / 'config' / LOCAL_FIBER_CANARY).read_text())
     assert value['camera_id'] == 'wrist'
     assert value['camera_sha256'] == camera_bindings(['wrist'])['wrist']['sha256']
     assert value['model_sha256'] == recognition_identity('yolox', DEPLOYED_RUNTIME)[0]
     assert value['profile_revision'] == default_profile('yolox').revision
-    assert value['minimum_score'] == .5
-    assert value['max_evidence_age_sec'] == value['confirmation_window_sec'] == 2
-    assert value['max_duration_sec'] == 15
-    assert not value['open_vocabulary'] and not value['enabled'] and not value['allow_search']
+    assert_disabled_fiber_canary(value)
 
 
 OPEN = default_profile('remote_grounding_dino')
