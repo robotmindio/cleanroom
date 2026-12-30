@@ -163,15 +163,96 @@ def discard(release, archive):
     return receipt
 
 
+def unique_manifest_object(pairs):
+    """Reject ambiguity instead of letting duplicate JSON keys overwrite reference evidence."""
+    document = {}
+    for key, value in pairs:
+        if key in document:
+            raise ValueError(f'duplicate manifest key: {key}')
+        document[key] = value
+    return document
+
+
+def overlay_free_seal(document):
+    """Validate the complete schema-2 seal shape written by check-release.py."""
+    def sha256(value):
+        return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+    def digests(value):
+        return isinstance(value, dict) and bool(value) and all(
+            isinstance(path, str) and path and sha256(digest) for path, digest in value.items())
+
+    if (set(document) != {'schema_version', 'revision', 'source', 'install', 'test_results', 'settings', 'role'}
+            or type(document['schema_version']) is not int or document['schema_version'] != 2
+            or document['role'] not in ('compute', 'device')
+            or not digests(document['source']) or not digests(document['test_results'])
+            or 'build/lekiwi_rmf/release-ctest.xml' not in document['test_results']
+            or (document['settings'] is not None and not sha256(document['settings']))):
+        return False
+    installed = document['install']
+    return (isinstance(installed, dict)
+            and 'install/lekiwi_rmf/share/lekiwi_rmf/package.xml' in installed
+            and 'install/.lekiwi-overlay' not in installed
+            and all(path.startswith('install/') and isinstance(record, dict)
+                    and set(record) == {'sha256', 'mode'} and sha256(record['sha256'])
+                    and type(record['mode']) is int and 0 <= record['mode'] <= 0o7777
+                    for path, record in installed.items()))
+
+
 def overlay_names(release):
-    """The dependency overlays a release was built on, by its build marker and its seal."""
+    """Resolve retained dependencies; refuse to guess when their references are unknown."""
+    def overlay_name(value):
+        if not isinstance(value, str):
+            raise ValueError('dependency overlay path is not text')
+        path = Path(value)
+        if (not path.is_absolute() or path.parent != release.parent.parent / 'overlays'
+                or not re.fullmatch('[a-z]+-[0-9a-f]{32}', path.name)):
+            raise ValueError('dependency overlay path is outside the expected workspace or invalid')
+        complete = path / '.complete'
+        if path.is_symlink() or not path.is_dir() or complete.is_symlink() or not complete.is_file():
+            raise ValueError('dependency overlay is missing, incomplete or a symlink')
+        return path.name
+
     marker = release / 'install/.lekiwi-overlay'
-    paths = [marker.read_text().strip()] if marker.is_file() else []
+    manifest = release / 'release.json'
+    if marker.is_symlink() or manifest.is_symlink():
+        raise ValueError('dependency reference is a symlink')
     try:
-        paths.append(json.loads((release / 'release.json').read_text())['dependency_overlay']['path'])
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return {Path(path).name for path in paths}
+        marked = overlay_name(marker.read_text().strip())
+    except FileNotFoundError:
+        marked = None
+    except (OSError, ValueError) as error:
+        raise ValueError(f'invalid dependency marker: {error}') from error
+
+    try:
+        document = json.loads(manifest.read_text(), object_pairs_hook=unique_manifest_object)
+        if not isinstance(document, dict) or document.get('revision') != release.name:
+            raise ValueError('manifest has an invalid revision')
+    except FileNotFoundError:
+        document = None
+    except (OSError, ValueError) as error:
+        raise ValueError(f'invalid release manifest: {error}') from error
+    if document is not None:
+        if 'dependency_overlay' in document:
+            dependency = document['dependency_overlay']
+            if not isinstance(dependency, dict) or 'path' not in dependency:
+                raise ValueError('release manifest has an invalid dependency overlay')
+            sealed = overlay_name(dependency['path'])
+            if marked is not None and marked != sealed:
+                raise ValueError('dependency marker and release manifest disagree')
+            return {sealed}
+
+        # check-release.py omits dependency_overlay only for a fully sealed self-contained release.
+        if document.get('schema_version') == 2:
+            if not overlay_free_seal(document):
+                raise ValueError('self-contained release manifest is incomplete or malformed')
+            if marked is not None:
+                raise ValueError('self-contained release manifest disagrees with dependency marker')
+            return set()
+
+    if marked is not None:
+        return {marked}  # A kept unsealed build can still have a valid marker.
+    raise ValueError('no dependency marker or authoritative overlay-free seal')
 
 
 def plan_retention(workspace, processes=Path('/proc')):
@@ -207,9 +288,17 @@ def plan_retention(workspace, processes=Path('/proc')):
     # qualification then failed; rebuilding it for the corrected revision would cost hours.
     newest = max((path for path in built if (path / '.complete').is_file()),
                  key=lambda path: (path / '.complete').stat().st_mtime_ns, default=None)
-    needed = set().union(*map(overlay_names, kept), {path.name for path in used})
+    needed = {path.name for path in used}
+    unresolved = {}
+    for release in kept:
+        try:
+            needed.update(overlay_names(release))
+        except ValueError as error:
+            unresolved[release.name] = str(error)
+    # Without every retained dependency, an older overlay may still be needed for rollback.
     return {'kept': kept, 'retired': sealed[RETAINED:], 'unsealed': unsealed,
-            'overlays': [path for path in built if path.name not in needed and path != newest]}
+            'overlays': [] if unresolved else [path for path in built if path.name not in needed and path != newest],
+            'unresolved_overlays': unresolved}
 
 
 def hold(path, locks):
@@ -256,6 +345,8 @@ def main():
             plan = plan_retention(workspace)
             report = {'kept': {release.name: reason for release, reason in plan['kept'].items()},
                       **{name: [path.name for path in plan[name]] for name in ('retired', 'unsealed', 'overlays')}}
+            if plan['unresolved_overlays']:
+                report['unresolved_overlays'] = plan['unresolved_overlays']
             if args.apply:
                 # What needs no receipt goes first: on a full disk it frees the room receipts need.
                 for overlay in plan['overlays']:

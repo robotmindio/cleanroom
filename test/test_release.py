@@ -265,6 +265,146 @@ def test_retention_keeps_an_overlay_a_process_still_maps(tmp_path, pruner, monke
     assert overlays['b'].is_dir()
 
 
+def overlay_prune_workspace(tmp_path):
+    workspace = tmp_path / 'workspace'
+    release = cached_release(workspace)
+    (workspace / 'previous').symlink_to(release)
+    older, newer = [workspace / 'overlays' / ('device-' + char * 32) for char in 'bc']
+    for age, overlay in enumerate((older, newer)):
+        overlay.mkdir(parents=True)
+        (overlay / '.complete').write_text(overlay.name)
+        os.utime(overlay / '.complete', (1000 + age, 1000 + age))
+    return workspace, release, older, newer
+
+
+def overlay_free_document(release):
+    digest = 'a' * 64
+    return {
+        'schema_version': 2, 'revision': release.name,
+        'source': {'package.xml': digest},
+        'install': {'install/lekiwi_rmf/share/lekiwi_rmf/package.xml': {'sha256': digest, 'mode': 0o644}},
+        'test_results': {'build/lekiwi_rmf/release-ctest.xml': digest},
+        'settings': None, 'role': 'device',
+    }
+
+
+@pytest.mark.parametrize('fault', [
+    'both_missing', 'bad_marker', 'bad_seal', 'conflicting', 'null_seal',
+    'null_document', 'missing_sealed_marker', 'foreign_marker',
+])
+def test_retention_holds_overlays_when_kept_dependency_is_unknown(tmp_path, pruner, fault):
+    workspace, release, older, newer = overlay_prune_workspace(tmp_path)
+    marker = release / 'install/.lekiwi-overlay'
+    marker.parent.mkdir()
+    manifest = release / 'release.json'
+    document = {'revision': release.name}
+    if fault == 'bad_marker':
+        marker.write_text('not an overlay')
+    elif fault == 'bad_seal':
+        marker.write_text(str(older))
+        manifest.write_text('{')
+    elif fault == 'conflicting':
+        marker.write_text(str(older))
+        document['dependency_overlay'] = {'path': str(newer)}
+    elif fault == 'null_seal':
+        document['dependency_overlay'] = None
+    elif fault == 'foreign_marker':
+        marker.write_text(str(tmp_path / 'outside' / older.name))
+    elif fault == 'null_document':
+        document = None
+    elif fault == 'missing_sealed_marker':
+        document = overlay_free_document(release)
+        document['install']['install/.lekiwi-overlay'] = {'sha256': 'a' * 64, 'mode': 0o644}
+    if fault != 'bad_seal':
+        manifest.write_text(json.dumps(document))
+    plan = pruner.plan_retention(workspace, tmp_path / 'proc')
+    assert plan['kept'][release] == 'previous'
+    assert plan['overlays'] == []
+    assert release.name in plan['unresolved_overlays']
+    assert older.is_dir() and newer.is_dir()
+
+
+@pytest.mark.parametrize('mode', ['marker', 'seal', 'matched', 'self_contained'])
+def test_retention_prunes_only_proven_unreferenced_overlays(tmp_path, pruner, mode):
+    workspace, release, older, newer = overlay_prune_workspace(tmp_path)
+    if mode in ('marker', 'matched'):
+        marker = release / 'install/.lekiwi-overlay'
+        marker.parent.mkdir()
+        marker.write_text(str(older))
+    if mode in ('seal', 'matched'):
+        (release / 'release.json').write_text(json.dumps({
+            'revision': release.name, 'dependency_overlay': {'path': str(older)},
+        }))
+    elif mode == 'self_contained':
+        (release / 'release.json').write_text(json.dumps(overlay_free_document(release)))
+    plan = pruner.plan_retention(workspace, tmp_path / 'proc')
+    assert plan['unresolved_overlays'] == {}
+    assert plan['overlays'] == ([older] if mode == 'self_contained' else [])
+    assert older.is_dir() and newer.is_dir()
+
+
+@pytest.mark.parametrize('source', ['marker', 'seal'])
+@pytest.mark.parametrize('fault', ['absent', 'incomplete', 'overlay_symlink', 'marker_symlink', 'marker_directory'])
+def test_retention_requires_a_real_complete_referenced_overlay(tmp_path, pruner, source, fault):
+    workspace, release, older, newer = overlay_prune_workspace(tmp_path)
+    target = workspace / 'overlays' / ('device-' + 'd' * 32)
+    if fault == 'overlay_symlink':
+        target.symlink_to(newer)
+    elif fault != 'absent':
+        target.mkdir()
+        if fault == 'marker_symlink':
+            (target / '.complete').symlink_to(newer / '.complete')
+        elif fault == 'marker_directory':
+            (target / '.complete').mkdir()
+    if source == 'marker':
+        marker = release / 'install/.lekiwi-overlay'
+        marker.parent.mkdir()
+        marker.write_text(str(target))
+    else:
+        (release / 'release.json').write_text(json.dumps({
+            'revision': release.name, 'dependency_overlay': {'path': str(target)},
+        }))
+    plan = pruner.plan_retention(workspace, tmp_path / 'proc')
+    assert plan['overlays'] == []
+    assert release.name in plan['unresolved_overlays']
+    assert older.is_dir() and newer.is_dir()
+
+
+@pytest.mark.parametrize('fault', [
+    'partial', 'source', 'test_results', 'settings', 'role', 'bad_source_digest',
+    'bad_test_digest', 'bad_install_digest', 'bad_mode', 'missing_package', 'duplicate_dependency',
+])
+def test_retention_requires_unambiguous_authoritative_overlay_free_seal(tmp_path, pruner, fault):
+    workspace, release, older, newer = overlay_prune_workspace(tmp_path)
+    document = overlay_free_document(release)
+    installed = document['install']['install/lekiwi_rmf/share/lekiwi_rmf/package.xml']
+    if fault == 'partial':
+        document = {'schema_version': 2, 'revision': release.name, 'install': document['install']}
+    elif fault in ('source', 'test_results', 'settings', 'role'):
+        del document[fault]
+    elif fault == 'bad_source_digest':
+        document['source']['package.xml'] = 'malformed'
+    elif fault == 'bad_test_digest':
+        document['test_results']['build/lekiwi_rmf/release-ctest.xml'] = 'malformed'
+    elif fault == 'bad_install_digest':
+        installed['sha256'] = 'malformed'
+    elif fault == 'bad_mode':
+        installed['mode'] = True
+    elif fault == 'missing_package':
+        document['install'] = {}
+    if fault == 'duplicate_dependency':
+        raw = ('{"revision":' + json.dumps(release.name)
+               + ',"dependency_overlay":{"path":' + json.dumps(str(older))
+               + '},"dependency_overlay":{"path":' + json.dumps(str(newer)) + '}}')
+    else:
+        raw = json.dumps(document)
+    (release / 'release.json').write_text(raw)
+    plan = pruner.plan_retention(workspace, tmp_path / 'proc')
+    assert plan['overlays'] == []
+    assert release.name in plan['unresolved_overlays']
+    assert older.is_dir() and newer.is_dir()
+
+
 def test_retention_dry_run_removes_nothing(tmp_path, pruner, monkeypatch, capsys):
     anchor, workspace, releases, overlays = retention_workspace(tmp_path)
     before = sorted(str(path) for path in workspace.rglob('*'))
