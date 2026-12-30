@@ -20,7 +20,7 @@ import numpy as np
 
 from lekiwi_rmf.coverage_search import pose_from_transform
 from lekiwi_rmf.object_estimates import METHODS, Wedge, estimates, triangulated
-from lekiwi_rmf.perception_query import capture_quality_usable, label_key, observation_query_labels
+from lekiwi_rmf.perception_query import bounded_number, capture_quality_usable, label_key, observation_query_labels
 from lekiwi_rmf.spatial_anchors import SpatialError, Transform
 
 SCHEMA = 'lekiwi.object_map/1'
@@ -85,9 +85,6 @@ def parse_query(text):
     if not isinstance(value, dict) or set(value) - QUERY_FIELDS:
         raise ValueError(f'object query fields are {sorted(QUERY_FIELDS)}')
 
-    def number(item, low, high):
-        return type(item) in (int, float) and math.isfinite(item) and low <= item <= high
-
     result = {'limit': value.get('limit', 20)}
     if type(result['limit']) is not int or not 1 <= result['limit'] <= 100:
         raise ValueError('limit must be an integer in 1..100')
@@ -101,7 +98,7 @@ def parse_query(text):
             raise ValueError('label must be 1..128 characters')
         result['label'] = label_key(value['label'])
     if 'since' in value:
-        if not number(value['since'], 0, 1e12):
+        if not bounded_number(value['since'], 0, 1e12):
             raise ValueError('since must be a Unix time in seconds')
         result['since'] = float(value['since'])
     if 'state' in value:
@@ -114,13 +111,13 @@ def parse_query(text):
         raise ValueError('region and near_object_id are alternatives')
     if region is not None:
         if (not isinstance(region, dict) or set(region) != {'x', 'y', 'radius_m'} or 'radius_m' in value
-                or not number(region['x'], -1e6, 1e6) or not number(region['y'], -1e6, 1e6)
-                or not number(region['radius_m'], 1e-3, 100)):
+                or not bounded_number(region['x'], -1e6, 1e6) or not bounded_number(region['y'], -1e6, 1e6)
+                or not bounded_number(region['radius_m'], 1e-3, 100)):
             raise ValueError('region is {x, y, radius_m} with a radius in (0, 100] metres')
         result['region'] = (float(region['x']), float(region['y']), float(region['radius_m']))
     elif near is not None:
         if (not isinstance(near, str) or len(near) != 32 or any(c not in '0123456789abcdef' for c in near)
-                or not number(value.get('radius_m'), 1e-3, 100)):
+                or not bounded_number(value.get('radius_m'), 1e-3, 100)):
             raise ValueError('near_object_id needs an object id and radius_m in (0, 100] metres')
         result['near'] = (near, float(value['radius_m']))
     elif 'radius_m' in value:

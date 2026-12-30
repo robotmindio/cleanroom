@@ -9,6 +9,7 @@ whole they are a part of, and learned concepts add exemplar-matched phrases with
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import unicodedata
 
 MAX_LABELS = 16
@@ -20,6 +21,12 @@ PROMPT_SUFFIX = '.'
 # Grounding DINO truncates its text at 256 tokens; a BERT word piece spans at least one character,
 # so a prompt of at most 254 characters plus [CLS]/[SEP] can never be truncated.
 MAX_PROMPT_CHARS = 254
+
+
+def bounded_number(value, low, high):
+    """Validate a bounded JSON number without converting an arbitrary-size integer to float."""
+    return (type(value) in (int, float) and low <= value <= high
+            and (type(value) is int or math.isfinite(value)))
 
 
 def label_key(text):
