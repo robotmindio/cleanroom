@@ -163,6 +163,42 @@ def discard(release, archive):
     return receipt
 
 
+def unique_manifest_object(pairs):
+    """Reject ambiguity instead of letting duplicate JSON keys overwrite reference evidence."""
+    document = {}
+    for key, value in pairs:
+        if key in document:
+            raise ValueError(f'duplicate manifest key: {key}')
+        document[key] = value
+    return document
+
+
+def overlay_free_seal(document):
+    """Validate the complete schema-2 seal shape written by check-release.py."""
+    def sha256(value):
+        return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+    def digests(value):
+        return isinstance(value, dict) and bool(value) and all(
+            isinstance(path, str) and path and sha256(digest) for path, digest in value.items())
+
+    if (set(document) != {'schema_version', 'revision', 'source', 'install', 'test_results', 'settings', 'role'}
+            or type(document['schema_version']) is not int or document['schema_version'] != 2
+            or document['role'] not in ('compute', 'device')
+            or not digests(document['source']) or not digests(document['test_results'])
+            or 'build/lekiwi_rmf/release-ctest.xml' not in document['test_results']
+            or (document['settings'] is not None and not sha256(document['settings']))):
+        return False
+    installed = document['install']
+    return (isinstance(installed, dict)
+            and 'install/lekiwi_rmf/share/lekiwi_rmf/package.xml' in installed
+            and 'install/.lekiwi-overlay' not in installed
+            and all(path.startswith('install/') and isinstance(record, dict)
+                    and set(record) == {'sha256', 'mode'} and sha256(record['sha256'])
+                    and type(record['mode']) is int and 0 <= record['mode'] <= 0o7777
+                    for path, record in installed.items()))
+
+
 def overlay_names(release):
     """Resolve retained dependencies; refuse to guess when their references are unknown."""
     def overlay_name(value):
@@ -172,6 +208,9 @@ def overlay_names(release):
         if (not path.is_absolute() or path.parent != release.parent.parent / 'overlays'
                 or not re.fullmatch('[a-z]+-[0-9a-f]{32}', path.name)):
             raise ValueError('dependency overlay path is outside the expected workspace or invalid')
+        complete = path / '.complete'
+        if path.is_symlink() or not path.is_dir() or complete.is_symlink() or not complete.is_file():
+            raise ValueError('dependency overlay is missing, incomplete or a symlink')
         return path.name
 
     marker = release / 'install/.lekiwi-overlay'
@@ -186,7 +225,7 @@ def overlay_names(release):
         raise ValueError(f'invalid dependency marker: {error}') from error
 
     try:
-        document = json.loads(manifest.read_text())
+        document = json.loads(manifest.read_text(), object_pairs_hook=unique_manifest_object)
         if not isinstance(document, dict) or document.get('revision') != release.name:
             raise ValueError('manifest has an invalid revision')
     except FileNotFoundError:
@@ -203,13 +242,11 @@ def overlay_names(release):
                 raise ValueError('dependency marker and release manifest disagree')
             return {sealed}
 
-        installed = document.get('install')
-        # check-release.py omits dependency_overlay only for self-contained releases.
-        # A complete schema-2 seal identifies the installed package and records the marker if present.
+        # check-release.py omits dependency_overlay only for a fully sealed self-contained release.
         if document.get('schema_version') == 2:
-            if not isinstance(installed, dict) or 'install/lekiwi_rmf/share/lekiwi_rmf/package.xml' not in installed:
-                raise ValueError('self-contained release manifest is incomplete')
-            if marked is not None or 'install/.lekiwi-overlay' in installed:
+            if not overlay_free_seal(document):
+                raise ValueError('self-contained release manifest is incomplete or malformed')
+            if marked is not None:
                 raise ValueError('self-contained release manifest disagrees with dependency marker')
             return set()
 
