@@ -38,11 +38,37 @@ def test_fiber_canary_inventory_is_explicit():
 
 
 def assert_disabled_fiber_canary(profile):
+    # These fixtures admit one recognizer and only image evidence from this robot/site.
+    # New authority (fallbacks, calibration, map or policy revisions) needs explicit review.
+    assert set(profile) == {
+        'robot_id', 'site_id', 'camera_id', 'camera_sha256', 'model_sha256', 'profile_revision',
+        'enabled', 'allow_search', 'allow_any_color', 'max_duration_sec', 'max_travel_m',
+        'minimum_score', 'max_evidence_age_sec', 'confirmation_window_sec', 'labels', 'open_vocabulary',
+    }
+    assert profile['robot_id'] == 'roboto-1' and profile['site_id'] == 'home'
     assert profile['enabled'] is False and profile['allow_search'] is False
     assert profile['open_vocabulary'] is False and profile['allow_any_color'] is True
     assert profile['labels'] == ['cup'] and profile['minimum_score'] == .5
     assert profile['max_duration_sec'] == 15 and profile['max_travel_m'] == .12
     assert profile['max_evidence_age_sec'] == profile['confirmation_window_sec'] == 2
+
+
+@pytest.mark.parametrize('authority_change', [
+    {'robot_id': 'roboto-2'},
+    {'site_id': 'other_site'},
+    {'additional_recognizers': [{'model_sha256': 'a' * 64, 'profile_revision': 'b' * 64}]},
+    {'calibration_sha256': 'c' * 64},
+    {'map_id': 'd' * 64},
+    {'calibration_sha256': 'c' * 64, 'map_id': 'd' * 64},
+    {'policy_revision': '3'},
+    {'revoked_revisions': ['2']},
+])
+def test_disabled_fiber_canary_rejects_authority_drift(authority_change):
+    root = Path(__file__).resolve().parents[1]
+    profile = json.loads((root / 'config/fiber_perception_wrist_gpu_canary.json').read_text())
+    assert_disabled_fiber_canary(profile)
+    with pytest.raises(AssertionError):
+        assert_disabled_fiber_canary({**profile, **authority_change})
 
 
 @pytest.mark.parametrize('filename,camera,proposal', REMOTE_FIBER_CANARIES)
