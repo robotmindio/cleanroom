@@ -371,6 +371,19 @@ def test_query_rejects_untrusted_input(text):
         parse_query(text)
 
 
+@pytest.mark.parametrize('value', [10**400, -(10**400), True, '1', float('nan'), float('inf'), -float('inf')])
+@pytest.mark.parametrize('query', [
+    lambda value: {'since': value},
+    lambda value: {'region': {'x': value, 'y': 0, 'radius_m': 1}},
+    lambda value: {'region': {'x': 0, 'y': value, 'radius_m': 1}},
+    lambda value: {'region': {'x': 0, 'y': 0, 'radius_m': value}},
+    lambda value: {'near_object_id': '0' * 32, 'radius_m': value},
+])
+def test_query_rejects_overflow_and_non_numeric_values(value, query):
+    with pytest.raises(ValueError):
+        parse_query(json.dumps(query(value)))
+
+
 def test_bounds_never_drop_an_entry_for_not_being_seen(store):
     with pytest.raises(ValueError):
         Limits(misses_unconfirmed=3, misses_absent=2)

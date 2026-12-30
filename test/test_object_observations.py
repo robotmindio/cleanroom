@@ -187,6 +187,19 @@ def test_query_rejects_untrusted_input(text):
         query_parameters(text)
 
 
+@pytest.mark.parametrize('value', [10**400, -(10**400), True, '1', float('nan'), float('inf'), -float('inf')])
+@pytest.mark.parametrize('query', [
+    lambda value: {'since_unix_sec': value},
+    lambda value: {'until_unix_sec': value},
+    lambda value: {'near': {'x': value, 'y': 0, 'radius_m': 1, 'revision': 'map'}},
+    lambda value: {'near': {'x': 0, 'y': value, 'radius_m': 1, 'revision': 'map'}},
+    lambda value: {'near': {'x': 0, 'y': 0, 'radius_m': value, 'revision': 'map'}},
+])
+def test_query_rejects_overflow_and_non_numeric_values(value, query):
+    with pytest.raises(ValueError):
+        query_parameters(json.dumps(query(value)))
+
+
 def test_snapshot_survives_restart_and_capture_replay(tmp_path):
     path = tmp_path / 'observations.sqlite3'
     store = ObservationStore(path)

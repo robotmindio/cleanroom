@@ -14,7 +14,8 @@ import cv2
 import numpy as np
 
 from lekiwi_rmf.observation_criterion import qualified_judgment, success_predicate
-from lekiwi_rmf.perception_query import capture_quality_usable, label_key, observation_query_labels, recognizer_pairs
+from lekiwi_rmf.perception_query import (
+    bounded_number, capture_quality_usable, label_key, observation_query_labels, recognizer_pairs)
 from lekiwi_rmf.store_lock import lock_store
 
 FILTERS = ('labels', 'since_unix_sec', 'until_unix_sec', 'camera_id', 'near')
@@ -29,9 +30,6 @@ class ObservationEpochChanged(ValueError):
 
 def query_filters(values):
     """Optional recall filters of a cursor query, validated; an empty result means none was given."""
-    def number(value, low, high):
-        return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
-
     result = {}
     if 'labels' in values:
         labels = values['labels']
@@ -41,7 +39,7 @@ def query_filters(values):
         result['labels'] = {label_key(label) for label in labels}
     for name in ('since_unix_sec', 'until_unix_sec'):
         if name in values:
-            if not number(values[name], 0, 1e12):
+            if not bounded_number(values[name], 0, 1e12):
                 raise ValueError(f'{name} must be a Unix time in seconds')
             result[name] = float(values[name])
     if result.get('since_unix_sec', 0) > result.get('until_unix_sec', math.inf):
@@ -53,8 +51,8 @@ def query_filters(values):
     if 'near' in values:
         near = values['near']
         if (not isinstance(near, dict) or set(near) != {'x', 'y', 'radius_m', 'revision'}
-                or not number(near['x'], -1e6, 1e6) or not number(near['y'], -1e6, 1e6)
-                or not number(near['radius_m'], 1e-3, 100)
+                or not bounded_number(near['x'], -1e6, 1e6) or not bounded_number(near['y'], -1e6, 1e6)
+                or not bounded_number(near['radius_m'], 1e-3, 100)
                 or not isinstance(near['revision'], str) or not 1 <= len(near['revision']) <= 128):
             raise ValueError('near is {x, y, radius_m, revision} with a radius in (0, 100] metres')
         result['near'] = near
